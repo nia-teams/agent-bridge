@@ -1,3 +1,4 @@
 #!/usr/bin/env node
+import { formatError } from '@nia-teams/agent-bridge-core';
 import { main } from '../dist/cli.js';
-main().catch(error => { console.error(`nia-agy: ${error.message}`); process.exitCode = 1; });
+main().catch(error => { console.error(`nia-agy: ${formatError(error)}`); process.exitCode = 1; });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BridgeClient } from '../dist/index.js';
+import { BridgeClient, formatError } from '../dist/index.js';
 import { fixture, message, until, sessionId, contract } from './helpers.mjs';
 
 test('challenge → signed lease → hello/ready, heartbeat, concurrent dedup, and reconnect replay', async t => {
@@ -27,6 +27,60 @@ test('challenge → signed lease → hello/ready, heartbeat, concurrent dedup, a
   assert.equal(f.requests.filter(request => request.path.endsWith('/challenge')).length, 2);
   bridge.close(); await assert.rejects(bridge.start(), /closed/);
 });
+test('a socket error before ready rejects start without waiting for close', async t => {
+  const f = await fixture(t); f.holdReady = true;
+  const errors = [];
+  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 30_000, onError: error => errors.push(error) });
+  t.after(() => bridge.close());
+  const startResult = bridge.start().catch(error => error);
+  await until(() => f.waitingReady, 'hello before ready');
+  const socket = bridge.socket;
+  const terminate = t.mock.method(socket, 'terminate', () => {});
+  try {
+    const error = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    socket.emit('error', error);
+    await until(() => errors.length === 1, 'pre-ready error before close');
+    assert.equal(await startResult, error);
+    assert.equal(errors[0], error);
+    assert.equal(terminate.mock.callCount(), 1);
+  } finally {
+    terminate.mock.restore(); socket.terminate();
+  }
+});
+
+test('an abnormal WebSocket close combines its reason and local error, without carrying it to the next socket', async t => {
+  const f = await fixture(t); const errors = [];
+  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 10, onError: error => errors.push(formatError(error)) });
+  t.after(() => bridge.close()); await bridge.start();
+  // Let the peer's close frame arrive after the local error so both are present.
+  const socket = bridge.socket;
+  const terminate = t.mock.method(socket, 'terminate', () => {});
+  socket.emit('error', Object.assign(new Error('read failed'), { code: 'ECONNRESET', syscall: 'read' }));
+  terminate.mock.restore();
+  f.socket.close(1011, ' réstarting\r\n token=do-not-log ');
+  await until(() => errors.length > 0);
+  assert.match(errors[0], /^Agent Bridge disconnected \(1011, reason=réstarting token=\[redacted\]\); reconnecting; cause: read failed \(ECONNRESET\)/);
+  assert.doesNotMatch(errors[0], /[\r\n]|do-not-log/);
+  await until(() => f.connections === 2 && bridge.isReady());
+  assert.equal(errors.length, 1);
+  f.socket.close(1012, 'restarting again');
+  await until(() => errors.length > 1);
+  assert.equal(errors[1].split('; proxy=')[0], 'Agent Bridge disconnected (1012, reason=restarting again); reconnecting');
+});
+
+test('heartbeat idle timeout is reported before termination, without a duplicate generic disconnect', async t => {
+  const f = await fixture(t); f.ignoreHeartbeats = true;
+  const errors = [];
+  const bridge = new BridgeClient(f.credentials, { heartbeatMs: 10, idleTimeoutMs: 100, reconnectBaseMs: 10,
+    onError: error => errors.push({ message: error.message, wasReady: bridge.isReady() }),
+  });
+  t.after(() => bridge.close()); await bridge.start();
+  await until(() => errors.length > 0);
+  f.ignoreHeartbeats = false;
+  await until(() => f.connections === 2 && bridge.isReady());
+  assert.deepEqual(errors, [{ message: 'Agent Bridge heartbeat idle timeout (100ms without incoming frames); reconnecting', wasReady: true }]);
+});
+
 test('failed acceptance is retried and RPC timeout/abort clean up', async t => {
   const f = await fixture(t); const bridge = new BridgeClient(f.credentials, { rpcTimeoutMs: 40 });
   t.after(() => bridge.close()); let attempts = 0;

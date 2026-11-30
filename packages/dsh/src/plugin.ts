@@ -5,7 +5,7 @@ import type { ExpectedHumanActionContext } from '@nia-teams/mcp-sdk/auth';
 import type { Credentials, ThreadMessage, CardAction, ThreadCancel, RpcMethod } from './types.js';
 import type { Agent, AgentHandle, AgentOptions, HostContext, ApprovalRequest, ApprovalOutcome, QuestionRequest, QuestionAnswer, SessionEvent, UserMessage, QuestionIntent } from './dsh-types.js';
 import { PublicationQueue } from './publications.js';
-import { ActivityLease, type BridgeContract } from '@nia-teams/agent-bridge-core';
+import { formatError, ActivityLease, type BridgeContract } from '@nia-teams/agent-bridge-core';
 import { UserQuestionError, formatQuestions, parseQuestionReply } from './questions.js';
 
 export interface PluginConfig {
@@ -112,7 +112,7 @@ export class NiaTeamsHost {
       this.disposers.push(dispose); toolCtx.effect(() => dispose);
     });
   }
-  private warn(error: unknown): void { this.ctx.logger.warn(`Nia Teams: ${error instanceof Error ? error.message : String(error)}`); }
+  private warn(error: unknown): void { this.ctx.logger.warn(`Nia Teams: ${formatError(error)}`); }
   private enqueue(id: string, operation: () => Promise<void>): Promise<void> {
     const next = (this.queues.get(id) ?? Promise.resolve()).catch(() => {}).then(() => {
       this.lifetime.signal.throwIfAborted(); return operation();

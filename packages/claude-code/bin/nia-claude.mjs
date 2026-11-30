@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatError } from '@nia-teams/agent-bridge-core';
 import { main } from '../dist/cli.js';
 try { await main(); }
-catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+catch (error) { console.error(formatError(error)); process.exitCode = 1; }

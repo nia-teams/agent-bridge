@@ -1,8 +1,8 @@
-import { BridgeClient, defaultConfigDir, loadCredentials, resolveThreadPrompt } from '@nia-teams/agent-bridge-core';
+import { BridgeClient, defaultConfigDir, formatError, loadCredentials, resolveThreadPrompt } from '@nia-teams/agent-bridge-core';
 
 const configDir = defaultConfigDir('my-agent', 'MY_AGENT_CONFIG_DIR');
 const bridge = new BridgeClient(await loadCredentials(configDir), {
-  onError: error => console.error(error.message),
+  onError: error => console.error(formatError(error)),
 });
 bridge.onThreadMessage(async frame => {
   console.log(resolveThreadPrompt(frame));

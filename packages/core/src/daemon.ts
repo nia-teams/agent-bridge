@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BridgeClient } from './bridge-client.js';
+import { formatError } from './errors.js';
 import { configDirectory, loadCredentials } from './credentials.js';
 import { pidFilename, processIdentity, readPid, removePid, signalPid, writePid } from './daemon-pid.js';
 import { SessionHost, type SessionHostOptions, type TurnRunner } from './session-host.js';
@@ -45,7 +46,7 @@ export async function runBridgeDaemon(
   options: Pick<SessionHostOptions, 'configDir' | 'onError' | 'clientName' | 'avatar'>,
   createHost: (bridge: BridgeClient, onError: (error: Error) => void) => { start(): Promise<void>; close(): Promise<void> },
 ): Promise<void> {
-  const onError = options.onError ?? ((error: Error) => console.error(`[${new Date().toISOString()}] ${error.message}`));
+  const onError = options.onError ?? ((error: Error) => console.error(`[${new Date().toISOString()}] ${formatError(error)}`));
   const bridge = new BridgeClient(await loadCredentials(options.configDir), { onError, clientName: options.clientName, avatar: options.avatar });
   const path = join(await configDirectory(options.configDir, false), pidFilename);
   const identity = await processIdentity(process.pid);

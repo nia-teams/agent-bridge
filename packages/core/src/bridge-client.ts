@@ -3,6 +3,7 @@ import WebSocket from 'ws';
 import { createWorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import type { ExpectedHumanActionContext, WorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import { acquireLease } from './pairing.js';
+import { diagnosticText } from './errors.js';
 import { stableExternalAgentThreadId } from './crypto.js';
 import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod } from './types.js';
 
@@ -101,7 +102,8 @@ export class BridgeClient {
     const socket = new WebSocket(lease.gatewayUrl, { maxPayload: 512 * 1024, handshakeTimeout: 15_000, followRedirects: false });
     this.socket = socket;
     await new Promise<void>((resolve, reject) => {
-      let established = false;
+      let established = false, idleTimeout = false;
+      let lastSocketError: unknown;
       const timer = setTimeout(() => { reject(new Error('Agent Bridge ready timeout')); socket.terminate(); }, 15_000);
       const stop = (): void => { socket.terminate(); };
       this.lifetime.signal.addEventListener('abort', stop, { once: true });
@@ -125,10 +127,17 @@ export class BridgeClient {
           this.contract = { systemPrompt: frame.systemPrompt, tools: frame.tools };
           this.verifier = createWorkloadOidcVerifier({ issuer: frame.issuer, jwksUrl: new URL('/oauth2/jwks', this.credentials.serverUrl).href });
           established = true; this.ready = true; this.attempt = 0; clearTimeout(timer);
+          const idleTimeoutMs = this.options.idleTimeoutMs ?? 60_000;
           this.heartbeat = setInterval(() => {
-            if (Date.now() - this.lastReceived > (this.options.idleTimeoutMs ?? 60_000)) { socket.terminate(); return; }
+            if (Date.now() - this.lastReceived > idleTimeoutMs) {
+              if (!idleTimeout) {
+                idleTimeout = true;
+                this.report(new Error(`Agent Bridge heartbeat idle timeout (${idleTimeoutMs}ms without incoming frames); reconnecting`));
+              }
+              socket.terminate(); return;
+            }
             try { this.send({ type: 'heartbeat', protocolVersion: 3, at: Date.now() }); }
-            catch (error) { this.report(error); socket.terminate(); }
+            catch (error) { lastSocketError = error; socket.terminate(); }
           }, this.options.heartbeatMs ?? 20_000);
           resolve();
           for (const handler of this.readyHandlers) void Promise.resolve().then(() => handler(frame)).catch(error => this.report(error));
@@ -136,9 +145,16 @@ export class BridgeClient {
         }
         void this.receive(value, socket).catch(error => this.report(error));
       });
-      socket.on('error', error => { this.report(error); if (!established) reject(error); socket.terminate(); });
+      socket.on('error', error => {
+        if (established) lastSocketError = error;
+        else reject(error);
+        socket.terminate();
+      });
       socket.on('close', (code, reason) => {
         clearTimeout(timer); this.lifetime.signal.removeEventListener('abort', stop);
+        const closeReason = diagnosticText(reason.toString('utf8'));
+        const details = `${code}${closeReason ? `, reason=${closeReason}` : ''}`;
+        const cause = code === 1000 || code === 1001 ? undefined : lastSocketError;
         if (this.socket === socket) {
           this.ready = false; this.verifier = undefined; this.socket = undefined;
           if (this.heartbeat) clearInterval(this.heartbeat);
@@ -146,13 +162,15 @@ export class BridgeClient {
           for (const pending of this.pending.values()) pending.reject(new Error('Agent Bridge disconnected'));
           this.pending.clear();
           // A superseded host must not compete with its replacement indefinitely.
-          if (code === 4409) this.close(new BridgeRpcError('host_superseded', `Agent Bridge host superseded (4409${reason.length ? ': ' + reason.toString() : ''}); another host replaced this daemon`, false));
+          if (code === 4409) this.close(new BridgeRpcError('host_superseded', `Agent Bridge host superseded (4409${closeReason ? ': ' + closeReason : ''}); another host replaced this daemon`, false));
           else {
-            if (established && !this.lifetime.signal.aborted) this.report(new Error(`Agent Bridge disconnected (${code}); reconnecting`));
+            if (established && !this.lifetime.signal.aborted && (!idleTimeout || closeReason || cause !== undefined)) {
+              this.report(new Error(`Agent Bridge disconnected (${details}); reconnecting`, cause === undefined ? undefined : { cause }));
+            }
             this.scheduleReconnect();
           }
         }
-        if (!established) reject(new Error(`Agent Bridge disconnected before ready (${code})`));
+        if (!established) reject(new Error(`Agent Bridge disconnected before ready (${details})`));
       });
     });
   }

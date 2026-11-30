@@ -123,7 +123,7 @@ export async function fixture(t) {
         const result = frame.method === 'group_chat.history' ? { text: 'Earlier chat' } : (frame.method === 'tool.call' && frame.params.name === 'chat_history') ? { content: 'Earlier chat' } : frame.method === 'card.upsert' ? { cardId: frame.params.cardId, status: 'pending' } : { ok: true, published: true };
         ws.send(JSON.stringify({ type: 'rpc.response', protocolVersion: 3, requestId: frame.requestId, ok: true, result }));
         fixture.onRpc?.(frame);
-      } else if (frame.type === 'heartbeat') ws.send(JSON.stringify({ type: 'heartbeat', protocolVersion: 3, at: Date.now() }));
+      } else if (frame.type === 'heartbeat' && !fixture.ignoreHeartbeats) ws.send(JSON.stringify({ type: 'heartbeat', protocolVersion: 3, at: Date.now() }));
     });
   });
   t.after(async () => {

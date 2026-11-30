@@ -1,4 +1,4 @@
-import { runConnectCli, connectDaemonArgs, findExecutable } from '@nia-teams/agent-bridge-core';
+import { runConnectCli, connectDaemonArgs, findExecutable, formatError } from '@nia-teams/agent-bridge-core';
 import { maybeRespawnDaemon } from '@nia-teams/agent-bridge-core';
 import { clientBranding } from './branding.js';
 import { parseArgs } from 'node:util';
@@ -40,10 +40,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (positionals[0] !== 'start') throw new Error('Unknown command: use connect, pair, start, or status');
   if (await maybeRespawnDaemon(args, resolve(configDir, 'daemon.log'))) return;
   if (values.sandbox && !['read-only', 'workspace-write', 'danger-full-access'].includes(values.sandbox)) throw new Error('Invalid sandbox mode');
-  const bridge = new BridgeClient(await loadCredentials(configDir), { ...clientBranding, onError: error => console.error(error.message) });
-  const host = new CodexHost(bridge, { configDir, cwd: resolve(values.cwd ?? process.cwd()), model: values.model, sandbox: values.sandbox as 'read-only' | 'workspace-write' | 'danger-full-access' | undefined, fullAuto, codexBin: values['codex-bin'], onError: error => console.error(error.message) });
+  const onError = (error: unknown) => console.error(formatError(error));
+  const bridge = new BridgeClient(await loadCredentials(configDir), { ...clientBranding, onError });
+  const host = new CodexHost(bridge, { configDir, cwd: resolve(values.cwd ?? process.cwd()), model: values.model, sandbox: values.sandbox as 'read-only' | 'workspace-write' | 'danger-full-access' | undefined, fullAuto, codexBin: values['codex-bin'], onError });
   const stop = async () => { bridge.close(); await host.close(); };
-  process.once('SIGINT', () => { void stop(); }); process.once('SIGTERM', () => { void stop(); });
+  process.once('SIGINT', () => { void stop().catch(onError); }); process.once('SIGTERM', () => { void stop().catch(onError); });
   try { await host.start(); await bridge.start(); }
   catch (error) { await stop(); throw error; }
 }

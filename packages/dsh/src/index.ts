@@ -1,3 +1,4 @@
+import { formatError } from '@nia-teams/agent-bridge-core';
 import { clientBranding } from './branding.js';
 import z from '@deepseek-ai/schemastery';
 import { loadCredentials } from './credentials.js';
@@ -26,7 +27,7 @@ export async function apply(ctx: HostContext, config: PluginConfig = {}): Promis
   if (disposed) return;
   const configured = config.serverUrl ?? process.env.NIA_TEAMS_URL;
   if (configured && normalizeServerUrl(configured) !== normalizeServerUrl(credentials.serverUrl)) throw new Error('Server URL does not match paired credentials; run nia-dsh pair for this server');
-  const bridge = new BridgeClient(credentials, { ...clientBranding, onError: error => ctx.logger.warn(`Nia Teams: ${error.message}`) });
+  const bridge = new BridgeClient(credentials, { ...clientBranding, onError: error => ctx.logger.warn(`Nia Teams: ${formatError(error)}`) });
   host = new NiaTeamsHost(ctx, bridge, config);
   // Transient network failure should not unload the plugin and defeat reconnection.
   void bridge.start().catch(() => {});
