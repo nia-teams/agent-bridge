@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { writeFile, readFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import fs, { writeFile, readFile } from 'node:fs/promises';
 import { SessionHost, RuntimeMissingResultError, consumeSdkQuery, BridgeClient, resolveThreadPrompt, formatThreadMessage } from '../dist/index.js';
 import { fixture, message, until, contract } from './helpers.mjs';
 
@@ -329,6 +330,63 @@ for (const rotate of [false, true]) test(`SDK drains same-session backlog withou
   assert.equal(contexts[1].deliveryId, latest.deliveryId);
   assert.equal(idles().at(-1).params.deliveryId, latest.deliveryId);
   assert.equal(idles().at(-1).params.sessionId, sessionId);
+});
+
+test('rotation waits for both an in-flight session write and durable invalidation', async t => {
+  const f = await fixture(t);
+  const path = join(f.dir, 'threads.json');
+  const renames = [];
+  const rename = fs.rename;
+  const mockedRename = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === path && renames.length < 2) await new Promise(resolve => renames.push(resolve));
+    await rename(from, to);
+  });
+  syncBuiltinESMExports();
+  const activities = [], contexts = [];
+  const bridge = {
+    getContract: () => contract,
+    credentials: f.credentials,
+    onReady: () => () => {}, onThreadMessage: () => () => {}, onThreadCancel: () => () => {}, onCardAction: () => () => {},
+    async rpc(method, params) { if (method === 'thread.activity') activities.push(params); return {}; },
+  };
+  let oldWrite;
+  const host = new SessionHost(bridge, async context => {
+    contexts.push(context);
+    if (contexts.length === 1) {
+      oldWrite = context.session('old-claude-session').then(() => undefined, error => error);
+      // The runner can exit on abort while a previously-started write is still settling.
+      await new Promise(resolve => context.signal.addEventListener('abort', resolve, { once: true }));
+      return;
+    }
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {});
+    await context.session('new-claude-session');
+  }, { configDir: f.dir, runtime: 'Test', approvalTool: 'test' });
+  t.after(async () => {
+    mockedRename.mock.restore(); syncBuiltinESMExports();
+    for (const release of renames) release();
+    await host.close();
+  });
+  await host.start();
+  const first = message(), next = { ...message(), sessionId: 'abcdefabcdefabcdefabcdef' };
+  host.message(first);
+  await until(() => renames.length === 1, 'first session write');
+  host.message(next);
+  await new Promise(setImmediate);
+  assert.equal(contexts[0].signal.aborted, true);
+  assert.equal(contexts.length, 1);
+  assert.equal(activities.some(r => r.sessionId === next.sessionId), false);
+  renames[0]();
+  await until(() => renames.length === 2, 'queued invalidation');
+  assert.equal((await oldWrite)?.name, 'AbortError');
+  assert.equal(JSON.parse(await readFile(path, 'utf8'))[first.agentThreadId].sessionId, 'old-claude-session');
+  assert.equal(contexts.length, 1, 'new runner must not run before invalidation commits');
+  renames[1]();
+  await until(() => activities.some(r => r.deliveryId === next.deliveryId && r.state === 'idle'), 'rotated turn');
+  assert.equal(contexts[1].resume, undefined);
+  await assert.rejects(contexts[0].session('late-old-session'), { name: 'AbortError' });
+  const mapping = JSON.parse(await readFile(path, 'utf8'))[next.agentThreadId];
+  assert.equal(mapping.sessionId, 'new-claude-session');
+  assert.equal(mapping.niaSessionId, next.sessionId);
 });
 
 test('AskUserQuestion consumes the human reply without including it in the next backlog batch', async t => {

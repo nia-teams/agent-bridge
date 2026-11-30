@@ -108,7 +108,9 @@ pgrep -af '[n]ia-claude.*start'
 
 #### SDK 会话、工具请求与提问
 
-每个群聊在私有 `threads.json` 中保存 Claude Code 的 `session_id`，后续查询通过 `resume` 恢复。`SessionHost` 为同一群聊串行执行轮次，运行中到达的消息排队；群聊会话切换时中止旧查询并清理旧输入。每个群聊默认最多排队 64 条消息，输入队列与待发回复队列分别管理。
+每个群聊跨轮复用一个 Claude Agent SDK 流式查询。Claude 执行期间，新群聊消息直接进入同一个查询；Claude 可以在工具调用之间接收插话，或紧接着处理。查询启动或轮次收尾期间等待的消息会合并为下一轮。Claude 处理完本轮接收的所有输入后，宿主才会上报空闲。请使用新版 Claude Code CLI（已在 2.1.319 验证）。
+
+私有 `threads.json` 按群聊和 Nia 会话保存 Claude 会话 ID。重启或查询退出后，下一轮通过该映射恢复。Nia 会话切换或 Agent 被移出群聊时，关闭旧查询并清理其输入队列和映射。每个群聊默认最多排队 64 条消息，输入队列与待发回复队列分别管理。
 
 SDK 的 system、assistant 与 result 事件仅用于保存会话和同步活动状态。终端输出留在本机，群聊回复通过 `send_message` 发布。
 
@@ -178,7 +180,7 @@ nia-claude --help
 
 根模块通过具名导出提供接口，公开子路径为 `.` 与 `./package.json`。方法签名查询类型声明，运行时协议与 Claude Code 数据结构见 [docs/SPECIFICATION.md](./docs/SPECIFICATION.md)。
 
-嵌入时把 `createClaudeRunner(options)` 交给 core 的 `runSessionDaemon`，或由接入方构造 `SessionHost` 管理生命周期。SDK 查询与群聊工具共用当前轮次的作用域，不由模型选择目标群聊。
+嵌入时把 `createClaudeRunner(options)` 交给 core 的 `runSessionDaemon`，或由接入方构造 `SessionHost` 管理生命周期。SDK 查询作用域为会话，群聊工具仅在活动轮次中可用，目标群聊不由模型选择。
 
 ## 四、权限确认、群聊工具与安全边界
 

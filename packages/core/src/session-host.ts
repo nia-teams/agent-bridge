@@ -15,6 +15,10 @@ export interface TurnContext {
   callTool(name: string, args: Record<string, unknown>, toolCallId?: string): Promise<ToolCallResult>;
   systemPrompt: string; tools: BridgeToolDefinition[]; deliveryId: string;
   prompt: string; resume?: string; signal: AbortSignal; turnId: string;
+  /** Stable across turns; revoked on Nia session rotation, removal, or host shutdown. */
+  sessionSignal?: AbortSignal;
+  /** Register synchronous admission of more input to this turn. Declined input stays queued. */
+  onSteer?(accept: (prompt: string) => boolean): void;
   session(id: string): Promise<void>;
   activity(state: ActivityState, label?: string): Promise<void>;
   send(content: string, toolCallId?: string): Promise<void>;
@@ -22,10 +26,10 @@ export interface TurnContext {
   permission(tool: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<PermissionDecision>;
 }
 export type TurnResult = void;
-export type TurnRunner = (context: TurnContext) => Promise<TurnResult>;
+export type TurnRunner = ((context: TurnContext) => Promise<TurnResult>) & { close?(): Promise<void> };
 export interface SessionHostOptions { clientName?: string; avatar?: string; configDir: string; cwd?: string; runtime: string; approvalTool: string; fullAuto?: boolean; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void; maxQueuedMessages?: number }
-interface Active { finishing?: boolean; controller: AbortController; id: string }
-interface Thread { frame: ThreadMessage; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
+interface Active { frame: ThreadMessage; sessionSignal: AbortSignal; finishing?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
+interface Thread { frame: ThreadMessage; lifetime: AbortController; reset?: Promise<void>; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
 interface PendingCard { thread: Thread; active: Active; args: Record<string, unknown>; resolve(value: boolean): void }
 
 function comparableCwd(cwd: string): string {
@@ -33,7 +37,7 @@ function comparableCwd(cwd: string): string {
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
 }
 
-/** Shared turn lifecycle for runtimes whose query API runs one turn to completion. */
+/** Shared turn lifecycle for SDK runtimes, including runtimes that admit live input. */
 export class SessionHost {
   private readonly lease: ActivityLease;
   private readonly store: ThreadMapStore;
@@ -44,6 +48,7 @@ export class SessionHost {
   private readonly sleep = new IdleSleepGuard();
   private readonly unregister: Array<() => void> = [];
   private closed = false;
+  private closing?: Promise<void>;
   constructor(private readonly bridge: SessionBridge, private readonly runner: TurnRunner, private readonly options: SessionHostOptions) {
     this.lease = new ActivityLease(bridge, { intervalMs: options.activityRefreshMs, onError: error => this.report(error) });
     this.cwd = options.cwd ? resolve(options.cwd) : undefined;
@@ -52,11 +57,12 @@ export class SessionHost {
   private report(error: unknown): void { try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); } catch {} }
   async start(): Promise<void> {
     await this.store.load();
+    if (this.closed) return;
     this.unregister.push(this.bridge.onThreadMessage(frame => this.message(frame)), this.bridge.onThreadCancel(frame => this.cancel(frame)), this.bridge.onCardAction(frame => this.action(frame)));
   }
   private guard(): void { this.sleep.setActive([...this.threads.values()].some(t => t.active)); }
   private async activity(thread: Thread, frame: ThreadMessage, active: Active, state: ActivityState, label?: string, errorMessage?: string): Promise<void> {
-    if (thread.active !== active || frame.sessionId !== thread.frame.sessionId) return;
+    if (thread.active !== active || active.sessionSignal.aborted) return;
     if (state !== 'idle' && (active.finishing || active.controller.signal.aborted)) return;
     if (state !== 'idle') return this.lease.report(frame.agentThreadId, frame.sessionId, state, { label, signal: active.controller.signal });
     this.lease.clear(frame.agentThreadId);
@@ -67,9 +73,14 @@ export class SessionHost {
   message(frame: ThreadMessage): void {
     if (this.closed) throw new Error('Session host is closed');
     let thread = this.threads.get(frame.agentThreadId);
-    if (!thread) { thread = { frame, queue: [] }; this.threads.set(frame.agentThreadId, thread); }
+    if (!thread) { thread = { frame, queue: [], lifetime: new AbortController() }; this.threads.set(frame.agentThreadId, thread); }
     if (thread.frame.groupChatId !== frame.groupChatId) throw new Error('Thread GroupChat identity changed');
-    if (thread.frame.sessionId !== frame.sessionId) { this.lease.clear(frame.agentThreadId); thread.active?.controller.abort(); thread.queue.length = 0; thread.question = undefined; }
+    if (thread.frame.sessionId !== frame.sessionId || thread.lifetime.signal.aborted) {
+      this.lease.clear(frame.agentThreadId); thread.active?.controller.abort(); thread.lifetime.abort();
+      thread.queue.length = 0; thread.question = undefined; thread.lifetime = new AbortController();
+      const saved = this.store.get(frame.agentThreadId);
+      if (saved?.groupChatId === frame.groupChatId) void this.forget(frame.agentThreadId, thread).catch(error => this.report(error));
+    }
     thread.frame = frame;
     const question = thread.question;
     if (question) {
@@ -84,21 +95,36 @@ export class SessionHost {
         thread.question = undefined; question.resolve(answers); return;
       }
     }
+    const active = thread.active;
+    if (!thread.queue.length && active && !active.finishing && !active.controller.signal.aborted && active.steer?.(resolveThreadPrompt(frame))) {
+      active.frame = frame;
+      return;
+    }
     if (thread.queue.length >= (this.options.maxQueuedMessages ?? 64)) throw new Error('Runtime message queue is full');
     thread.queue.push(frame);
     if (!thread.worker) this.work(thread);
   }
   private work(thread: Thread): void {
     const task = this.drain(thread); thread.worker = task;
-    void task.finally(() => { thread.worker = undefined; if (thread.queue.length && !this.closed) this.work(thread); }).catch(e => this.report(e));
+    void task.finally(() => {
+      thread.worker = undefined;
+      this.prune(thread);
+      if (thread.queue.length && !this.closed) this.work(thread);
+    }).catch(e => this.report(e));
   }
   private async drain(thread: Thread): Promise<void> {
     while (thread.queue.length && !this.closed) {
+      if (thread.reset) {
+        // Invalidation is ordered behind any previous mapping writes. Select
+        // the batch only after it settles: another rotation may replace it.
+        await thread.reset.catch(() => {}); // The rotation/cancel handler reports failures.
+        continue;
+      }
       const sessionId = thread.queue[0]!.sessionId;
       const boundary = thread.queue.findIndex(frame => frame.sessionId !== sessionId);
       const batch = thread.queue.splice(0, boundary === -1 ? thread.queue.length : boundary);
       const frame = batch.at(-1)!;
-      const active: Active = { controller: new AbortController(), id: randomUUID() };
+      const active: Active = { frame, sessionSignal: thread.lifetime.signal, controller: new AbortController(), id: randomUUID() };
       thread.active = active; this.guard();
       const signal = active.controller.signal;
       let idleSynced = false;
@@ -106,9 +132,11 @@ export class SessionHost {
         const saved = this.store.get(frame.agentThreadId);
         if (saved && saved.groupChatId !== frame.groupChatId) throw new Error('Stored session belongs to another GroupChat');
         const cwd = this.cwd;
-        const resume = saved?.cwd && cwd && comparableCwd(saved.cwd) !== comparableCwd(cwd) ? undefined : saved?.sessionId;
+        const resume = saved && (!saved.niaSessionId || saved.niaSessionId === frame.sessionId) &&
+          (!saved.cwd || !cwd || comparableCwd(saved.cwd) === comparableCwd(cwd)) ? saved.sessionId : undefined;
         let usedTool = false;
         await this.activity(thread, frame, active, 'executing', `Thinking in ${this.options.runtime}…`);
+        signal.throwIfAborted();
         const contract = this.bridge.getContract();
         if (!contract) throw new Error('Bridge contract is missing');
         const callTool = async (name: string, args: Record<string, unknown>, toolCallId: string = randomUUID()): Promise<ToolCallResult> => {
@@ -125,8 +153,15 @@ export class SessionHost {
           const result = await this.bridge.rpc('tool.call', { sessionId: frame.sessionId, toolCallId, name, arguments: args }, signal);
           return { content: typeof result.content === 'string' ? result.content : JSON.stringify(result), ...(result.isError ? { isError: true } : {}) };
         };
-        const context: TurnContext = { ...contract, deliveryId: frame.deliveryId, prompt: batch.map(resolveThreadPrompt).join('\n\n'), resume, signal, turnId: active.id,
-          session: async id => { signal.throwIfAborted(); if (!id) throw new Error('Empty runtime session id'); await this.store.set(frame.agentThreadId, { sessionId: id, groupChatId: frame.groupChatId, updatedAt: new Date().toISOString(), cwd }); },
+        const context: TurnContext = { ...contract, deliveryId: frame.deliveryId, prompt: batch.map(resolveThreadPrompt).join('\n\n'), resume, signal, turnId: active.id, sessionSignal: active.sessionSignal,
+          onSteer: accept => { signal.throwIfAborted(); active.steer = accept; },
+          session: async id => {
+            signal.throwIfAborted(); active.sessionSignal.throwIfAborted();
+            if (active.finishing || thread.active !== active) throw new Error('Turn is completing');
+            if (!id) throw new Error('Empty runtime session id');
+            await this.store.set(frame.agentThreadId, { sessionId: id, groupChatId: frame.groupChatId, updatedAt: new Date().toISOString(), cwd, niaSessionId: frame.sessionId });
+            signal.throwIfAborted(); active.sessionSignal.throwIfAborted();
+          },
           activity: (state, label) => this.activity(thread, frame, active, state, label),
           callTool,
           send: async (content, toolCallId) => { const result = await callTool('send_message', { content }, toolCallId); if (result.isError) throw new Error(result.content); },
@@ -136,6 +171,7 @@ export class SessionHost {
         try { await this.runner(context); }
         catch (error) {
           if (!resume || signal.aborted || usedTool || !RuntimeMissingResultError.canRetry(error)) throw error;
+          active.steer = undefined;
           await this.store.delete(frame.agentThreadId);
           signal.throwIfAborted();
           await this.runner({ ...context, resume: undefined });
@@ -143,7 +179,7 @@ export class SessionHost {
         signal.throwIfAborted();
         active.finishing = true;
         this.lease.clear(frame.agentThreadId);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: frame.deliveryId }, shouldSyncActivity: () => thread.active === active && thread.frame.sessionId === frame.sessionId, signal });
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
         idleSynced = true;
       } catch (error) {
         active.finishing = true;
@@ -151,17 +187,17 @@ export class SessionHost {
           this.report(error); this.lease.clear(frame.agentThreadId);
           const errorMessage = error instanceof Error ? error.message : String(error);
           try {
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: frame.deliveryId, errorMessage }, shouldSyncActivity: () => thread.active === active && thread.frame.sessionId === frame.sessionId, signal });
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId, errorMessage }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
             idleSynced = true;
           } catch (queueError) {
-            if (!signal.aborted) { idleSynced = true; this.report(queueError); await this.activity(thread, frame, active, 'idle', undefined, errorMessage).catch(e => this.report(e)); }
+            if (!signal.aborted) { idleSynced = true; this.report(queueError); await this.activity(thread, active.frame, active, 'idle', undefined, errorMessage).catch(e => this.report(e)); }
           }
         }
       } finally {
         this.lease.clear(frame.agentThreadId);
         active.controller.abort(); thread.question = undefined;
         await this.cancelCards(thread, active);
-        if (!idleSynced && frame.sessionId === thread.frame.sessionId && thread.active === active) await this.activity(thread, frame, active, 'idle').catch(e => this.report(e));
+        if (!idleSynced && !active.sessionSignal.aborted && thread.active === active) await this.activity(thread, active.frame, active, 'idle').catch(e => this.report(e));
         if (thread.active === active) thread.active = undefined;
         this.guard();
       }
@@ -170,6 +206,7 @@ export class SessionHost {
   private async permission(thread: Thread, frame: ThreadMessage, active: Active, tool: string, input: Record<string, unknown>, toolSignal?: AbortSignal): Promise<PermissionDecision> {
     const signal = toolSignal ? AbortSignal.any([active.controller.signal, toolSignal]) : active.controller.signal;
     signal.throwIfAborted();
+    if (active.finishing || thread.active !== active) return { behavior: 'deny', message: 'Turn is completing' };
     if (tool === 'AskUserQuestion') return this.question(thread, frame, active, input, signal);
     if (this.options.fullAuto) return { behavior: 'allow', updatedInput: input };
     const cardId = `agent_bridge:${this.bridge.credentials.teamId}:approval:${randomUUID()}`;
@@ -224,16 +261,34 @@ export class SessionHost {
   private async cancelCards(thread: Thread, active: Active): Promise<void> {
     for (const [id, card] of this.cards) if (card.thread === thread && card.active === active) { this.cards.delete(id); card.resolve(false); }
   }
-  cancel(frame: ThreadCancel): void {
-    const thread = this.threads.get(frame.agentThreadId);
-    if (!thread || thread.frame.sessionId !== frame.sessionId) return;
-    thread.queue.length = 0; thread.active?.controller.abort();
+  private prune(thread: Thread): void {
+    const id = thread.frame.agentThreadId;
+    if (thread.lifetime.signal.aborted && !thread.worker && !thread.reset && this.threads.get(id) === thread) this.threads.delete(id);
   }
-  async close(): Promise<void> {
-    if (this.closed) return; this.closed = true;
+  private forget(id: string, thread?: Thread): Promise<void> {
+    const reset = this.store.delete(id).finally(() => {
+      if (thread?.reset === reset) { thread.reset = undefined; this.prune(thread); }
+    });
+    if (thread) thread.reset = reset;
+    return reset;
+  }
+  cancel(frame: ThreadCancel): void | Promise<void> {
+    const thread = this.threads.get(frame.agentThreadId);
+    if (thread && (thread.frame.sessionId !== frame.sessionId || thread.frame.groupChatId !== frame.groupChatId)) return;
+    if (thread) { thread.queue.length = 0; thread.active?.controller.abort(); }
+    if (frame.reason !== 'removed_from_group') return;
+    thread?.lifetime.abort();
+    const saved = this.store.get(frame.agentThreadId);
+    if (saved?.groupChatId === frame.groupChatId && (!saved.niaSessionId || saved.niaSessionId === frame.sessionId)) return this.forget(frame.agentThreadId, thread);
+    if (thread) { this.prune(thread); return thread.reset; }
+  }
+  close(): Promise<void> { return this.closing ??= this.shutdown(); }
+  private async shutdown(): Promise<void> {
+    this.closed = true;
     for (const off of this.unregister) off();
-    for (const thread of this.threads.values()) { thread.queue.length = 0; thread.active?.controller.abort(); }
+    for (const thread of this.threads.values()) { thread.queue.length = 0; thread.lifetime.abort(); thread.active?.controller.abort(); }
     this.lease.close(); this.publications.close(); this.sleep.close();
-    await Promise.all([...this.threads.values()].map(t => t.worker));
+    await Promise.allSettled([...this.threads.values()].flatMap(t => [t.worker, t.reset]));
+    try { await this.runner.close?.(); } finally { this.threads.clear(); }
   }
 }

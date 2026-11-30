@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { defaultConfigDir } from '../dist/credentials.js';
 import { resolveClaudeBinary } from '../dist/runner.js';
 import { contract } from '../../core/tests/helpers.mjs';
@@ -57,9 +58,13 @@ test('Claude runner supplies custom spawning only for batch and CommonJS entries
     pattern: /import \{([^}]+)\} from '@anthropic-ai\/claude-agent-sdk';/,
     statement: 'const {$1} = MOCK;',
     values: {
-      query({ options }) {
+      query({ prompt, options }) {
         captured = options;
-        return { async *[Symbol.asyncIterator]() { yield { type: 'result', subtype: 'success', result: 'done' }; }, close() {} };
+        return { async *[Symbol.asyncIterator]() {
+          const input = (await prompt[Symbol.asyncIterator]().next()).value;
+          assert.equal(input.message.content, 'hello');
+          yield { type: 'result', subtype: 'success', result: 'done', user_message_uuid: input.uuid };
+        }, close() {} };
       },
       tool: () => ({}), createSdkMcpServer: () => ({ instance: { async close() {} } }),
     },
@@ -75,6 +80,42 @@ test('Claude runner supplies custom spawning only for batch and CommonJS entries
     if (customSpawn) assert.equal(typeof captured.spawnClaudeCodeProcess, 'function');
     assert.equal(captured.strictMcpConfig, true);
   }
+});
+
+test('Claude query stays open at idle and session revocation disposes both stream ends', async t => {
+  const dir = await directory(t);
+  const binary = join(dir, 'claude.mjs');
+  await writeFile(binary, '// test CLI');
+  const output = new PassThrough({ objectMode: true });
+  let start, closes = 0, returns = 0;
+  const opened = new Promise(resolve => { start = resolve; });
+  const { createClaudeRunner } = await loadWithMocks(t, '../dist/runner.js', {
+    pattern: /import \{([^}]+)\} from '@anthropic-ai\/claude-agent-sdk';/,
+    statement: 'const {$1} = MOCK;',
+    values: { query({ prompt }) {
+      start(prompt);
+      return { [Symbol.asyncIterator]: () => output[Symbol.asyncIterator](), close() { ++closes; output.end(); }, async return() { ++returns; } };
+    } },
+  });
+  const runner = createClaudeRunner({ cwd: dir, claudeBin: binary });
+  t.after(() => runner.close());
+  const scope = new AbortController(), turn = new AbortController();
+  const task = runner({ ...contract, prompt: 'hello', sessionSignal: scope.signal, signal: turn.signal, session: async () => {} });
+  const stream = await opened;
+  const input = stream[Symbol.asyncIterator]();
+  const first = (await input.next()).value;
+  const end = input.next().then(next => next.done, error => error.code === 'ERR_STREAM_PREMATURE_CLOSE');
+  output.write({ type: 'result', subtype: 'success', user_message_uuid: first.uuid });
+  await task;
+  turn.abort();
+  assert.equal(stream.destroyed, false, 'a completed turn must not close its session');
+  assert.equal(closes, 0);
+  scope.abort();
+  await runner.close();
+  assert.equal(await end, true, 'closing the session must release the pending SDK input read');
+  assert.equal(stream.destroyed, true);
+  assert.equal(closes, 1);
+  assert.equal(returns, 1);
 });
 
 test('Claude pairing supplies product identity and default config directory while preserving overrides', async t => {

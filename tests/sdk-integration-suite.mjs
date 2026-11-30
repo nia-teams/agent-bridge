@@ -10,7 +10,7 @@ export function sessionIntegrationSetup(runtime, createRunner, binKey, approvalT
     const f = await fixture(t), errors = [];
     const bridge = new BridgeClient(f.credentials, { rpcTimeoutMs: 300, reconnectBaseMs: 10 });
     const contexts = [], runner = createRunner({ cwd: f.dir, [binKey]: executable, ...runnerOptions, ...extra });
-    const host = new SessionHost(bridge, context => { contexts.push(context); return runner(context); }, { configDir: f.dir, runtime, approvalTool, approvalTimeoutMs: 2000, onError: e => errors.push(e), ...extra });
+    const host = new SessionHost(bridge, Object.assign(context => { contexts.push(context); return runner(context); }, { close: runner.close }), { configDir: f.dir, runtime, approvalTool, approvalTimeoutMs: 2000, onError: e => errors.push(e), ...extra });
     await host.start(); await bridge.start(); t.after(async () => { await host.close(); bridge.close(); });
     return { f, host, errors, contexts };
   }

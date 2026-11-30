@@ -87,7 +87,7 @@ AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `
 | 适配器 | 上游执行接口 | 群聊上下文 | 工具权限 |
 | --- | --- | --- | --- |
 | Codex | `codex app-server` JSON-RPC | 持久化的 Codex thread | 默认免确认；可选 TaskBar 确认 |
-| Claude Code 后台 | Claude Agent SDK `query()` | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
+| Claude Code 后台 | Claude Agent SDK 流式 `query()`，支持轮内插话 | 每群独立的持久 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | 豆包 | 桌面 Cookie + HTTP Runtime 或官方 CLI | 后端前缀隔离的持久会话 | 默认免确认；使用豆包权限模式 |
 | DSH | DeepSeek Harness / Cordis 服务 | 每群独立 Harness 会话 | 工具审批与审批提问映射 TaskBar |

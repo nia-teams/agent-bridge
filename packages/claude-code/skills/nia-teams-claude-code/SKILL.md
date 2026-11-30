@@ -22,7 +22,7 @@ Connect local Claude Code to Nia Teams as an Agent with two-way GroupChat commun
 
 ## Runtime and trust boundaries
 
-- Claude Agent SDK owns inference and local tools; core `SessionHost` owns per-GroupChat sessions, cancellation, publications, and signed permissions. Chats share the selected filesystem workspace.
+- Claude Agent SDK keeps a streaming session per GroupChat, so follow-ups can steer work already underway. Core `SessionHost` owns session routing, cancellation, publications, and signed permissions. Chats share the selected filesystem workspace.
 - Every GroupChat reply uses explicit `send_message`; turn-end text stays private. Use `chat_history` for earlier context and sender/member IDs for `<mention userId="<24-hex-id>" />` notifications.
 - `AskUserQuestion` waits for the invoking human in GroupChat.
 - Full-auto is the default to avoid too many per-tool approval cards in GroupChat during normal coding turns. Use `--require-approval` on `connect` or `start` when the local operator wants per-tool TaskBar confirmation. Match the signed action to the card, tool, and arguments.

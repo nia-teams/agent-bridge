@@ -107,7 +107,9 @@ GroupChats have separate model contexts but share the files, repository, and loc
 
 #### SDK sessions, tool requests, and questions
 
-Private `threads.json` stores each GroupChat’s Claude Code `session_id`; later queries pass it as `resume`. `SessionHost` serializes turns within a chat and queues incoming messages. Nia session rotation aborts the old query and clears old inputs. Each chat admits up to 64 queued messages by default; input admission and outgoing publication queues are separate.
+Each GroupChat keeps one streaming Claude Agent SDK query open across turns. While Claude is working, new GroupChat messages go directly to that query; Claude can pick them up between tool rounds or run them immediately afterward on the same query. Messages waiting during startup or turn completion are batched into the next turn. The host reports idle after Claude finishes all inputs admitted to the turn. Use a current Claude Code CLI (streaming verified with 2.1.319).
+
+Private `threads.json` stores the Claude session ID for each GroupChat and Nia session. After a restart or query exit, the next turn resumes from that mapping. Nia session rotation and removal close the old query and discard its backlog and mapping. Each chat admits up to 64 queued messages by default; input and publication queues are separate.
 
 SDK system, assistant, and result events drive session persistence and activity only. Terminal output stays on the host; GroupChat replies are published through `send_message`.
 
@@ -178,7 +180,7 @@ For compatibility, `--full-auto` matches the default and cannot be combined with
 
 The root module provides named exports; public export-map paths are `.` and `./package.json`. Read declarations for exact signatures and [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) for runtime and Claude Code contracts.
 
-For embedding, pass `createClaudeRunner(options)` to core `runSessionDaemon`, or own a `SessionHost` lifecycle. SDK queries and GroupChat tools share the active turn scope; models do not choose a destination chat.
+For embedding, pass `createClaudeRunner(options)` to core `runSessionDaemon`, or own a `SessionHost` lifecycle. The streaming query lives for the session; GroupChat tools only run within its active turn. Models do not choose a destination chat.
 
 ## 4. Approvals, GroupChat Tools & Security Boundaries
 
