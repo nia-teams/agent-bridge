@@ -15,7 +15,7 @@ async function loadWindowsRunner(home, nativeWindowsPaths = false) {
     .replace("import { homedir, platform } from 'node:os';", `const homedir = () => ${JSON.stringify(home)}, platform = () => 'win32';`)
     .replace("'@tencent-ai/agent-sdk'", asUrl('@tencent-ai/agent-sdk'))
     .replace("'@nia-teams/agent-bridge-core'", JSON.stringify(new URL('../../core/dist/index.js', runnerUrl).href))
-    .replace("import { basename, dirname, join } from 'node:path';", nativeWindowsPaths ? "import { win32 } from 'node:path'; const { basename, dirname, join } = win32;" : "$&");
+    .replace("import { basename, dirname, join, resolve } from 'node:path';", nativeWindowsPaths ? "import { win32 } from 'node:path'; const { basename, dirname, join, resolve } = win32;" : "$&");
   return import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { workBuddyElectron, workBuddyBundleEnvironment };').toString('base64')}`);
 }
 

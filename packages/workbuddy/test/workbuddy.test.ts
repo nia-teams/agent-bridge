@@ -5,16 +5,20 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createCipheriv, randomBytes } from 'node:crypto';
 
 // This workspace targets Node 20; the test entrypoint transpiles this file in memory.
 const require = createRequire(join(process.cwd(), 'package.json'));
 const { build } = require('esbuild');
 
-test('WorkBuddy runner passes bundle and configuration overrides to SDK query', async t => {
+test('WorkBuddy runner passes bundle and configuration overrides to the SDK session', async t => {
+  const capture = new AsyncLocalStorage();
+  globalThis.workBuddyEnvCapture = capture;
+  t.after(() => { delete globalThis.workBuddyEnvCapture; });
   const home = await mkdtemp(join(tmpdir(), 'workbuddy-env-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const keys = ['CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE', 'CODEBUDDY_AUTH_TOKEN', 'ACC_USER_ID', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'LOCALAPPDATA', 'CODEBUDDY_MODEL'];
+  const keys = ['CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE', 'CODEBUDDY_AUTH_TOKEN', 'ACC_USER_ID', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'LOCALAPPDATA', 'CODEBUDDY_MODEL', 'CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS'];
   const original = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const key of keys) {
@@ -30,8 +34,19 @@ test('WorkBuddy runner passes bundle and configuration overrides to SDK query', 
         name: 'mock-sdk-boundary',
         setup(build) {
           const modules = {
-            '@tencent-ai/agent-sdk': `export const query = input => input; export const tool = () => ({}); export const createSdkMcpServer = () => ({ instance: { close: async () => {} } });`,
-            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export const consumeSdkQuery = input => input; export class RuntimeMissingResultError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
+            '@tencent-ai/agent-sdk': `export function unstable_v2_createSession(options) {
+              const result = globalThis.workBuddyEnvCapture.getStore();
+              result.options = options;
+              const transport = { options: {}, start() {}, sendUserMessage() {}, sendControlRequest() {}, closed: false };
+              let read = false;
+              return { _transport: transport, async send(input) { result.prompt = input.message.content; }, close() { transport.closed = true; }, async *stream() {
+                if (read) return;
+                read = true;
+                yield { type: 'result', subtype: 'success', result: 'done' };
+              } };
+            }
+            export const unstable_v2_resumeSession = (_, options) => unstable_v2_createSession(options);`,
+            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export class RuntimeMissingResultError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
             'node:os': `export const homedir = () => ${JSON.stringify(home)}; export const platform = () => ${JSON.stringify(platformName)};`,
           };
           build.onResolve({ filter: /^(@tencent-ai\/agent-sdk|@nia-teams\/agent-bridge-core|node:os)$/ }, args => ({ path: args.path, namespace: 'mock' }));
@@ -39,7 +54,15 @@ test('WorkBuddy runner passes bundle and configuration overrides to SDK query', 
         },
       }],
     });
-    return (await import(`data:text/javascript;base64,${Buffer.from((bundled.outputFiles[0].text + '\n//# sourceURL=workbuddy-runner-test.js')).toString('base64')}`)).createWorkBuddyRunner;
+    const factory = (await import(`data:text/javascript;base64,${Buffer.from((bundled.outputFiles[0].text + '\n//# sourceURL=workbuddy-runner-test.js')).toString('base64')}`)).createWorkBuddyRunner;
+    return options => {
+      const runner = factory(options);
+      return async context => {
+        const result = {};
+        await capture.run(result, () => runner(context));
+        return result;
+      };
+    };
   }
   const createWorkBuddyRunner = await loadRunner();
   const appBinary = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
@@ -51,7 +74,7 @@ test('WorkBuddy runner passes bundle and configuration overrides to SDK query', 
     });
   }
   function expected(configDir) {
-    return { CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1', CODEBUDDY_FORCE_HEADLESS_BUNDLE: '1', CODEBUDDY_CONFIG_DIR: configDir, WORKBUDDY_CONFIG_DIR: configDir };
+    return { CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS: '1', CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1', CODEBUDDY_FORCE_HEADLESS_BUNDLE: '1', CODEBUDDY_CONFIG_DIR: configDir, WORKBUDDY_CONFIG_DIR: configDir };
   }
   await t.test('requires a concrete model before constructing an SDK runner', () => {
     const options = { cwd: home };
@@ -69,7 +92,7 @@ test('WorkBuddy runner passes bundle and configuration overrides to SDK query', 
       assert.throws(() => createWorkBuddyRunner({ ...options, model: '  ' }), hint);
     } finally { delete process.env.CODEBUDDY_MODEL; }
   });
-  await t.test('passes the trimmed explicit or environment model to SDK query', async () => {
+  await t.test('passes the trimmed explicit or environment model to the SDK session', async () => {
     process.env.CODEBUDDY_MODEL = '  kimi-k2.6  ';
     try {
       assert.equal((await invoke(appBinary, undefined, '  glm-5.3  ')).options.model, 'glm-5.3');
@@ -77,7 +100,7 @@ test('WorkBuddy runner passes bundle and configuration overrides to SDK query', 
     } finally { delete process.env.CODEBUDDY_MODEL; }
   });
   await t.test('ordinary CLI without ~/.workbuddy retains SDK environment defaults', async () => {
-    assert.equal((await invoke('/usr/local/bin/codebuddy')).options.env, undefined);
+    assert.deepEqual((await invoke('/usr/local/bin/codebuddy')).options.env, { CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS: '1' });
   });
   await t.test('app binary forces lite/headless bundles even without a config cache', async () => {
     const result = await invoke();
@@ -316,7 +339,7 @@ test('real agent-sdk spawns WorkBuddy desktop ESM and standard CLI installations
   await writeFile(binary, '#!/usr/bin/env node\nthrow new Error("SDK executed desktop wrapper");\n');
   await chmod(binary, 0o755);
   const fixture = (await readFile(join(process.cwd(), '../../tests/fixtures/mock-sdk-cli.mjs'), 'utf8'))
-    .replace("log({ kind: 'spawn', args });", `log({ kind: 'spawn', args, entry: process.argv[1], cwd: process.cwd(), env: Object.fromEntries(['PATH', 'HOME', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE'].map(key => [key, process.env[key]])) });`);
+    .replace("log({ kind: 'spawn', args, cwd: process.cwd() });", `log({ kind: 'spawn', args, entry: process.argv[1], cwd: process.cwd(), env: Object.fromEntries(['PATH', 'HOME', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE'].map(key => [key, process.env[key]])) });`);
   await writeFile(lite, fixture.replace('async function turn() {', `async function turn() {
     if (prompt === 'invalid-auth') {
       process.stderr.write('Invalid OIDC token\\n', () => process.exit(1));

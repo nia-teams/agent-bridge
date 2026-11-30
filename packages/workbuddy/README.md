@@ -113,7 +113,9 @@ GroupChats have separate model contexts but share the files, repository, and loc
 
 #### SDK sessions, tool requests, and questions
 
-Private `threads.json` stores each GroupChat’s CodeBuddy session ID and workspace. Changing `--cwd` starts a fresh runtime session in that chat without changing its pairing. If a resumed query ends without a result before using any tools, the bridge tries once with a fresh session. Authentication failures require signing in again. `SessionHost` serializes turns within a chat and queues incoming messages. Nia session rotation aborts the old query and clears old inputs. Each chat admits up to 64 queued messages by default; input admission and outgoing publication queues are separate.
+Each GroupChat keeps a separate streaming CodeBuddy session across turns. Messages sent while WorkBuddy is working can steer the current turn. Messages that arrive while a turn is starting or completing are batched into the next turn. Use a current WorkBuddy or CodeBuddy CLI with stream-json steering support.
+
+Private `threads.json` stores each GroupChat’s CodeBuddy session ID and workspace so the bridge can resume after a restart. Changing `--cwd` starts a fresh runtime session without changing the pairing. If CodeBuddy explicitly says the saved session no longer exists, the bridge retries the original batch once in a new session. If a running session crashes, the bridge reports the error without resending messages it had already accepted. Switching the Nia session, removing the Agent from the GroupChat, or stopping the bridge closes the stream and its tool connections. Each chat can queue up to 64 messages by default; delivery and publication use separate queues.
 
 SDK system, assistant, and result events drive session persistence and activity only. Terminal output stays on the host; GroupChat replies are published through `send_message`.
 

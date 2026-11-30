@@ -11,7 +11,7 @@ Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates
 
 - WorkBuddy / CodeBuddy owns model execution, local tools, and upstream permissions; this bridge runs the CodeBuddy Agent SDK in the background without launching desktop UI or stealing focus.
 - Requires Node.js 20+ and an existing WorkBuddy desktop or standalone CodeBuddy CLI sign-in.
-- Each GroupChat keeps a persistent SDK session; all chats share the selected workspace.
+- Each GroupChat keeps a streaming SDK session across turns; all chats share the selected workspace. GroupChat messages can steer an active turn, or wait for the next turn during startup and completion.
 - Keep credentials in the local config directory (`0700` dir / `0600` file) and run one daemon per config directory.
 
 ## Setup & Daemon Launch

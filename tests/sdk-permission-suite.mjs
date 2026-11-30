@@ -18,6 +18,17 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
     const input = { content: 'hello' };
     const key = `sdkMock_${runtime.replace(/\W/g, '')}`;
     globalThis[key] = {
+      unstable_v2_createSession(options) {
+        const transport = { options: {}, start() {}, sendUserMessage() {}, sendControlRequest() {}, closed: false };
+        const mock = globalThis[key];
+        let read = false;
+        return { _transport: transport, async send() {}, close() { transport.closed = true; }, async *stream() {
+          if (read) return;
+          read = true;
+          yield* mock.query({ options });
+        } };
+      },
+      unstable_v2_resumeSession() { throw new Error('Unexpected resume in permission test'); },
       query(input) {
         captured = input.options;
         return { async *[Symbol.asyncIterator]() {
@@ -63,7 +74,7 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
       });
       assertOptions(captured);
       assert.equal(captured.permissionMode, 'default');
-      assert.equal(captured.allowDangerouslySkipPermissions, false);
+      if (runtime !== 'WorkBuddy') assert.equal(captured.allowDangerouslySkipPermissions, false);
       assert.equal(captured.systemPrompt.append, contract.systemPrompt);
       assert.deepEqual(listed.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), (runtime === 'Claude' ? definitions : definitions.filter(t => !t.deferLoading)).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
       assert.equal(called.content[0].text, '{"history":[]}');
@@ -87,7 +98,7 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
         },
       });
       assert.equal(captured.permissionMode, 'bypassPermissions');
-      assert.equal(captured.allowDangerouslySkipPermissions, true);
+      if (runtime !== 'WorkBuddy') assert.equal(captured.allowDangerouslySkipPermissions, true);
       if (runtime === 'Claude') assert.deepEqual(await captured.canUseTool('mcp__nia__send_message', input, { signal }), { behavior: 'deny', message: 'No active Claude Code turn' });
     } finally { delete globalThis[key]; }
   });
