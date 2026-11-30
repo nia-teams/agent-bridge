@@ -146,6 +146,7 @@ SDK 的 system、assistant 与 result 事件仅用于保存会话和同步活动
 - **`nia-workbuddy status` 报错或绑定不是目标 Agent**：核对当前系统用户、配置目录和服务地址。若尚未完成配对，或旧主机凭证因重绑、解绑而失效，重新执行 `nia-workbuddy pair` 并启动桥接进程。`status` 只显示保存的身份，不代表主机已在线。
 - **群里一直显示红色 `未连接`**：确认 `nia-workbuddy start` 进程仍在运行，检查守护进程日志（默认是配置目录中的 `daemon.log`）中的启动或连接错误，并用 `nia-workbuddy status` 核对群内 Agent 与保存的身份是否一致。若日志出现 `4409`，说明另一个连接接管了同一身份，应检查是否重复启动了进程。
 - **WorkBuddy / CodeBuddy 未登录或启动失败**：先在同一系统用户下运行 WorkBuddy 桌面端或 CodeBuddy CLI，完成登录，确认 Node.js 版本和可执行文件路径。模型产品的登录与 Nia Teams 配对是两件事，不能互相替代。
+- **出现 PID 校验 `EPERM` 或 `Unable to read WorkBuddy desktop credentials`**：常见原因是在 WorkBuddy 内置沙箱中拉起了守护进程（子进程会永久继承沙箱限制），或桌面登录凭证文件不可读。先确认同一系统用户下已登录 WorkBuddy，停止沙箱内的桥接进程，再改用系统自带终端（macOS「终端」/ iTerm、Windows PowerShell / Terminal）执行 `nia-workbuddy start --cwd "<路径>" --daemon --model "<模型ID>"`。
 - **任务已执行但没有回复**：检查守护进程日志中的运行或消息发布错误，确认任务未被取消，也未因群聊会话切换而中断。
 
 ## 三、CLI 参数、环境变量与包导出

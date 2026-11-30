@@ -4,7 +4,7 @@ import { clientBranding } from './branding.js';
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import { defaultConfigDir, loadCredentials, runPairingCli, runSessionDaemon, stopSessionDaemon } from '@nia-teams/agent-bridge-core';
-import { createWorkBuddyRunner, resolveCodeBuddyBinary, resolveWorkBuddyModel } from './runner.js';
+import { createWorkBuddyRunner, preflightWorkBuddyEnvironment, resolveCodeBuddyBinary, resolveWorkBuddyModel } from './runner.js';
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     'group-link': { type: 'string' }, 'agent-name': { type: 'string' }, 'no-browser': { type: 'boolean' }, 'no-start': { type: 'boolean' },
@@ -18,7 +18,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   const configDir = resolve(values['config-dir'] ?? defaultConfigDir('nia-teams-workbuddy', 'NIA_WORKBUDDY_CONFIG_DIR'));
   if (positionals[0] === 'connect') {
     const model = values['no-start'] ? undefined : resolveWorkBuddyModel(values.model);
-    if (model !== undefined) await resolveCodeBuddyBinary(values['codebuddy-bin']);
+    if (model !== undefined) {
+      const codebuddyBin = await resolveCodeBuddyBinary(values['codebuddy-bin']);
+      await preflightWorkBuddyEnvironment(codebuddyBin);
+    }
     await runConnectCli({ configDir, hostPrefix: 'workbuddy', ...clientBranding,
       groupLink: values['group-link'], agentName: values['agent-name'],
       serverUrl: values['server-url'], hostLabel: values.name ?? values.label, openBrowser: !values['no-browser'] });
@@ -35,6 +38,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (positionals[0] !== 'start') throw new Error('Unknown command: use connect, pair, status, start, or stop');
   const model = resolveWorkBuddyModel(values.model);
   const codebuddyBin = await resolveCodeBuddyBinary(values['codebuddy-bin']);
+  // The detached child runs start again without --daemon and checks in its own environment.
+  await preflightWorkBuddyEnvironment(codebuddyBin);
   if (await maybeRespawnDaemon(args, resolve(configDir, 'daemon.log'))) return;
 
   const cwd = resolve(values.cwd ?? process.cwd());

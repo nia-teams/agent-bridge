@@ -146,6 +146,7 @@ Type `@` in the composer and select the external Agent. Its activity becomes exe
 - **status fails**: Check OS user, config directory, file permissions, and completed pairing. A locally operated re-pair may be needed after rebind/unpair; diagnose network and origin failures before replacing credentials.
 - **Chat stays red Disconnected**: Inspect the daemon log (`daemon.log` in the config directory by default), saved Server, and chat Agent identity. Check for another process using the credentials. Close code `4409` means another connection took over.
 - **CodeBuddy login or startup fails**: Run the WorkBuddy desktop app or CodeBuddy CLI under the same OS user, sign in, and verify Node version and binary selection. CodeBuddy sign-in and Nia pairing are separate.
+- **`EPERM` on PID verification or `Unable to read WorkBuddy desktop credentials`**: Often caused by starting the daemon inside WorkBuddy’s built-in sandbox (which permanently restricts child processes) or unreadable desktop auth files. Verify WorkBuddy is signed in under the same OS user, stop any sandboxed bridge process, and run `nia-workbuddy start --cwd "<path>" --daemon --model "<model-id>"` from your system terminal (macOS Terminal / iTerm, Windows PowerShell / Terminal).
 - **Execution without a reply**: Check the daemon log for runtime or publication errors, and verify the turn was not canceled or interrupted by session rotation.
 
 ## 3. CLI, Environment & Package Exports

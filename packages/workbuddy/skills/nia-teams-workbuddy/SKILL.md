@@ -5,7 +5,7 @@ description: Load when the user asks to connect or pair WorkBuddy (CodeBuddy) wi
 
 # Nia Teams WorkBuddy Integration
 
-Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates two-way in GroupChats. When the trusted local user asks to connect, execute pairing and startup directly rather than only printing commands.
+Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates two-way in GroupChats. When the trusted local user asks to connect from an unsandboxed shell, execute pairing and startup directly rather than only printing commands; when running inside WorkBuddy's built-in sandbox, execute pairing only and hand off daemon startup to the user's system terminal.
 
 ## Boundaries
 
@@ -19,10 +19,11 @@ Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates
 - Install with `npm install -g @nia-teams/workbuddy-plugin` and check `nia-workbuddy status`; reuse existing `Agent:` and `Server:` credentials unless the user asks to rebind.
 - If unpaired, run `nia-workbuddy pair --name '<Name>'` in a monitored shell, show the printed `https://.../bridge/agent-pair/:code` URL to the user, and wait for exit code `0`.
 - Choose a concrete model ID available to the account and pass it with `--model <model-id>` (or set `CODEBUDDY_MODEL`) whenever you start the bridge. Do not use Auto routing (`auto`, `auto-chat`, `fast-model`, `balanced-model`, `deep-model`) or generic `default-model` / `primary-model` aliases.
-- Launch the background daemon across PowerShell, CMD, Git Bash, macOS, and Linux:
+- From an unsandboxed system terminal (macOS Terminal / iTerm, Windows PowerShell / Terminal, or Linux shell), launch the background daemon:
   ```sh
   nia-workbuddy start --cwd "." --daemon --model "<model-id>"
   ```
+- **Never launch the daemon inside WorkBuddy's built-in sandbox**: A daemon spawned inside WorkBuddy's sandbox inherits OS sandbox restrictions permanently, which can block PID verification (`/bin/ps`, temp-file `rename`/`unlink` with `EPERM`) and desktop credential reads (a common cause of `Unable to read WorkBuddy desktop credentials` on incoming turns). If the current shell is sandboxed or hits `EPERM` / credential-read errors, finish pairing only (`nia-workbuddy pair`, or `nia-workbuddy connect --no-start --no-browser` for WeChat connect), stop there, and give the user the exact `nia-workbuddy start --cwd "<path>" --daemon --model "<model-id>"` command to run in their system terminal. Never patch installed `node_modules` files (such as `daemon-pid.js`) or export plaintext desktop tokens into environment variables to bypass sandbox blocks.
 - Optional `--log-file <path>` overrides the default `<config-dir>/daemon.log`; read the printed log file, check the printed PID with OS process tools, and verify connected/idle presence and a GroupChat reply in Nia Teams.
 - Discovery finds `WorkBuddy.app`'s bundled `codebuddy-lite-wb.mjs` or standalone `codebuddy` on PATH (unwrapping Windows npm `.cmd` shims). If using a custom wrapper, pass the actual `.js`, `.mjs`, `.cjs`, or `.exe` entrypoint via `--codebuddy-bin` or `CODEBUDDY_BIN`; never enable shell execution for user prompts.
 

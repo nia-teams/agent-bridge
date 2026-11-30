@@ -116,6 +116,7 @@ try {
 } catch { process.exit(1); }
 `;
 const desktopTokenCache = new Map<string, { mtimeMs: number; token: Promise<string> }>();
+const systemTerminalHint = 'If you are using WorkBuddy’s built-in sandbox or terminal, run nia-workbuddy start from your system terminal (macOS Terminal or iTerm, Windows PowerShell or Terminal).';
 
 function desktopAuthDirectory(): string | undefined {
   switch (platform()) {
@@ -139,24 +140,29 @@ async function decryptDesktopToken(binary: string, authFilePath: string, signal:
   return new Promise<string>((resolve, reject) => {
     const child = execFile(workBuddyElectron(binary), ['-e', decryptDesktopTokenScript, authFilePath], { env, signal, timeout: 15_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
       // execFile errors include captured output: do not propagate them or their cause.
-      if (error) { reject(new Error('Unable to decrypt WorkBuddy desktop credentials; log in to WorkBuddy or set CODEBUDDY_AUTH_TOKEN')); return; }
+      if (error) {
+        reject(new Error(`Unable to decrypt WorkBuddy desktop credentials; log in to WorkBuddy or set CODEBUDDY_AUTH_TOKEN. ${systemTerminalHint}`));
+        return;
+      }
       try {
         const result = JSON.parse(stdout);
         if (typeof result.token !== 'string' || !result.token.trim()) throw new Error();
         resolve(result.token);
-      } catch { reject(new Error('WorkBuddy desktop credential decryption returned no token')); }
+      } catch { reject(new Error(`Unable to decrypt WorkBuddy desktop credentials: WorkBuddy desktop credential decryption returned no token. ${systemTerminalHint}`)); }
     });
     child.stdin?.end();
   });
 }
 async function workBuddyEnvironment(binary: string, signal: AbortSignal): Promise<Options['env']> {
+  signal.throwIfAborted();
   const env = await workBuddyBundleEnvironment(binary);
+  signal.throwIfAborted();
   if (process.env.CODEBUDDY_AUTH_TOKEN) return env;
   const authDir = desktopAuthDirectory();
   if (!authDir) return env;
   const files = await readdir(authDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return [];
-    throw new Error('Unable to read WorkBuddy desktop auth directory');
+    throw new Error(`Unable to read WorkBuddy desktop auth directory. ${systemTerminalHint}`);
   });
   const names = files.filter(file => file.isFile() && file.name.endsWith('.info')).map(file => file.name)
     .sort((a, b) => Number(b === 'workbuddy-desktop.info') - Number(a === 'workbuddy-desktop.info') || a.localeCompare(b));
@@ -164,8 +170,9 @@ async function workBuddyEnvironment(binary: string, signal: AbortSignal): Promis
     signal.throwIfAborted();
     const path = join(authDir, name);
     let text: string, mtimeMs: number;
-    try { mtimeMs = (await stat(path)).mtimeMs; text = await readFile(path, 'utf8'); }
-    catch { throw new Error('Unable to read WorkBuddy desktop credentials'); }
+    try { mtimeMs = (await stat(path)).mtimeMs; text = await readFile(path, { encoding: 'utf8', signal }); }
+    catch { signal.throwIfAborted(); throw new Error(`Unable to read WorkBuddy desktop credentials. ${systemTerminalHint}`); }
+    signal.throwIfAborted();
     let doc;
     try { doc = JSON.parse(text); } catch { continue; }
     const accessToken = doc?.auth?.accessToken;
@@ -189,6 +196,21 @@ async function workBuddyEnvironment(binary: string, signal: AbortSignal): Promis
     return result;
   }
   return env;
+}
+export async function preflightWorkBuddyEnvironment(binary: string, signal?: AbortSignal): Promise<void> {
+  const timeout = AbortSignal.timeout(20_000);
+  const preflightSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  preflightSignal.throwIfAborted();
+  // readdir and stat do not take an AbortSignal, so bound the wait as well.
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(preflightSignal.reason === timeout.reason
+      ? new Error(`WorkBuddy credential preflight timed out. ${systemTerminalHint}`)
+      : preflightSignal.reason);
+    preflightSignal.addEventListener('abort', onAbort, { once: true });
+  });
+  try { await Promise.race([workBuddyEnvironment(binary, preflightSignal), aborted]); }
+  finally { preflightSignal.removeEventListener('abort', onAbort); }
 }
 export function createWorkBuddyRunner(options: WorkBuddyOptions): TurnRunner {
   const model = resolveWorkBuddyModel(options.model);
