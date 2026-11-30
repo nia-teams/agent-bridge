@@ -37,7 +37,7 @@ nia-pi start --cwd "/path/to/workspace" --daemon
 
 ## 会话与工具权限
 
-每个群聊在 `<config-dir>/sessions` 下保存独立的 Pi 会话，但共用选定的工作目录和系统账号。会话文件丢失或无法加载时，可在发送提示词前新建会话；已经提交的提示词不会重发。Pi 的助手输出留在主机上。通过 `send_message` 将回复发到群里，用 `chat_history` 读取历史消息。要提醒某人，请从消息或成员列表取用真实 ID，并写成 `<mention userId="<userId>" />`。原始消息的发送者字段为 `messages[].authorId`，结构化频道可使用 `senderId`。
+每个群聊的当前 Nia 会话复用一个常驻 Pi RPC 进程，聊天记录保存在 `<config-dir>/sessions` 下。Pi 正在运行时，新消息可直接插入当前轮；启动期间或运行结束后收到的消息会合并到下一轮。各群聊共用选定的工作目录和系统账号。进程重启时会从磁盘恢复；会话文件丢失或无法加载时，会在发送提示词前新建会话。进程异常退出后不会重发已提交的输入。Pi 的助手输出留在主机上。通过 `send_message` 将回复发到群里，用 `chat_history` 读取历史消息。要提醒某人，请从消息或成员列表取用真实 ID，并写成 `<mention userId="<userId>" />`。原始消息的发送者字段为 `messages[].authorId`，结构化频道可使用 `senderId`。
 
 桥接程序保留 Pi 原有的工具权限，不为 Pi 工具新增 TaskBar 审批。后台运行时，扩展发起的交互对话框会被取消。请使用可信工作目录，限制运行账号的权限，并控制哪些成员可以调用外部 Agent。
 

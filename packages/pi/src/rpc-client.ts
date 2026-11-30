@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 
 export type RpcRecord = Record<string, unknown> & { type: string };
@@ -27,6 +28,7 @@ export class JsonlDecoder {
 export class PiRpcError extends Error {
   constructor(readonly command: string, message: string) { super(`Pi ${command}: ${message}`); }
 }
+export class PiRpcRejection extends PiRpcError {}
 export class PiExitError extends Error {
   constructor(code: number | string | null, readonly diagnostics: string) {
     super(`Pi RPC exited (${code ?? 'unknown'})${diagnostics ? `: ${diagnostics}` : ''}`);
@@ -42,12 +44,11 @@ export class PiRpcClient {
   private terminal?: Error;
   private stderr = '';
   private readonly closed: Promise<void>;
-  private readonly exited: Promise<Error>;
-  private failExit!: (error: Error) => void;
+  private readonly failures = new Set<(error: Error) => void>();
+  get failed(): boolean { return this.terminal !== undefined; }
   private closing?: Promise<void>;
 
   constructor(private readonly child: ChildProcessWithoutNullStreams) {
-    this.exited = new Promise(resolve => { this.failExit = resolve; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-8192); });
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.terminal) return;
@@ -58,7 +59,14 @@ export class PiRpcClient {
     child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') this.fail(error); });
     child.stdout.on('error', error => this.fail(error));
     this.closed = new Promise(resolve => {
+      let exitGrace: NodeJS.Timeout | undefined;
+      child.once('exit', (code, signal) => {
+        // Give stdout/stderr time to drain. Descendants may leave the pipes
+        // open indefinitely, in which case the exit must still end the run.
+        exitGrace = setTimeout(() => this.fail(new PiExitError(code ?? signal, this.stderr.trim())), 200);
+      });
       child.once('close', (code, signal) => {
+        clearTimeout(exitGrace);
         this.fail(new PiExitError(code ?? signal, this.stderr.trim()));
         resolve();
       });
@@ -77,7 +85,8 @@ export class PiRpcClient {
   private fail(error: Error): void {
     if (this.terminal) return;
     this.terminal = error;
-    this.failExit(error);
+    for (const listener of this.failures) listener(error);
+    this.failures.clear();
     for (const request of this.pending.values()) request.reject(error);
     this.pending.clear();
   }
@@ -89,7 +98,7 @@ export class PiRpcClient {
       if (!request) return;
       this.pending.delete(id);
       if (record.command !== request.command || typeof record.success !== 'boolean') request.reject(new PiRpcError(request.command, 'invalid response'));
-      else if (!record.success) request.reject(new PiRpcError(request.command, typeof record.error === 'string' ? record.error : 'request failed'));
+      else if (!record.success) request.reject(new PiRpcRejection(request.command, typeof record.error === 'string' ? record.error : 'request failed'));
       else request.resolve(record.data);
       return;
     }
@@ -114,14 +123,26 @@ export class PiRpcClient {
     return () => this.listeners.delete(listener);
   }
 
+  onFailure(listener: (error: Error) => void): () => void {
+    if (this.terminal) listener(this.terminal);
+    else this.failures.add(listener);
+    return () => { this.failures.delete(listener); };
+  }
+
   async whileAlive<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-    const outcome = await Promise.race([
-      work.then(value => ({ value })),
-      this.exited.then(error => ({ error })),
-    ]);
-    signal.throwIfAborted();
-    if ('error' in outcome) throw outcome.error;
-    return outcome.value;
+    let off!: () => void;
+    let cancellation!: ReturnType<typeof addAbortListener>;
+    try {
+      const outcome = await Promise.race([work, new Promise<never>((_, reject) => {
+        off = this.onFailure(reject);
+        cancellation = addAbortListener(signal, () => reject(signal.reason));
+      })]);
+      signal.throwIfAborted();
+      return outcome;
+    } finally {
+      off();
+      cancellation[Symbol.dispose]();
+    }
   }
 
   /** Send abort first; a hung Pi gets at most two seconds before termination. */

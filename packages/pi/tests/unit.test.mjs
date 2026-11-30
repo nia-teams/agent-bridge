@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate as immediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ToolHttpServer, connectDaemonArgs } from '@nia-teams/agent-bridge-core';
-import { PI_BRANDING, resolvePiBinary, validatePiOptions } from '../dist/index.js';
+import { createPiRunner, PI_BRANDING, resolvePiBinary, validatePiOptions } from '../dist/index.js';
 import { JsonlDecoder, PiRpcClient } from '../dist/rpc-client.js';
-import { LegacyTurnCompletion, promptDisposition } from '../dist/turn-completion.js';
+import { LegacyTurnCompletion, promptDisposition, steerDisposition } from '../dist/turn-completion.js';
 import extension from '../dist/pi-extension.js';
 
 const cli = fileURLToPath(new URL('../bin/nia-pi.mjs', import.meta.url));
@@ -37,6 +40,30 @@ test('Pi executable selection honors explicit paths over PI_BIN', async t => {
   await assert.rejects(resolvePiBinary(), /Cannot find pi at/);
   process.env.PI_BIN = mock;
   assert.equal(await resolvePiBinary(), mock);
+});
+
+for (const failure of ['mkdtemp', 'writeFile', 'spawn']) test(`Pi startup cleans up after a ${failure} failure`, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'nia-pi-startup-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const promptRoot = failure === 'mkdtemp' ? join(dir, 'missing') : dir;
+  for (const name of ['TMPDIR', 'TMP', 'TEMP']) setEnv(t, name, promptRoot);
+  const start = ToolHttpServer.prototype.start;
+  let endpoint;
+  const listener = t.mock.method(ToolHttpServer.prototype, 'start', async function () {
+    return endpoint = await start.call(this);
+  });
+  const runner = createPiRunner({ cwd: join(dir, 'missing-cwd'), configDir: dir, piBin: mock });
+  t.after(() => runner.close());
+  await assert.rejects(runner({
+    signal: new AbortController().signal, sessionSignal: new AbortController().signal,
+    systemPrompt: failure === 'writeFile' ? {} : 'system prompt', tools: [],
+    session: () => assert.fail('startup must not persist a session'),
+  }), { code: failure === 'writeFile' ? 'ERR_INVALID_ARG_TYPE' : 'ENOENT' });
+  assert.deepEqual(await readdir(dir), ['sessions']);
+  if (failure === 'spawn') {
+    assert.equal(listener.mock.callCount(), 1);
+    await assert.rejects(fetch(endpoint.url));
+  } else assert.equal(listener.mock.callCount(), 0);
 });
 
 test('the Pi avatar is a 256x256 PNG below 64 KiB', () => {
@@ -109,6 +136,12 @@ test('selects completion by the verified prompt response shape, not a version st
   assert.throws(() => promptDisposition({ disposition: 'unknown' }), /Invalid Pi RPC prompt disposition/);
 });
 
+test('steer checks modern dispositions and accepts legacy acknowledgments', () => {
+  assert.equal(steerDisposition(undefined), 'queued');
+  for (const disposition of ['queued', 'handled']) assert.equal(steerDisposition({ disposition }), disposition);
+  for (const value of [{ disposition: 'started' }, {}, null]) assert.throws(() => steerDisposition(value), /Invalid Pi RPC steer disposition/);
+});
+
 test('legacy settlement rejects busy and stale state and waits through future continuations', () => {
   const progress = new LegacyTurnCompletion();
   const idle = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
@@ -173,6 +206,18 @@ test('abort shutdown waits for acknowledgment, then EOF, then child close', { ti
   await immediate();
   assert.equal(finished, false, 'neither abort acknowledgment nor a live child error signals closure');
   child.emit('close', 0, null);
+  await closing;
+});
+
+test('an unexpected exit rejects the current RPC even if inherited pipes stay open', { timeout: 1500 }, async () => {
+  const child = rpcTestChild(123);
+  const rpc = new PiRpcClient(child);
+  const request = rpc.whileAlive(rpc.request('get_state'), new AbortController().signal);
+  child.stderr.write('crashed');
+  child.emit('exit', 7, null);
+  await assert.rejects(request, /Pi RPC exited \(7\): crashed/);
+  const closing = rpc.close();
+  child.emit('close', 7, null);
   await closing;
 });
 

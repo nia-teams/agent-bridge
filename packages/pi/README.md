@@ -37,7 +37,7 @@ Omit `--daemon` to run in the foreground. Check the reported PID and `<config-di
 
 ## Session and tool behavior
 
-Each chat retains its own local Pi session under `<config-dir>/sessions`. Chats still share the chosen workspace and OS account. A missing or unloadable session can be replaced before the prompt; a submitted prompt is never replayed. Pi's assistant output stays on the host. Use `send_message` to publish replies and `chat_history` to read earlier messages. For a notification, use `<mention userId="<userId>" />` with a received sender or member ID (`messages[].authorId` in raw frames, `senderId` in structured channels).
+Each GroupChat uses a persistent Pi RPC process for its current Nia session and saves its conversation under `<config-dir>/sessions`. Messages arriving during an active run can steer Pi; messages arriving during startup or after the run ends are batched into the next turn. Chats share the chosen workspace and OS account. If the child must restart, the bridge resumes from disk or starts fresh if the saved session is missing or unloadable. A crash never replays submitted input. Pi's assistant output stays on the host. Use `send_message` to publish replies and `chat_history` to read earlier messages. For a notification, use `<mention userId="<userId>" />` with a received sender or member ID (`messages[].authorId` in raw frames, `senderId` in structured channels).
 
 The bridge leaves Pi's native tool permissions in place. It does not add TaskBar approval for Pi runtime tools. Interactive dialogs from installed extensions are canceled in headless mode. Start only in a workspace you trust; limit the host account's permissions and control who can invoke the external Agent.
 

@@ -4,11 +4,15 @@ This adapter uses [Pi RPC](https://github.com/earendil-works/pi/blob/main/packag
 
 ## Turn lifecycle
 
-`SessionHost` resolves the GroupChat prompt, supplies `ready.systemPrompt` and `ready.tools`, and owns the `ThreadMapStore`. A turn starts one `pi --mode rpc` process in the selected workspace. `--append-system-prompt` points to a private temporary file, and `--session-dir` points to the adapter's local sessions directory. The adapter saves the absolute `get_state` response's `data.sessionFile`; the next turn opens it via `--session`.
+`SessionHost` resolves the GroupChat prompt, supplies `ready.systemPrompt` and `ready.tools`, and owns the `ThreadMapStore`. One `pi --mode rpc` child serves each live GroupChat/Nia session in the selected workspace, including across idle periods. `--append-system-prompt` points to a private temporary file, and `--session-dir` points to the adapter's local sessions directory. The bridge persists the absolute `get_state.data.sessionFile` and passes it to `--session` when it needs to start a replacement child. A missing file or a session-specific load failure permits one fresh start before any prompt is sent. Other startup failures surface to the host.
 
-Before prompting, a missing file or a session-specific load failure permits one fresh process. Other startup failures surface to the host. The adapter never replays a submitted `prompt`. On cancellation it requests `abort`, then terminates Pi if it has not exited after two seconds. Normal shutdown closes stdin first. Both paths clean up the MCP server and prompt file.
+A Nia session rotation, removal from the GroupChat, or host shutdown revokes the endpoint and closes the child and temporary prompt directory. User cancellation also closes the child; active cancellation sends `abort` first. Idle shutdown closes stdin; the bridge escalates to termination if Pi has not closed within two seconds. An unexpected exit closes the same resources. If a turn was active, the error is reported against its latest admitted delivery, and a subsequent turn starts a fresh process without replaying those inputs.
 
 The process transport frames UTF-8 records on LF, accepting a preceding CR. Responses match request IDs; event observation starts before `prompt`. A `tool_execution_start` event updates executing activity. Pi retains native tool permissions; headless extension `select`, `confirm`, `input`, and `editor` requests receive `extension_ui_response` with `cancelled: true`. Notifications and status updates need no reply.
+
+## Live steering
+
+Each host turn starts with RPC `prompt`. Once the prompt is acknowledged and Pi reports `agent_start`, the bridge can accept additional input through `SessionHost.onSteer` and send ordered `steer` requests. Modern Pi replies with `queued` or `handled`; legacy Pi acknowledges without `data`. The host batches input received during startup or after `agent_end` for the next turn. When a steer crosses the end boundary and Pi explicitly rejects it as idle, the bridge waits for settlement and prompts the rejected input and any unsent suffix on the same child, in order, before reporting idle. An acknowledged queue that remains unconsumed at settlement is reported as a turn error; the bridge does not replay inputs whose outcome is uncertain.
 
 ## Turn completion
 
@@ -19,4 +23,4 @@ The branch is selected from the acknowledgment shape, not the CLI version string
 
 ## Collaboration tools
 
-The bundled `dist/pi-extension.js` imports no Pi package. It reads a per-turn loopback endpoint and bearer token from the Pi child's environment, initializes MCP Streamable HTTP, registers `tools/list` entries with their supplied JSON Schemas, and forwards `tools/call` to core `ToolHttpServer`. Core handles `tool.call` on the authenticated bridge. The child does not receive the Nia signing key from the adapter. Only explicit calls such as `send_message` publish replies; Pi's assistant text stays local.
+The bundled `dist/pi-extension.js` imports no Pi package. It reads a per-session loopback endpoint and bearer token from the Pi child's environment, initializes MCP Streamable HTTP, registers `tools/list` entries with their supplied JSON Schemas, and forwards `tools/call` to core `ToolHttpServer`. Tool calls are dispatched to the current turn, including during steering, and refused while the process is idle. Core handles `tool.call` on the authenticated bridge. The child does not receive the Nia signing key from the adapter. Only explicit calls such as `send_message` publish replies; Pi's assistant text stays local.

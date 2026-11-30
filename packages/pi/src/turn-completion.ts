@@ -11,6 +11,15 @@ export function promptDisposition(data: unknown): 'handled' | 'started' | 'queue
   throw new Error('Invalid Pi RPC prompt disposition');
 }
 
+/** Legacy Pi acknowledges steer without data; modern Pi reports how it took the input. */
+export function steerDisposition(data: unknown): 'handled' | 'queued' {
+  if (data === undefined) return 'queued';
+  const disposition = data && typeof data === 'object' && !Array.isArray(data)
+    ? (data as Record<string, unknown>).disposition : undefined;
+  if (disposition === 'handled' || disposition === 'queued') return disposition;
+  throw new Error('Invalid Pi RPC steer disposition');
+}
+
 /** An idle snapshot is only useful if no lifecycle event crossed the request. */
 export class LegacyTurnCompletion {
   private awaitingEnd = false;
