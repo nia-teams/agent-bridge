@@ -4,9 +4,22 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BridgeClient, stableExternalAgentThreadId } from '@nia-teams/agent-bridge-core';
 import { AgyHost } from '../dist/index.js';
-import { callRelay } from '../dist/mcp-relay.js';
+import { mcpHttp } from './mcp-http.mjs';
 import { fixture, message, until, agentThreadId, teamId, contract } from '../../core/tests/helpers.mjs';
 const binary = fileURLToPath(new URL('./mock-agy.mjs', import.meta.url));
+function assertHttpMcp({ params }) {
+  assert.equal(params.mcpServers.length, 1);
+  const [config] = params.mcpServers;
+  assert.deepEqual(Object.keys(config).sort(), ['headers', 'name', 'type', 'url']);
+  assert.equal(config.type, 'http');
+  assert.equal(config.name, 'nia-teams');
+  assert.match(config.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  assert.equal(config.headers.length, 1);
+  assert.equal(config.headers[0].name, 'Authorization');
+  assert.match(config.headers[0].value, /^Bearer [A-Za-z0-9_-]{43}$/);
+  return config;
+}
+const mcpHistory = config => mcpHttp(config, { body: { id: 1, method: 'tools/call', params: { name: 'chat_history' } } });
 const idles = f => f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === 'idle');
 const sends = f => f.rpcs.filter(r => (r.method === 'tool.call' && r.params.name === 'send_message'));
 async function setup(t, options = {}) {
@@ -34,7 +47,7 @@ test('ACP initialize, private streaming text/thoughts, reuse one configured sess
   const init = e.find(e => e.method === 'initialize');
   assert.deepEqual(init.params, { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.3.3' } });
   const fresh = e.find(e => e.method === 'session/new'); assert.equal(fresh.params.systemPromptAppend, contract.systemPrompt);
-  assert.ok(fresh.params.mcpServers[0].env.every(e => typeof e.name === 'string'));
+  assertHttpMcp(fresh);
   const saved = JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'));
   for (const method of ['session/new', 'session/set_mode', 'session/set_model']) assert.equal(e.filter(e => e.method === method).length, 1);
   assert.equal(e.filter(e => e.method === 'session/resume').length, 0);
@@ -45,12 +58,22 @@ test('ACP initialize, private streaming text/thoughts, reuse one configured sess
 });
 const savedSession = { sessionId: 'v2:saved-acp', groupChatId: message().groupChatId, updatedAt: 'now' };
 
-test('explicit resume JSON-RPC error starts a new session and replaces the mapping', async t => {
-  const { f, host, events } = await setup(t, { saved: savedSession, env: { AGY_TEST_RESUME: 'error' } });
-  host.message(message('first')); await until(() => idles(f).length === 1);
+test('explicit resume JSON-RPC error revokes its scope before a new session opens and replaces the mapping', async t => {
+  const { f, host, events, errors } = await setup(t, { saved: savedSession, env: { AGY_TEST_RESUME: 'error' } });
+  host.message(message('use tools')); await until(() => idles(f).length === 1);
   const mapping = JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId];
   assert.notEqual(mapping.sessionId, savedSession.sessionId);
-  assert.deepEqual((await events()).filter(e => ['session/resume', 'session/new'].includes(e.method)).map(e => e.method), ['session/resume', 'session/new']);
+  const records = await events();
+  const attempts = records.filter(e => ['session/resume', 'session/new'].includes(e.method));
+  assert.deepEqual(attempts.map(e => e.method), ['session/resume', 'session/new']);
+  const [resumed, fresh] = attempts.map(assertHttpMcp);
+  assert.notEqual(resumed.headers[0].value, fresh.headers[0].value);
+  assert.equal(records.find(e => e.kind === 'failed-resume-before-error').status, 200);
+  assert.equal(records.find(e => e.kind === 'failed-resume-at-new').status, 403);
+  assert.equal((await mcpHistory(resumed)).status, 403);
+  assert.equal(sends(f).length, 1);
+  assert.equal(records.filter(e => e.kind === 'send' && !e.result.isError).length, 1);
+  assert.deepEqual(errors, []);
 });
 for (const verdict of ['approved','tampered','canceled','timeout']) test(`signed TaskBar permission ${verdict} selects the expected ACP option`, async t => {
   const { f, host, events, errors } = await setup(t, { fullAuto: false, approvalTimeoutMs: 250 });
@@ -161,7 +184,7 @@ test('abort while initialize is pending respects the two-second cancellation bou
   assert.ok(Date.now()-start<3500, 'host cleanup must not wait for the ten-second control timeout');assert.equal(sends(f).length,0);
 });
 
-test('real stdio MCP helper routes send/history and suppresses duplicate final text across turns', async t => {
+test('Streamable HTTP MCP routes send/history and suppresses duplicate final text across turns', async t => {
   const { f, host, events, errors } = await setup(t);
   host.message(message('use tools')); await until(() => sends(f).length === 1, 'MCP send', 10000);
   await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle'));
@@ -169,7 +192,11 @@ test('real stdio MCP helper routes send/history and suppresses duplicate final t
   await until(() => f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === 'idle').length === 2, 'both MCP turns completed', 10000);
   assert.deepEqual(sends(f).map(r => r.params.arguments.content), ['ACP interim','Second scoped update']);
   assert.equal(f.rpcs.filter(r => (r.method === 'tool.call' && r.params.name === 'chat_history')).length, 2);
-  assert.equal((await events()).filter(e => e.kind === 'send' && !e.result.isError).length, 2);
+  const records = await events();
+  assert.equal(records.filter(e => e.kind === 'send' && !e.result.isError).length, 2);
+  const inactive = await mcpHistory(assertHttpMcp(records.find(e => e.method === 'session/new')));
+  assert.equal(inactive.status, 200);
+  assert.deepEqual(await inactive.json(), { jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: 'Inactive tool scope' }] } });
   assert.deepEqual(errors, []);
 });
 
@@ -186,7 +213,9 @@ for (const resume of [false, true]) test(`ACP ${resume ? 'resume' : 'new'} merge
   const e = await events();
   assert.equal(e.filter(e => e.method === 'session/new').length, resume ? 0 : 1);
   assert.equal(e.filter(e => e.method === 'session/resume').length, resume ? 1 : 0);
-  assert.equal(e.find(e => e.method === (resume ? 'session/resume' : 'session/new')).params.systemPromptAppend, contract.systemPrompt);
+  const open = e.find(e => e.method === (resume ? 'session/resume' : 'session/new'));
+  assert.equal(open.params.systemPromptAppend, contract.systemPrompt);
+  assertHttpMcp(open);
   assert.deepEqual(e.filter(e => e.method === 'session/prompt').map(e => e.params.prompt[0].text), [[first.prompt, second.prompt, latest.prompt].join('\n\n')]);
   assert.deepEqual(e.find(e => e.kind === 'tools').result.tools, contract.tools);
   assert.equal(idles(f)[0].params.deliveryId, latest.deliveryId);
@@ -292,8 +321,12 @@ for (const reason of ['removed_from_group', 'rotation']) test(`${reason} cancels
   host.message(next);
   await until(() => f.rpcs.filter(r => r.method === 'card.upsert').length === 2);
   const opened = (await events()).filter(e => e.method === 'session/new');
-  const oldScope = Object.fromEntries(opened[0].params.mcpServers[0].env.map(({ name, value }) => [name, value]));
-  await assert.rejects(callRelay('chat_history', {}, oldScope.NIA_AGY_MCP_URL, oldScope.NIA_AGY_MCP_TOKEN), /Inactive tool scope/);
+  const [oldScope, newScope] = opened.map(assertHttpMcp);
+  assert.equal((await mcpHistory(oldScope)).status, 403);
+  const history = await mcpHistory(newScope);
+  assert.equal(history.status, 200);
+  assert.equal((await history.json()).result.isError, undefined);
+  assert.deepEqual(f.rpcs.filter(r => r.params.name === 'chat_history').map(r => r.params.sessionId), [next.sessionId]);
   await f.confirm(f.rpcs.filter(r => r.method === 'card.upsert').at(-1), { decision: 'canceled' });
   await until(() => idles(f).length === (reason === 'rotation' ? 1 : 2));
   await until(() => f.rpcs.some(r => r.method === 'card.cancel'));

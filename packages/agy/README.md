@@ -214,7 +214,7 @@ Nia Teams supplies the available collaboration tools, including chat management,
 
 - GroupChat tools belong to the active turn. After interruption or Nia session rotation, old requests cannot publish into the new GroupChat session.
 
-The bundled MCP service uses a temporary per-session credential that grants access to the current GroupChat only while a prompt is active. MCP helpers do not read the Nia Teams private key. See the [protocol specification](./docs/SPECIFICATION.md) for messages and request scope.
+The host serves GroupChat tools directly over loopback Streamable HTTP. A temporary Bearer token scoped to each ACP session authorizes tool calls for its GroupChat only while a prompt is active. See the [protocol specification](./docs/SPECIFICATION.md) for messages and request scope.
 
 Incoming prompts list `Members: Alice (<userId>), ...`; each message includes sender ID, timestamp, message ID, reply reference, and attachment transcripts. Generic headers may appear as `[chat:<chatId>] Alice (<userId>): ...`, or structured channels may expose `senderId`; raw bridge frames use `messages[].authorId`. Use `<mention userId="24-hex-id" />` with a received sender/member ID for native notifications.
 

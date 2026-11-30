@@ -32,20 +32,17 @@ The response must contain `result.protocolVersion === 1`. `agentCapabilities`, `
   "params": {
     "cwd": "/path/to/workspace",
     "mcpServers": [{
+      "type": "http",
       "name": "nia-teams",
-      "command": "<Node executable>",
-      "args": ["<installed package>/dist/mcp-server.js"],
-      "env": [
-        {"name": "NIA_AGY_MCP_URL", "value": "http://127.0.0.1:<ephemeral-port>/tool"},
-        {"name": "NIA_AGY_MCP_TOKEN", "value": "<ephemeral session capability>"}
-      ]
+      "url": "http://127.0.0.1:<ephemeral-port>/mcp",
+      "headers": [{"name": "Authorization", "value": "Bearer <ephemeral session capability>"}]
     }],
     "systemPromptAppend": "<ready.systemPrompt>"
   }
 }
 ```
 
-`mcpServers[].env` is an array of `{ name: string, value: string }`, not an environment object. Both session/new and session/resume include `systemPromptAppend` from `ready.systemPrompt`. The appended server instructions include native `<mention userId="member-id" />` syntax and publication/tool rules. A new result must include a nonblank `sessionId`:
+Both `session/new` and `session/resume` pass the HTTP MCP descriptor and include `systemPromptAppend` from `ready.systemPrompt`. The appended server instructions include native `<mention userId="member-id" />` syntax and publication/tool rules. A new result must include a nonblank `sessionId`:
 
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"sessionId":"00000000-0000-4000-8000-000000000001","models":{"availableModels":[],"currentModelId":"<upstream-model-id>"},"modes":{"currentModeId":"default","availableModes":[]}}}
@@ -54,10 +51,10 @@ The response must contain `result.protocolVersion === 1`. `agentCapabilities`, `
 A saved GroupChat mapping uses:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"00000000-0000-4000-8000-000000000001","cwd":"/path/to/workspace","mcpServers":[{"name":"nia-teams","command":"<Node executable>","args":["<installed package>/dist/mcp-server.js"],"env":[{"name":"NIA_AGY_MCP_URL","value":"http://127.0.0.1:<ephemeral-port>/tool"},{"name":"NIA_AGY_MCP_TOKEN","value":"<fresh session capability>"}]}]}}
+{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"00000000-0000-4000-8000-000000000001","cwd":"/path/to/workspace","mcpServers":[{"type":"http","name":"nia-teams","url":"http://127.0.0.1:<ephemeral-port>/mcp","headers":[{"name":"Authorization","value":"Bearer <fresh session capability>"}]}],"systemPromptAppend":"<ready.systemPrompt>"}}
 ```
 
-An explicit JSON-RPC error from resume permits `session/new`; transport failure, timeout, malformed response, and returned identity mismatch do not. A successful resume may omit `sessionId`; if supplied it must equal the saved ID. Core `ThreadMapStore` persists the ACP ID under `agentThreadId` alongside the Nia session ID, GroupChat ID, cwd, and timestamp. No second durable mapping is maintained in this package.
+An explicit JSON-RPC error from resume revokes that attempt's capability before `session/new` receives a fresh one. Transport failure, timeout, malformed response, and returned identity mismatch do not trigger fallback. A successful resume may omit `sessionId`; if supplied it must equal the saved ID. Core `ThreadMapStore` persists the ACP ID under `agentThreadId` alongside the Nia session ID, GroupChat ID, cwd, and timestamp. No second durable mapping is maintained in this package.
 
 Optional configuration follows session setup and precedes the prompt:
 
@@ -107,9 +104,11 @@ Use `allow_once` in full-auto or on verified opt-in approval and `reject_once` o
 
 ## 6. Scoped MCP transport
 
-The bundled `dist/mcp-server.js` uses `@modelcontextprotocol/sdk` stdio transport. It lists every `ready.tools` definition with `name`, `description`, and raw `inputSchema`; `deferLoading` is stripped because Antigravity has no native ToolSearch. Calls check the session's tool contract, route `send_message` through `PublicationQueue` and other tools directly to `tool.call`, and return the content string once with `isError` preserved. Nia Teams MCP names (`mcp__nia-teams__`, `nia-teams___`, or server name `nia-teams`) bypass duplicate local permission cards.
+The host serves Streamable HTTP MCP directly at `http://127.0.0.1:<ephemeral-port>/mcp`. Each ACP session receives a random 256-bit Bearer capability in its MCP descriptor. The relay creates no separate MCP transport session. It keeps the Bearer scope and its in-flight calls in memory for each ACP session, and revokes the scope and cancels its calls when the session is discarded. Missing, unknown, and revoked tokens receive HTTP `403`; the URL and token are not persisted. No MCP subprocess is needed.
 
-The daemon binds one ephemeral HTTP relay to `127.0.0.1`. Each opened session receives a random 256-bit capability. A helper uses the host's active turn for that session, with no model-selected routing. The capability is revoked when the session is discarded and grants no access between prompts. Unknown tools, wrong tokens, and stale/aborted contexts fail locally; argument validation belongs to Nia Teams. Bridge credentials and private keys are not sent to helpers. The URL and token are local process environment, not persistent state. Helpers restrict endpoints to loopback HTTP `/tool` and reject redirects.
+On `/mcp`, authenticated `POST` accepts JSON-RPC 2.0 up to 512 KiB. `initialize` advertises tools and echoes a supplied protocol version string (default `2025-03-26`); `ping` returns an empty result. A request ID must be a string or a finite number; request `params`, if present, must be an object. Notifications receive `202` with an empty body. `notifications/cancelled` aborts the in-flight tool call with the matching `params.requestId` in the same Bearer scope. `GET` returns `405` with `Allow: POST, DELETE` instead of opening an SSE stream, and `DELETE` acknowledges transport cleanup without revoking the Bearer scope. Other paths return `404`.
+
+`tools/list` returns every `ready.tools` definition with `name`, `description`, and `inputSchema`; `deferLoading` is omitted because Antigravity has no native ToolSearch. `tools/call` accepts only listed tools and routes them to the token's active turn, with no model-selected destination. Without an active turn it returns an MCP tool error (`isError: true`). `send_message` uses `PublicationQueue`; other tools go directly to `tool.call`. The content string is returned once and `isError` is preserved. Nia Teams MCP names (`mcp__nia-teams__`, `nia-teams___`, or server name `nia-teams`) bypass duplicate local permission cards.
 
 ## 7. Cancellation and process ownership
 

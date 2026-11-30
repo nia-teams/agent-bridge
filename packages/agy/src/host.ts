@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, resolveThreadPrompt,
   type BridgeClient, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
@@ -142,27 +141,37 @@ export class AgyHost {
       if (!client.available) throw new Error('ACP child is unavailable');
     };
     check();
-    const scope = this.relay.register({ tools: contract.tools, current: () => {
-      const active = thread.turn;
-      if (!active?.accepting || thread.session?.revoke !== scope.revoke) return;
-      return { signal: active.controller.signal, callTool: (name, args) => this.callTool(thread, active, name, args) };
-    } });
+    if (resume && this.sessions.has(resume)) throw new Error('ACP session is already bound to a GroupChat');
+    const registerScope = () => {
+      const registered = this.relay.register({ tools: contract.tools, current: () => {
+        const active = thread.turn;
+        if (!active?.accepting || thread.session?.revoke !== registered.revoke) return;
+        return { signal: active.controller.signal, callTool: (name, args, signal) => this.callTool(thread, active, name, args, signal) };
+      } });
+      return registered;
+    };
+    let scope = registerScope();
     let bound = false;
     let reservedResume: string | undefined;
+    const revokeUnbound = () => scope.revoke();
+    signal.addEventListener('abort', revokeUnbound, { once: true });
     try {
-      const params = { cwd: this.cwd, systemPromptAppend: contract.systemPrompt, mcpServers: [{ name: 'nia-teams', command: process.execPath, args: [fileURLToPath(new URL('./mcp-server.js', import.meta.url))], env: scope.env }] };
+      const params = { cwd: this.cwd, systemPromptAppend: contract.systemPrompt };
       let result: JsonObject | undefined;
       let sid = resume;
       if (resume) {
-        if (this.sessions.has(resume)) throw new Error('ACP session is already bound to a GroupChat');
         reservedResume = resume; this.sessions.set(resume, thread);
-        try { result = await client.request('session/resume', { ...params, sessionId: resume }); }
-        catch (error) { if (!(error instanceof AcpRpcError)) throw error; }
+        try { result = await client.request('session/resume', { ...params, sessionId: resume, mcpServers: [scope.mcpServer] }); }
+        catch (error) {
+          if (!(error instanceof AcpRpcError)) throw error;
+          scope.revoke();
+        }
         check();
         this.sessions.delete(resume); reservedResume = undefined;
       }
       if (!result) {
-        result = await client.request('session/new', params);
+        if (resume) scope = registerScope();
+        result = await client.request('session/new', { ...params, mcpServers: [scope.mcpServer] });
         check();
         sid = typeof result.sessionId === 'string' ? result.sessionId : undefined;
         if (!sid?.trim()) throw new Error('ACP returned no sessionId');
@@ -190,6 +199,7 @@ export class AgyHost {
       bound = true;
       return session;
     } finally {
+      signal.removeEventListener('abort', revokeUnbound);
       if (reservedResume && this.sessions.get(reservedResume) === thread) this.sessions.delete(reservedResume);
       if (!bound) {
         if (thread.session?.revoke === scope.revoke) this.dropSession(thread);
@@ -342,8 +352,7 @@ export class AgyHost {
       if (!thread.worker && this.current(thread)) this.threads.delete(frame.agentThreadId);
     }
   }
-  private async callTool(thread: Thread, turn: Turn, name: string, args: JsonObject): Promise<ToolCallResult> {
-    const signal = turn.controller.signal;
+  private async callTool(thread: Thread, turn: Turn, name: string, args: JsonObject, signal: AbortSignal): Promise<ToolCallResult> {
     signal.throwIfAborted();
     if (!turn.accepting || !this.ownsTurn(thread, turn)) throw new Error('No active ACP prompt');
     const frame = turn.frame;
@@ -351,7 +360,7 @@ export class AgyHost {
     if (name === 'send_message') {
       if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
       const activityAfter = { state: 'executing' as const, label: THINKING };
-      const revision = this.lease.record(frame.agentThreadId, frame.sessionId, activityAfter, signal);
+      const revision = this.lease.record(frame.agentThreadId, frame.sessionId, activityAfter, turn.controller.signal);
       await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
       return { content: '消息已发布到聊天' };
     }

@@ -214,7 +214,7 @@ Nia Teams 提供可用的协作工具，包括群聊管理、提醒和分享链�
 
 - 群聊工具限定在当前活跃轮次；中断或群聊会话切换后，旧工具请求不能继续向新的群聊会话发布。
 
-群聊工具由随包的 MCP 服务提供，在 ACP 会话内复用临时凭证，只有 prompt 执行期间才能访问当前群聊。MCP 进程不读取 Nia Teams 私钥。报文与调用范围见 [协议规范](./docs/SPECIFICATION.md)。
+主机通过回环 Streamable HTTP 直接提供群聊 MCP 工具。每个 ACP 会话使用独立的临时 Bearer 令牌，只有 prompt 执行期间才能为对应群聊调用工具。报文与调用范围见 [协议规范](./docs/SPECIFICATION.md)。
 
 传入提示列出 `Members: Alice (<userId>), ...`，消息段列出发送者 ID、时间、消息 ID、回复关系与附件转写。通用消息也可表现为 `[chat:<chatId>] Alice (<userId>): ...`，结构化频道可携带 `senderId`；原始桥接帧字段为 `messages[].authorId`。回复中使用 `<mention userId="24-hex-id" />` 触发原生通知，ID 从发送者或成员列表取得。
 

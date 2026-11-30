@@ -3,16 +3,23 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { mcpHttp } from './mcp-http.mjs';
 const log = value => { if (process.env.AGY_TEST_LOG) appendFileSync(process.env.AGY_TEST_LOG, JSON.stringify({ pid: process.pid, ...value }) + '\n'); };
 log({ kind: 'spawn', args: process.argv.slice(2) });
-const sessions = new Map(), pending = new Map(), held = new Map(); let serverId = 0;
+const sessions = new Map(), pending = new Map(), held = new Map(); let serverId = 0, failedResume;
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
 const result = (id, value) => send({ id, result: value });
 const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
 const finish = (id, sid, text = 'Hello from Antigravity') => {
   for (const textPart of [text.slice(0, 7), text.slice(7)]) update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: textPart } });
   result(id, { stopReason: 'end_turn', usage: { inputTokens: 9, outputTokens: 3 } });
+};
+const mcpHeaders = config => Object.fromEntries(config.headers.map(({ name, value }) => [name, value]));
+const mcpStatus = async config => {
+  const response = await mcpHttp(config, { body: { id: 1, method: 'ping' } });
+  await response.text();
+  return response.status;
 };
 async function request(m) {
   log({ kind: 'request', id: m.id, method: m.method, params: m.params }); const p = m.params ?? {};
@@ -24,6 +31,10 @@ async function request(m) {
       return result(m.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: true } }, agentInfo: { name: 'mock-acp' }, authMethods: [] });
     case 'session/new': {
       if (typeof p.systemPromptAppend !== 'string' || !p.systemPromptAppend) throw new Error('Missing server system prompt');
+      if (failedResume) {
+        log({ kind: 'failed-resume-at-new', status: await mcpStatus(failedResume) });
+        failedResume = undefined;
+      }
       if (process.env.AGY_TEST_NEW === 'missing-id') return result(m.id, {});
       const sid = randomUUID(); sessions.set(sid, p);
       const opened = () => result(m.id, { sessionId: sid, models: { availableModels: [] }, modes: { currentModeId: 'default' } });
@@ -33,6 +44,10 @@ async function request(m) {
     case 'session/resume':
       if (typeof p.systemPromptAppend !== 'string' || !p.systemPromptAppend) throw new Error('Missing resumed server system prompt');
       if (process.env.AGY_TEST_RESUME === 'crash') process.exit(7);
+      if (process.env.AGY_TEST_RESUME === 'error') {
+        failedResume = p.mcpServers[0];
+        log({ kind: 'failed-resume-before-error', status: await mcpStatus(failedResume) });
+      }
       if (process.env.AGY_TEST_RESUME === 'error' || (!sessions.has(p.sessionId) && !['ok', 'mismatch'].includes(process.env.AGY_TEST_RESUME))) return send({ id: m.id, error: { code: -32002, message: 'Session missing' } });
       sessions.set(p.sessionId, p);
       const resumed = () => result(m.id, { sessionId: process.env.AGY_TEST_RESUME === 'mismatch' ? 'wrong' : p.sessionId });
@@ -69,8 +84,7 @@ async function request(m) {
       }
       if (text.includes('tools')) {
         const config = sessions.get(sid).mcpServers[0];
-        if (!config.env.every(e => typeof e.name === 'string' && typeof e.value === 'string')) throw new Error('ACP env must be an array');
-        const transport = new StdioClientTransport({ command: config.command, args: config.args, env: { ...process.env, ...Object.fromEntries(config.env.map(e => [e.name, e.value])) } });
+        const transport = new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers: mcpHeaders(config), redirect: 'error' } });
         const client = new Client({ name: 'agy-mock', version: '1' });
         try {
           await client.connect(transport);
