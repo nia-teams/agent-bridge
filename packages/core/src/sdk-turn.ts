@@ -6,6 +6,9 @@ export class RuntimeMissingResultError extends Error {
     return error instanceof RuntimeMissingResultError ? !error.usedTool : error instanceof Error && error.message === missingResult;
   }
 }
+/** A runtime positively identified an unusable resumed history before side effects. */
+export class RuntimeInvalidResumeError extends Error {}
+
 export interface SdkEvent { type: string; session_id?: string; subtype?: string; is_error?: boolean; result?: unknown; errors?: string[]; parent_tool_use_id?: string | null; message?: { content?: Array<{ type: string; text?: string; name?: string }> }; tool_name?: string }
 /** Normalizes the common documented SDK assistant/result events, not the underlying wire. */
 export async function consumeSdkQuery(query: AsyncIterable<unknown> & { close?: () => void; interrupt?: () => Promise<unknown> }, context: TurnContext): Promise<TurnResult> {

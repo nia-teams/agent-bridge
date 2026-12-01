@@ -24,6 +24,7 @@ await extension({ registerTool: definition => tools.set(definition.name, definit
 const emit = record => process.stdout.write(`${JSON.stringify(record)}\r\n`);
 const reply = ({ id, type }, data, error) => emit({ type: 'response', id, command: type, success: !error, data, error });
 const settle = (aborted = false) => emit({ type: 'agent_settled', aborted });
+let turns = 0;
 let behavior, lateSteer, streaming = false, compacting = false, queued = 0;
 const agentStart = () => { streaming = true; emit({ type: 'agent_start' }); };
 const agentEnd = (stillStreaming = false) => { streaming = stillStreaming; emit({ type: 'agent_end', messages: [] }); };
@@ -136,10 +137,22 @@ async function receive(request) {
     return;
   }
   assert.equal(type, 'prompt');
+  turns++;
   behavior = message;
   assert.equal(streaming, false);
   await log('prompt', { message, sessionFile });
   if (!resume) await writeFile(sessionFile, 'mock session');
+  if (message.startsWith('overflow ') && (resume || turns > 1 || message.endsWith('always'))) {
+    reply(request); // Exercise the pinned legacy runtime's completion path.
+    agentStart();
+    if (message.endsWith('native-tool')) activity('native_tool');
+    if (message.endsWith('assistant-tool')) emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'native', name: 'bash', arguments: { command: 'pwd' } }] } });
+    assistant('error', message.endsWith('auth') ? '401 Unauthorized' : 'context_length_exceeded');
+    agentEnd();
+    if (!message.endsWith('auth')) emit({ type: 'compaction_end', reason: 'overflow', willRetry: false, aborted: false,
+      errorMessage: 'Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.' });
+    return;
+  }
   if (message === 'handled') return reply(request, { disposition: 'handled' });
   if (message === 'legacy steer' || message === 'legacy stranded steer') { reply(request); agentStart(); return activity('mock_wait'); }
   if (message.startsWith('legacy ')) {

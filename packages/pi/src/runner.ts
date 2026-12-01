@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { defaultConfigDir, executableCommand, findExecutable, ToolHttpServer, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { defaultConfigDir, executableCommand, findExecutable, ToolHttpServer, RuntimeInvalidResumeError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 import { asObject, PiExitError, PiRpcClient, PiRpcError, PiRpcRejection, type RpcRecord } from './rpc-client.js';
 import { LegacyTurnCompletion, promptDisposition, steerDisposition } from './turn-completion.js';
 
@@ -207,17 +207,25 @@ async function promptRun(client: PiRpcClient, context: TurnContext, message: str
   let draining: Promise<void> | undefined;
   let started = false, streaming = false, finishing = false, admitted = false;
   let assistantError: string | undefined;
+  let overflowExhausted = false, usedTool = false;
   const unsubscribe = client.subscribe(event => {
     legacy.observe(event);
     if (event.type === 'agent_start') streaming = true;
     else if (event.type === 'agent_end' || event.type === 'auto_retry_start' || event.type === 'compaction_start') streaming = false;
-    else if (event.type === 'agent_settled') { finishing = true; resolveSettled(event); }
+    else if (event.type === 'compaction_end' && event.reason === 'overflow' && event.willRetry === false && event.aborted === false) {
+      // Pi 0.74.2 distinguishes repeated overflow from other compaction
+      // failures (which can themselves be authentication or network errors).
+      overflowExhausted = event.errorMessage === 'Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.';
+    } else if (event.type === 'agent_settled') { finishing = true; resolveSettled(event); }
     else if (event.type === 'tool_execution_start') {
+      usedTool = true;
       const tool = typeof event.toolName === 'string' ? event.toolName : 'tool';
       void context.activity('executing', `Using ${tool}…`).catch(() => {});
     } else if (event.type === 'message_end') {
       const msg = asObject(event.message);
       if (msg?.role === 'assistant') {
+        if (Array.isArray(msg.content) && msg.content.some(block => asObject(block)?.type === 'toolCall')) usedTool = true;
+        overflowExhausted = false;
         assistantError = msg.stopReason === 'error' || msg.stopReason === 'aborted'
           ? typeof msg.errorMessage === 'string' ? msg.errorMessage : `Pi model ${msg.stopReason}`
           : undefined;
@@ -257,7 +265,10 @@ async function promptRun(client: PiRpcClient, context: TurnContext, message: str
       finishing = true;
       await draining;
       if (event?.aborted === true) throw new Error('Pi run aborted');
-      if (assistantError) throw new Error(assistantError);
+      if (assistantError) {
+        if (context.resume && allowSteer && !admitted && !usedTool && overflowExhausted) throw new RuntimeInvalidResumeError(assistantError);
+        throw new Error(assistantError);
+      }
       if (admitted) {
         // Legacy idle probing can see an empty queue before an outstanding
         // steer finishes. Verify again after all steer responses have arrived.

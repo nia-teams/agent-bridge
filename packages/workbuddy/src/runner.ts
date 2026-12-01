@@ -1,6 +1,6 @@
-import { unstable_v2_createSession, unstable_v2_resumeSession, type Session, type SessionOptions, type UserMessage } from '@tencent-ai/agent-sdk';
+import { unstable_v2_createSession, unstable_v2_resumeSession, ExecutionError, type Session, type SessionOptions, type UserMessage } from '@tencent-ai/agent-sdk';
 import { randomUUID } from 'node:crypto';
-import { createToolServer, ToolHttpServer, findExecutable, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { createToolServer, ToolHttpServer, findExecutable, RuntimeInvalidResumeError, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 import { homedir, platform } from 'node:os';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
@@ -258,6 +258,8 @@ interface ActiveTurn {
   steerFailure?: Error;
   requestId?: string;
   admitted: number;
+  usedTool?: boolean;
+  modelError?: string;
   steers: Array<Promise<string | undefined>>;
 }
 
@@ -371,6 +373,7 @@ class WorkBuddySession {
         canUseTool: async (name, input, detail) => {
           const context = this.currentContext();
           if (!context) return { behavior: 'deny', message: 'No active WorkBuddy turn' };
+          if (this.turn) this.turn.usedTool = true;
           detail.signal?.throwIfAborted();
           // Collaboration tools own their server-side authorization and confirmations.
           if (name.startsWith('mcp__nia__') || name.startsWith('mcp__nia_deferred__') || fullAuto && name !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
@@ -398,7 +401,7 @@ class WorkBuddySession {
           if (event.type === 'result') sawResult = true;
           if (!turn || turn.phase === 'complete') continue;
           const { context } = turn;
-          if (event.type === 'error') throw new Error(event.error);
+          if (event.type === 'error') { turn.modelError = event.error; throw new Error(event.error); }
           if (event.type === 'result') {
             // Result.uuid identifies the event, not its input. Recent CodeBuddy
             // adds _requestId; earlier CLIs still serialize the one normal input.
@@ -406,7 +409,8 @@ class WorkBuddySession {
             if (id && id !== turn.requestId) continue;
             turn.phase = 'complete';
             if (event.is_error || event.subtype !== 'success') {
-              throw new Error((event.subtype === 'success' ? event.result : event.errors?.join('\n')) || `WorkBuddy turn failed: ${event.subtype}`);
+              turn.modelError = event.subtype === 'success' ? event.result : event.errors?.join('\n');
+              throw new Error(turn.modelError || `WorkBuddy turn failed: ${event.subtype}`);
             }
           }
           if (!this.sessionId && (event.type === 'system' && event.subtype === 'init' || event.type === 'result') && event.session_id) {
@@ -414,10 +418,14 @@ class WorkBuddySession {
             this.sessionId = event.session_id;
           }
           if (turn.phase === 'starting' && this.sessionId && (event.type === 'system' && event.subtype === 'init' || event.type === 'assistant' && !event.parent_tool_use_id || event.type === 'tool_progress')) turn.phase = 'active';
-          if (event.type === 'assistant' && !event.parent_tool_use_id) {
+          if (event.type === 'assistant') {
             const tool = event.message.content.find(block => block.type === 'tool_use');
-            if (tool) await context.activity('executing', `Using ${tool.name}…`);
+            if (tool) {
+              turn.usedTool = true;
+              if (!event.parent_tool_use_id) await context.activity('executing', `Using ${tool.name}…`);
+            }
           } else if (event.type === 'tool_progress') {
+            turn.usedTool = true;
             await context.activity('executing', `Using ${event.tool_name}…`);
           }
           if (event.type !== 'result') continue;
@@ -436,7 +444,7 @@ class WorkBuddySession {
       await Promise.allSettled([server?.close(), deferred?.close(), this.waitForExit()]);
       const turn = this.turn;
       this.turn = undefined;
-      turn?.finish(turn.context.signal.aborted ? turn.context.signal.reason : this.failure(turn.steerFailure ?? failure, initial.resume, turn));
+      turn?.finish(turn.context.signal.aborted ? turn.context.signal.reason : this.failure(turn.steerFailure ?? failure, turn));
     }
   }
 
@@ -449,17 +457,26 @@ class WorkBuddySession {
     try { await child.exited; } finally { clearTimeout(timer); }
   }
 
-  private failure(cause: unknown, resume: string | undefined, turn: ActiveTurn): Error {
+  private failure(cause: unknown, turn: ActiveTurn): Error {
     const text = cause instanceof Error ? cause.message : String(cause);
     const redact = (value: string) => stripVTControlCharacters(this.token ? value.replaceAll(this.token, '[redacted]') : value);
     const stderr = redact(this.stderr);
-    const missing = resume && !this.sessionId && !turn.admitted && `No conversation found with session ID: ${resume}`;
+    const retryableResume = turn.context.resume && !turn.usedTool && !turn.admitted;
+    const missing = retryableResume && !this.sessionId && `No conversation found with session ID: ${turn.context.resume}`;
     if (/Invalid OIDC token/i.test(`${stderr}\n${text}`)) return new Error('WorkBuddy desktop authentication expired or invalid (Invalid OIDC token). Open WorkBuddy desktop, sign in again, and retry.');
     if (missing && (stderr.includes(missing) || text.includes(missing))) return new RuntimeMissingResultError(false, missing);
     const excerpt = stderr.split(/\r?\n/).map(line => line.trim())
       .filter(line => line && !/Git Bash (?:was )?not found|fall(?:s|ing) back to PowerShell/i.test(line)).slice(-3).join(' | ').slice(-400);
     const safe = redact(text);
     const message = safe + (excerpt && !safe.includes(excerpt) ? `: ${excerpt}` : '');
+    // Match the incident's gateway diagnostic and the CLI's documented token-limit form.
+    // The Tencent V2 SDK throws ExecutionError before yielding a result with errors[].
+    const modelError = cause instanceof ExecutionError ? redact(cause.errors.join('\n')).trim() :
+      turn.modelError === text ? safe.trim() : '';
+    if (retryableResume && (
+      /^400 the request parameters were rejected by the model provider(?: \([\da-f-]+\/[\da-f-]+\))?$/i.test(modelError) ||
+      /^(?:400 )?prompt is too long: \d+ tokens > \d+ maximum$/i.test(modelError)
+    )) return new RuntimeInvalidResumeError(message);
     // SessionHost treats the exact generic EOF string as retryable.
     return new Error(message === 'Runtime stream ended without a result' ? `${message}: WorkBuddy stream closed` : message);
   }
@@ -482,15 +499,15 @@ export function createWorkBuddyRunner(options: WorkBuddyOptions): TurnRunner {
     }
     if (closing) throw new Error('WorkBuddy runner is closed');
     scope.throwIfAborted(); context.signal.throwIfAborted();
+    // SessionHost also validates the saved cwd before passing a cold resume.
+    // A changed workspace within this runner must not reuse its old runtime ID.
+    const turn = changedWorkspace ? { ...context, resume: undefined } : context;
     if (!session) {
-      // SessionHost also validates the saved cwd before passing a cold resume.
-      // A changed workspace within this runner must not reuse its old runtime ID.
-      const initial = changedWorkspace ? { ...context, resume: undefined } : context;
-      const current = session = new WorkBuddySession(options, model, initial, cwd, contract, scope);
+      const current = session = new WorkBuddySession(options, model, turn, cwd, contract, scope);
       sessions.set(scope, current);
       void current.done.then(() => { if (sessions.get(scope) === current) sessions.delete(scope); });
     }
-    try { await session.run(context); }
+    try { await session.run(turn); }
     finally { if (!context.sessionSignal) { session.stop(); await session.done; } }
   }, { close: async () => {
     closing = true;

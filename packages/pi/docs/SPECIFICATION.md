@@ -21,6 +21,8 @@ Each host turn starts with RPC `prompt`. Once the prompt is acknowledged and Pi 
 
 The branch is selected from the acknowledgment shape, not the CLI version string. Remove the idle-probe path when support for pre-disposition Pi is dropped.
 
+After Pi reports that its own compact-and-retry attempt still overflowed, the bridge can replace a resumed session and replay the batch once. It does not reset the session for other compaction failures or after tool execution or live input admission.
+
 ## Collaboration tools
 
 The bundled `dist/pi-extension.js` imports no Pi package. It reads a per-session loopback endpoint and bearer token from the Pi child's environment, initializes MCP Streamable HTTP, registers `tools/list` entries with their supplied JSON Schemas, and forwards `tools/call` to core `ToolHttpServer`. Tool calls are dispatched to the current turn, including during steering, and refused while the process is idle. Core handles `tool.call` on the authenticated bridge. The child does not receive the Nia signing key from the adapter. Only explicit calls such as `send_message` publish replies; Pi's assistant text stays local.

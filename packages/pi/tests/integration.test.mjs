@@ -258,3 +258,26 @@ test('legacy Pi RPC drains busy state, retries and overflow compaction before re
   assert.deepEqual(f.rpcs.filter(r => r.params.name === 'send_message').map(r => r.params.arguments.content), ['Pi delayed run completed', 'Pi retry completed', 'Pi compaction recovery completed']);
   assert.equal(errors.length, 1);
 });
+
+for (const mode of ['cold', 'warm', 'native-tool', 'assistant-tool', 'fresh', 'auth']) test(`Pi overflow recovery: ${mode}`, async t => {
+  const { f, contexts, errors } = await setup(t, {}, mode === 'cold' ? async f => {
+    const sessionId = join(f.dir, 'old.jsonl');
+    await writeFile(sessionId, 'mock session');
+    await writeFile(join(f.dir, 'threads.json'), JSON.stringify({ [agentThreadId]: {
+      sessionId, groupChatId: message().groupChatId, updatedAt: new Date().toISOString(),
+    } }), { mode: 0o600 });
+  } : undefined);
+  if (mode !== 'cold' && mode !== 'fresh') await turn(f, 'seed');
+  const old = mode === 'fresh' ? undefined : await saved(f);
+  const retry = mode === 'cold' || mode === 'warm';
+  const idle = await turn(f, `overflow ${mode === 'fresh' ? 'always' : mode}`);
+  assert.deepEqual(contexts.filter(c => c.deliveryId === idle.deliveryId).map(c => c.resume), retry ? [old, undefined] : [old]);
+  assert.equal(errors.length, retry ? 0 : 1);
+  const runs = await launches(f);
+  assert.equal(runs.length, retry ? 2 : 1);
+  if (retry) {
+    assert.equal(runs[1].flags['--session'], undefined);
+    assert.notEqual(await saved(f), old);
+    await assertCleaned(runs[0]);
+  } else if (old) assert.equal(await saved(f), old);
+});

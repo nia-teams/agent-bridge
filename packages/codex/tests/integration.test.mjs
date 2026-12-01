@@ -4,10 +4,12 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BridgeClient, stableExternalAgentThreadId } from '@nia-teams/agent-bridge-core';
 import { CodexHost } from '../dist/index.js';
+import { dynamicToolSpecs, toolsFingerprint } from '../dist/host.js';
 import { fixture, message, until, groupChatId, agentThreadId, sessionId, teamId, contract } from '../../core/tests/helpers.mjs';
 const codexBin = fileURLToPath(new URL('./mock-codex.mjs', import.meta.url));
-async function setup(t, options = {}) {
+async function setup(t, options = {}, prepare) {
   const f = await fixture(t), errors = [];
+  await prepare?.(f);
   const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 10, rpcTimeoutMs: 200, onError: e => errors.push(e) });
   const host = new CodexHost(bridge, { configDir: f.dir, cwd: f.dir, codexBin, onError: e => errors.push(e), ...options });
   await host.start(); await bridge.start();
@@ -15,7 +17,7 @@ async function setup(t, options = {}) {
   const log = async () => (await host.app.request('test/log', {})).log;
   const emit = message => host.app.request('test/emit', { message });
   const active = async (content = 'hold') => {
-    await host.message(message(content));
+    await host.message(typeof content === 'string' ? message(content) : content);
     const entries = await log(), start = entries.filter(m => m.method === 'turn/start').at(-1);
     return { threadId: start.params.threadId, turnId: `turn-${entries.filter(m => m.method === 'turn/start').length}` };
   };
@@ -307,4 +309,110 @@ test('parallel Codex item activity supersedes a pending send publication and lea
   await waitResponse(log, 'held-send');
   await until(() => f.rpcs.slice(offset).some(r => r.method === 'thread.activity'));
   assert.ok(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').every(r => r.params.label === 'Running command…'));
+});
+
+for (const mode of ['cold', 'cold-fallback', 'warm', 'tool-started', 'tool-in-result', 'steer', 'fresh', 'retry-fails', 'retry-start-fails', 'auth']) test(`Codex context recovery: ${mode}`, async t => {
+  const cold = mode.startsWith('cold');
+  const { f, host, active, log, emit, errors } = await setup(t, {}, cold ? f => writeFile(`${f.dir}/threads.json`, JSON.stringify({ [agentThreadId]: {
+    protocolVersion: 3, codexThreadId: 'cold-old', groupChatId, updatedAt: new Date().toISOString(), toolsFingerprint: toolsFingerprint(dynamicToolSpecs(contract.tools, 'openai')),
+  } }), { mode: 0o600 }) : undefined);
+  const idle = () => f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === 'idle');
+  const turns = async () => (await log()).filter(r => r.method === 'turn/start');
+  if (mode === 'cold-fallback') await host.app.request('test/config', { failResume: true });
+  if (!cold && mode !== 'fresh') { await host.message(message('seed')); await until(() => idle().length === 1); }
+  const priorIdle = idle().length;
+  const request = message('hold recovery');
+  const ids = await active(request);
+  if (cold) {
+    assert.deepEqual((await log()).filter(r => r.method === 'thread/resume').map(r => r.params.threadId), ['cold-old']);
+    assert.equal(ids.threadId === 'cold-old', mode === 'cold');
+  }
+  const steer = mode === 'steer' ? message('hold steer') : undefined;
+  if (steer) await host.message(steer);
+  // Codex represents native tool calls as ThreadItems, not SDK assistant blocks.
+  const tool = { id: 'run', type: 'commandExecution', command: 'pwd' };
+  if (mode === 'tool-started') await emit({ method: 'item/started', params: { ...ids, item: tool } });
+  const error = mode === 'auth' ? { message: '401 Unauthorized', codexErrorInfo: 'unauthorized' } : { message: 'Context window exceeded', codexErrorInfo: 'contextWindowExceeded' };
+  if (mode === 'retry-start-fails') await host.app.request('test/config', { failTurnStart: true });
+  await emit(complete(ids, mode === 'tool-in-result' ? [tool] : [], error));
+  const success = ['cold', 'warm'].includes(mode);
+  const retried = success || mode.startsWith('retry-');
+  if (retried) {
+    let attempts;
+    for (let i = 0; i < 100; i++) { attempts = await turns(); if (attempts.length === priorIdle + 2) break; await new Promise(r => setTimeout(r, 10)); }
+    assert.equal(attempts.length, priorIdle + 2);
+    const fresh = attempts.at(-1).params;
+    const retryIds = { threadId: fresh.threadId, turnId: `turn-${attempts.length}` };
+    assert.notEqual(fresh.threadId, ids.threadId);
+    assert.deepEqual(fresh.input, attempts.at(-2).params.input);
+    if (mode !== 'retry-start-fails') assert.equal(idle().length, priorIdle);
+    if (success) {
+      await emit(complete(ids, [], error)); // Late completion from the discarded attempt.
+      await emit({ id: 'retry-reply', method: 'item/tool/call', params: { ...retryIds, callId: 'retry-reply', tool: 'send_message', arguments: { content: 'Recovered reply' } } });
+      assert.equal((await waitResponse(log, 'retry-reply')).result.success, true);
+    }
+    if (mode !== 'retry-start-fails') await emit(complete(retryIds, [], success ? undefined : error));
+  }
+  await until(() => idle().length === priorIdle + 1);
+  const attempts = await turns();
+  assert.equal(attempts.length, priorIdle + (retried ? 2 : 1));
+  assert.equal(idle().at(-1).params.deliveryId, (steer ?? request).deliveryId);
+  assert.equal(idle().at(-1).params.errorMessage, success ? undefined : mode === 'retry-start-fails' ? 'Invalid model configuration' : error.message);
+  if (mode === 'cold-fallback') assert.match(errors[0]?.message, /Rollout missing/);
+  const replacement = attempts.at(-1).params.threadId;
+  const failedStart = mode === 'retry-start-fails';
+  const mapping = JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId];
+  assert.equal(mapping?.codexThreadId, failedStart ? undefined : replacement);
+  if (retried) assert.deepEqual((await log()).filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId), failedStart ? [ids.threadId, replacement] : [ids.threadId]);
+  if (success) {
+    const published = f.rpcs.filter(r => r.method === 'tool.call' && r.params.name === 'send_message');
+    assert.deepEqual(published.map(r => r.params.arguments.content), ['Recovered reply']);
+    assert.ok(f.rpcs.indexOf(published[0]) < f.rpcs.indexOf(idle().at(-1)));
+  }
+  if (success || mode === 'retry-start-fails') {
+    const next = message('normal follow-up');
+    await host.message(next);
+    await until(() => idle().some(r => r.params.deliveryId === next.deliveryId));
+    assert.equal(idle().at(-1).params.errorMessage, undefined);
+    const nextThread = (await turns()).at(-1).params.threadId;
+    if (failedStart) {
+      assert.notEqual(nextThread, replacement);
+      assert.ok((await log()).filter(r => r.method === 'thread/resume').every(r => r.params.threadId !== replacement));
+      assert.equal(JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId].codexThreadId, nextThread);
+    } else {
+      assert.equal(nextThread, replacement);
+      assert.equal((await log()).filter(r => r.method === 'thread/resume').at(-1).params.threadId, replacement);
+    }
+    assert.equal(idle().length, priorIdle + 2);
+  }
+});
+
+
+test('cancel during a failed cold Codex resume does not report an error or fall back', async t => {
+  const { f, host, log, errors } = await setup(t, {}, f => writeFile(`${f.dir}/threads.json`, JSON.stringify({ [agentThreadId]: {
+    protocolVersion: 3, codexThreadId: 'cold-old', groupChatId, updatedAt: new Date().toISOString(), toolsFingerprint: toolsFingerprint(dynamicToolSpecs(contract.tools, 'openai')),
+  } }), { mode: 0o600 }));
+  let arrived, release;
+  const opened = new Promise(resolve => { arrived = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  const request = host.app.request.bind(host.app);
+  host.app.request = async (method, params) => {
+    if (method === 'thread/resume') { arrived(); await resume; }
+    return request(method, params);
+  };
+  try {
+    await request('test/config', { failResume: true });
+    const frame = message('cancel opening');
+    const opening = host.message(frame);
+    await opened;
+    const canceled = host.cancel({ ...frame, type: 'thread.cancel', reason: 'user_aborted' });
+    release();
+    await Promise.all([canceled, opening]);
+    const entries = await log();
+    assert.equal(entries.filter(r => r.method === 'thread/resume').length, 1);
+    assert.equal(entries.some(r => r.method === 'thread/start' || r.method === 'turn/start'), false);
+    assert.deepEqual(errors, []);
+    assert.ok(f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle' && r.params.deliveryId === frame.deliveryId));
+    assert.equal(JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId].codexThreadId, 'cold-old');
+  } finally { release(); }
 });

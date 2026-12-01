@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BridgeClient, SessionHost, stableExternalAgentThreadId } from '@nia-teams/agent-bridge-core';
 import { fixture, message, until, agentThreadId, sessionId, teamId, contract } from '../packages/core/tests/helpers.mjs';
 const binary = fileURLToPath(new URL('./fixtures/mock-sdk-cli.mjs', import.meta.url));
 export function sessionIntegrationSetup(runtime, createRunner, binKey, approvalTool, { executable = binary, ...runnerOptions } = {}) {
-  return async function setup(t, extra = {}) {
+  return async function setup(t, extra = {}, prepare) {
     const f = await fixture(t), errors = [];
+    await prepare?.(f);
     const bridge = new BridgeClient(f.credentials, { rpcTimeoutMs: 300, reconnectBaseMs: 10 });
     const contexts = [], runner = createRunner({ cwd: f.dir, [binKey]: executable, ...runnerOptions, ...extra });
     const host = new SessionHost(bridge, Object.assign(context => { contexts.push(context); return runner(context); }, { close: runner.close }), { configDir: f.dir, runtime, approvalTool, approvalTimeoutMs: 2000, onError: e => errors.push(e), ...extra });
@@ -97,5 +98,42 @@ export function sdkIntegrationSuite(runtime, createRunner, binKey, approvalTool)
     await until(() => idle(f).length >= 2, 'other chat idle', 10000);
     const saved = JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'));
     assert.equal(Object.keys(saved).length, 2); assert.notEqual(...Object.values(saved).map(v => v.sessionId));
+  });
+}
+
+export function sdkResumeRecoverySuite(runtime, createRunner, binKey, approvalTool) {
+  const setup = sessionIntegrationSetup(runtime, createRunner, binKey, approvalTool);
+  for (const mode of ['cold', 'warm', 'native-tool', 'assistant-tool', 'fresh', 'retry-fails', 'auth', 'config']) test(`${runtime}: ${mode} resume recovery`, async t => {
+    const cold = mode === 'cold' || mode === 'retry-fails';
+    const staleId = '14f37059-205b-4bf1-9cf9-4bccb827506b';
+    const { f, host, contexts, errors } = await setup(t, {}, async f => {
+      const previous = process.env.NIA_MOCK_LOG;
+      process.env.NIA_MOCK_LOG = `${f.dir}/cli.jsonl`;
+      t.after(() => { if (previous === undefined) delete process.env.NIA_MOCK_LOG; else process.env.NIA_MOCK_LOG = previous; });
+      if (cold) await writeFile(`${f.dir}/threads.json`, JSON.stringify({
+        [agentThreadId]: { sessionId: staleId, groupChatId: message().groupChatId, updatedAt: new Date().toISOString() },
+      }), { mode: 0o600 });
+    });
+    const mapping = async () => JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId];
+    const idle = deliveryId => f.rpcs.find(r => r.params.state === 'idle' && r.params.deliveryId === deliveryId);
+    const seed = message('seed');
+    if (!cold && mode !== 'fresh') {
+      host.message(seed);
+      await until(() => idle(seed.deliveryId), 'seed idle', 10000);
+    }
+    const old = cold ? staleId : mode === 'fresh' ? undefined : (await mapping()).sessionId;
+    const retried = cold || mode === 'warm';
+    const request = message(`resume-recovery ${mode === 'fresh' || mode === 'retry-fails' ? 'always' : mode}`);
+    host.message(request);
+    await until(() => idle(request.deliveryId), 'test idle', 10000);
+    assert.deepEqual(contexts.filter(c => c.deliveryId === request.deliveryId).map(c => c.resume), retried ? [old, undefined] : [old], errors.map(e => e.message).join('; '));
+    assert.equal(errors.length, mode === 'warm' || mode === 'cold' ? 0 : 1);
+    if (retried) {
+      assert.notEqual((await mapping()).sessionId, old);
+      const launches = (await readFile(`${f.dir}/cli.jsonl`, 'utf8')).trim().split('\n').map(JSON.parse)
+        .filter(row => row.kind === 'spawn' && row.args.some(arg => arg === '--input-format' || arg === '--input-format=stream-json'));
+      assert.equal(launches.length, 2);
+      assert.throws(() => process.kill(launches[0].pid, 0), { code: 'ESRCH' });
+    } else if (old) assert.equal((await mapping()).sessionId, old);
   });
 }

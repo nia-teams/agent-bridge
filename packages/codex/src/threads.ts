@@ -14,5 +14,6 @@ export class ThreadStore {
   }
   async load(): Promise<void> { this.values = await this.file.load(Object.create(null)); }
   get(id: string): ThreadMapping | undefined { const entry = this.values[id]; return entry?.protocolVersion === 3 ? entry : undefined; }
+  delete(id: string): Promise<void> { delete this.values[id]; return this.file.save(this.values); }
   set(id: string, entry: ThreadMapping): Promise<void> { this.values[id] = entry; return this.file.save(this.values); }
 }

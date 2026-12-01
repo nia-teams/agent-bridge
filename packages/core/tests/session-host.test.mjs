@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import fs, { writeFile, readFile } from 'node:fs/promises';
-import { SessionHost, RuntimeMissingResultError, consumeSdkQuery, BridgeClient, resolveThreadPrompt, formatThreadMessage } from '../dist/index.js';
-import { fixture, message, until, contract } from './helpers.mjs';
+import { SessionHost, RuntimeInvalidResumeError, RuntimeMissingResultError, consumeSdkQuery, BridgeClient, resolveThreadPrompt, formatThreadMessage } from '../dist/index.js';
+import { agentThreadId, fixture, message, until, contract } from './helpers.mjs';
 
 test('activity transport failures cannot turn a successful SDK result into a failed turn', async t => {
   const f = await fixture(t), errors = [], calls = [];
@@ -407,4 +407,37 @@ test('AskUserQuestion consumes the human reply without including it in the next 
   await until(() => f.rpcs.filter(r => r.params.state === 'idle').length === 2);
   assert.equal(answer.updatedInput.answers['Continue?'], 'yes');
   assert.deepEqual(prompts, ['Ask', 'Queued one\n\nQueued two']);
+});
+
+for (const mode of ['cold', 'warm', 'tool', 'steer', 'fresh', 'retry-fails', 'auth']) test(`SessionHost recovery: ${mode}`, async t => {
+  const f = await fixture(t), bridge = new BridgeClient(f.credentials), calls = [], errors = [];
+  const seed = message('seed'), request = message('run'), steer = message('steer');
+  const path = join(f.dir, 'threads.json');
+  const mapping = async () => JSON.parse(await readFile(path, 'utf8'))[agentThreadId];
+  const cold = ['cold', 'retry-fails'].includes(mode);
+  if (cold) await writeFile(path, JSON.stringify({ [agentThreadId]: { sessionId: 'old', groupChatId: request.groupChatId, updatedAt: new Date().toISOString() } }), { mode: 0o600 });
+  let ready = false, resumeSteered;
+  const steered = new Promise(resolve => { resumeSteered = resolve; });
+  t.after(resumeSteered);
+  const host = new SessionHost(bridge, async ctx => {
+    if (ctx.deliveryId === seed.deliveryId) return ctx.session('old');
+    calls.push(ctx.resume);
+    if (mode === 'tool') await ctx.history();
+    if (mode === 'steer') { ctx.onSteer(() => true); ready = true; await steered; }
+    if (mode === 'auth') throw new Error('403 Forbidden');
+    if (ctx.resume || mode === 'fresh' || mode === 'retry-fails') throw new RuntimeInvalidResumeError('history rejected');
+    assert.equal(await mapping(), undefined);
+    await ctx.session('replacement');
+  }, { configDir: f.dir, runtime: 'test', approvalTool: 'test', onError: e => errors.push(e) });
+  t.after(async () => { await host.close(); bridge.close(); });
+  await host.start(); await bridge.start();
+  const idle = id => f.rpcs.find(r => r.params.deliveryId === id && r.params.state === 'idle');
+  if (!cold && mode !== 'fresh') { host.message(seed); await until(() => idle(seed.deliveryId)); }
+  host.message(request);
+  if (mode === 'steer') { await until(() => ready); host.message(steer); resumeSteered(); }
+  await until(() => idle(mode === 'steer' ? steer.deliveryId : request.deliveryId));
+  const success = ['cold', 'warm'].includes(mode);
+  assert.deepEqual(calls, success || mode === 'retry-fails' ? ['old', undefined] : [mode === 'fresh' ? undefined : 'old']);
+  assert.equal(errors.length, success ? 0 : 1);
+  if (mode !== 'fresh') assert.equal((await mapping())?.sessionId, success ? 'replacement' : mode === 'retry-fails' ? undefined : 'old');
 });

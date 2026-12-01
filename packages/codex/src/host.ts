@@ -23,9 +23,15 @@ export function toolsFingerprint(tools: unknown): string { return createHash('sh
 
 export type CodexBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onCardAction' | 'onThreadCancel' | 'verifyCardApproval'>;
 export interface CodexOptions { configDir: string; cwd: string; model?: string; sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'; fullAuto?: boolean; codexBin?: string; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void }
-interface Turn { frame: ThreadMessage; finishing?: boolean; id?: string; controller: AbortController }
+interface Turn { frame: ThreadMessage; batch: ThreadMessage[]; resumed: boolean; finishing?: boolean; id?: string; controller: AbortController; usedTool?: boolean; admitted?: boolean }
 interface Thread { frame: ThreadMessage; codexId?: string; turn?: Turn; queued: ThreadMessage[]; items: Map<string, JsonObject> }
 interface Approval { id: string | number; method: string; thread: Thread; turn: Turn; args: JsonObject; timer: ReturnType<typeof setTimeout> }
+
+// Only known dialogue/bookkeeping items are safe to replay. New item types
+// must be treated as potential tools until their side effects are understood.
+function nonToolItem(item: JsonObject): boolean {
+  return ['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type);
+}
 
 /** Owns one Codex process with isolated durable GroupChat threads. */
 export class CodexHost {
@@ -86,6 +92,8 @@ export class CodexHost {
       if (thread.turn) {
         try {
           if (!thread.turn.id || thread.turn.finishing || thread.queued.length) throw new Error('Turn cannot accept steering');
+          // An interrupted request may have reached Codex before its reply was lost.
+          thread.turn.admitted = true;
           await this.app.request('turn/steer', { threadId: thread.codexId, expectedTurnId: thread.turn.id, input: this.input(resolveThreadPrompt(frame)) });
           thread.turn.frame = frame;
         } catch { thread.queued.push(frame); }
@@ -95,8 +103,11 @@ export class CodexHost {
     });
   }
   private input(text: string): JsonObject[] { return [{ type: 'text', text, text_elements: [] }]; }
-  private async begin(thread: Thread, batch: ThreadMessage[]): Promise<void> {
+  private async begin(thread: Thread, batch: ThreadMessage[], recovering?: Turn): Promise<void> {
     const frame = batch.at(-1)!;
+    // Attempts share the delivery lifetime so cancellation also covers the handoff.
+    const controller = recovering?.controller ?? new AbortController();
+    controller.signal.throwIfAborted();
     const contract = this.bridge.getContract();
     if (!contract) throw new Error('Bridge contract is missing');
     // Resolve the effective provider before thread/start: custom providers may not
@@ -106,31 +117,53 @@ export class CodexHost {
     const dynamicTools = dynamicToolSpecs(contract.tools, provider);
     const fingerprint = toolsFingerprint(dynamicTools);
     const common = { cwd: this.options.cwd, model: this.options.model, sandbox: this.options.sandbox ?? (this.fullAuto ? 'workspace-write' : 'read-only'), approvalPolicy: this.fullAuto ? 'never' : 'on-request', approvalsReviewer: 'user', developerInstructions: contract.systemPrompt };
-    let result: JsonObject | undefined;
-    const saved = this.store.get(frame.agentThreadId);
+    const saved = recovering ? undefined : this.store.get(frame.agentThreadId);
     if (saved && saved.groupChatId !== frame.groupChatId) throw new Error('Thread mapping belongs to a different GroupChat');
-    if (saved && saved.toolsFingerprint === fingerprint) {
-      try { result = await this.app.request('thread/resume', { ...common, threadId: saved.codexThreadId }); }
-      catch (error) { this.report(error); }
-    }
-    if (!result) result = await this.app.request('thread/start', { ...common, dynamicTools });
-    const codexId = result.thread?.id ?? result.threadId;
-    if (typeof codexId !== 'string' || !codexId) throw new Error('Codex did not return a thread id');
-    thread.codexId = codexId;
-    await this.store.set(frame.agentThreadId, { protocolVersion: 3, toolsFingerprint: fingerprint, codexThreadId: codexId, groupChatId: frame.groupChatId, updatedAt: new Date().toISOString() });
-    const turn: Turn = { frame, controller: new AbortController() };
-    thread.turn = turn; thread.items.clear(); this.sleepGuard();
+    // Register before resume so cancel/rotation can abort an in-flight open.
+    const turn: Turn = { frame, batch, resumed: false, controller };
+    thread.turn = turn; thread.codexId = undefined; thread.items.clear(); this.sleepGuard();
+    let codexId: string | undefined;
     try {
+      let result: JsonObject | undefined;
+      if (saved && saved.toolsFingerprint === fingerprint) {
+        try { result = await this.app.request('thread/resume', { ...common, threadId: saved.codexThreadId }); }
+        catch (error) { controller.signal.throwIfAborted(); this.report(error); }
+      }
+      controller.signal.throwIfAborted();
+      turn.resumed = !!result;
+      if (!result) result = await this.app.request('thread/start', { ...common, dynamicTools });
+      const id = result.thread?.id ?? result.threadId;
+      if (typeof id !== 'string' || !id) throw new Error('Codex did not return a thread id');
+      codexId = id;
+      controller.signal.throwIfAborted();
+      const mapping = { protocolVersion: 3 as const, toolsFingerprint: fingerprint, codexThreadId: id, groupChatId: frame.groupChatId, updatedAt: new Date().toISOString() };
+      if (!recovering) await this.store.set(frame.agentThreadId, mapping);
+      controller.signal.throwIfAborted();
+      thread.codexId = id;
       await this.activity(thread, 'executing', 'Thinking in Codex…');
-      const started = await this.app.request('turn/start', { threadId: codexId, input: this.input(batch.map(resolveThreadPrompt).join('\n\n')) });
+      controller.signal.throwIfAborted();
+      const started = await this.app.request('turn/start', { threadId: id, input: this.input(batch.map(resolveThreadPrompt).join('\n\n')) });
       turn.id ??= started.turn?.id ?? started.turnId;
       if (!turn.id) throw new Error('Codex did not return a turn id');
+      if (recovering) await this.store.set(frame.agentThreadId, mapping);
     } catch (error) {
+      if (recovering) {
+        if (thread.turn === turn) { thread.turn = recovering; thread.codexId = undefined; }
+        if (codexId) {
+          try { await this.app.request('thread/unsubscribe', { threadId: codexId }); }
+          catch (cleanupError) { if (!controller.signal.aborted) this.report(cleanupError); }
+        }
+        throw error;
+      }
+      // The queued cancel/rotation owns final idle for an aborted opening.
+      if (controller.signal.aborted) return;
       if (thread.turn === turn) thread.turn = undefined;
       turn.controller.abort(); this.sleepGuard();
-      await this.activity(thread, 'idle', undefined, String(error)); throw error;
+      if (thread.codexId) await this.activity(thread, 'idle', undefined, String(error));
+      throw error;
     }
   }
+
   private find(params: JsonObject): Thread | undefined { return [...this.threads.values()].find(t => t.codexId === (params.threadId ?? params.conversationId)); }
   private async receive(message: ServerMessage): Promise<void> {
     const p = message.params ?? {};
@@ -142,12 +175,13 @@ export class CodexHost {
       }
       this.app.respond(message.id, undefined, { code: -32601, message: 'Unsupported server request' }); return;
     }
-    if (!thread?.turn) return;
+    if (!thread?.turn || thread.turn.finishing) return;
     const turn = thread.turn;
     if (p.turnId && turn.id && p.turnId !== turn.id) return;
     turn.id ??= p.turnId ?? p.turn?.id;
     if (message.method === 'item/started' || message.method === 'item/completed') {
       if (p.item?.id) thread.items.set(p.item.id, p.item);
+      if (p.item && !nonToolItem(p.item)) turn.usedTool = true;
       if (message.method === 'item/started') {
         const labels: Record<string, string> = { commandExecution: 'Running command…', fileChange: 'Editing files…', mcpToolCall: 'Calling tool…', webSearch: 'Searching the web…' };
         if (labels[p.item?.type] && ![...this.cards.values()].some(c => c.thread === thread)) await this.activity(thread, 'executing', labels[p.item.type]);
@@ -156,20 +190,38 @@ export class CodexHost {
     if (message.method === 'turn/completed') {
       if (turn.id && p.turn?.id !== turn.id) return;
       turn.finishing = true;
+      const codexId = thread.codexId;
       this.lease.clear(thread.frame.agentThreadId);
       await this.serialize(thread.frame.agentThreadId, async () => {
         if (thread.turn !== turn) return;
         const frame = turn.frame;
         this.lease.clear(frame.agentThreadId);
         await this.cancelCards(thread);
+        let failure = p.turn?.error ? p.turn.error.message ?? String(p.turn.error) : undefined;
+        if (turn.resumed && !turn.usedTool && !turn.admitted && !turn.controller.signal.aborted &&
+            p.turn?.status === 'failed' && p.turn.error?.codexErrorInfo === 'contextWindowExceeded' &&
+            Array.isArray(p.turn.items) && p.turn.items.every(nonToolItem)) {
+          try {
+            await this.store.delete(frame.agentThreadId);
+            turn.controller.signal.throwIfAborted();
+            await this.app.request('thread/unsubscribe', { threadId: codexId });
+            if (thread.turn === turn) thread.codexId = undefined;
+            await this.begin(thread, turn.batch, turn);
+            return;
+          } catch (error) {
+            if (turn.controller.signal.aborted || thread.turn !== turn) return;
+            failure = error instanceof Error ? error.message : String(error);
+          }
+        }
         try {
           this.lease.clear(frame.agentThreadId);
-          await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${thread.codexId}:${turn.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: frame.deliveryId, ...(p.turn?.error ? { errorMessage: p.turn.error.message ?? String(p.turn.error) } : {}) }, shouldSyncActivity: () => thread.turn === turn && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
+          await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${codexId}:${turn.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: frame.deliveryId, ...(failure !== undefined ? { errorMessage: failure } : {}) }, shouldSyncActivity: () => thread.turn === turn && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
         } catch (error) {
           if (turn.controller.signal.aborted) return;
           this.report(error);
           await this.activity(thread, 'idle', undefined, String(error));
         }
+        turn.controller.abort();
         thread.turn = undefined; this.sleepGuard();
         if (thread.queued.length) {
           const sessionId = thread.queued[0]!.sessionId;
@@ -185,6 +237,7 @@ export class CodexHost {
     try {
       if (!thread?.turn || thread.turn.finishing || p.turnId !== thread.turn.id) throw new Error('No matching active GroupChat turn');
       const turn = thread.turn;
+      turn.usedTool = true;
       const args = p.arguments;
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected object arguments');
       if (p.namespace !== null && p.namespace !== undefined && p.namespace !== NIA_TOOL_NAMESPACE) throw new Error('Unknown GroupChat tool namespace');
@@ -211,7 +264,8 @@ export class CodexHost {
   }
   private async approval(message: ServerMessage, thread?: Thread): Promise<void> {
     const p = message.params ?? {}, id = message.id!;
-    if (!thread?.turn || (p.turnId && p.turnId !== thread.turn.id)) { this.app.respond(id, this.decision(message.method, false)); return; }
+    if (!thread?.turn || thread.turn.finishing || thread.turn.controller.signal.aborted || (p.turnId && p.turnId !== thread.turn.id)) { this.app.respond(id, this.decision(message.method, false)); return; }
+    thread.turn.usedTool = true;
     if (this.fullAuto) { this.app.respond(id, this.decision(message.method, true)); return; }
     const cardId = `agent_bridge:${this.bridge.credentials.teamId}:codex:${randomUUID()}`;
     const item = thread.items.get(p.itemId ?? p.callId);
@@ -250,7 +304,7 @@ export class CodexHost {
     const turn = thread.turn;
     turn?.controller.abort(); thread.queued.length = 0;
     await this.cancelCards(thread);
-    if (turn?.id) { try { await this.app.request('turn/interrupt', { threadId: thread.codexId, turnId: turn.id }); } catch (error) { this.report(error); } }
+    if (turn?.id && thread.codexId) { try { await this.app.request('turn/interrupt', { threadId: thread.codexId, turnId: turn.id }); } catch (error) { this.report(error); } }
     thread.turn = undefined; this.sleepGuard();
     await this.activity(thread, 'idle');
   }

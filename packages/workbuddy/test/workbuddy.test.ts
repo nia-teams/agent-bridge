@@ -45,8 +45,8 @@ test('WorkBuddy runner passes bundle and configuration overrides to the SDK sess
                 yield { type: 'result', subtype: 'success', result: 'done' };
               } };
             }
-            export const unstable_v2_resumeSession = (_, options) => unstable_v2_createSession(options);`,
-            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export class RuntimeMissingResultError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
+            export const unstable_v2_resumeSession = (_, options) => unstable_v2_createSession(options); export class ExecutionError extends Error {};`,
+            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export class RuntimeMissingResultError extends Error {}; export class RuntimeInvalidResumeError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
             'node:os': `export const homedir = () => ${JSON.stringify(home)}; export const platform = () => ${JSON.stringify(platformName)};`,
           };
           build.onResolve({ filter: /^(@tencent-ai\/agent-sdk|@nia-teams\/agent-bridge-core|node:os)$/ }, args => ({ path: args.path, namespace: 'mock' }));
@@ -339,7 +339,7 @@ test('real agent-sdk spawns WorkBuddy desktop ESM and standard CLI installations
   await writeFile(binary, '#!/usr/bin/env node\nthrow new Error("SDK executed desktop wrapper");\n');
   await chmod(binary, 0o755);
   const fixture = (await readFile(join(process.cwd(), '../../tests/fixtures/mock-sdk-cli.mjs'), 'utf8'))
-    .replace("log({ kind: 'spawn', args, cwd: process.cwd() });", `log({ kind: 'spawn', args, entry: process.argv[1], cwd: process.cwd(), env: Object.fromEntries(['PATH', 'HOME', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE'].map(key => [key, process.env[key]])) });`);
+    .replace("log({ kind: 'spawn', args, cwd: process.cwd(), pid: process.pid });", `log({ kind: 'spawn', args, entry: process.argv[1], cwd: process.cwd(), env: Object.fromEntries(['PATH', 'HOME', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CONFIG_DIR', 'WORKBUDDY_CONFIG_DIR', 'ACC_PRODUCT_CONFIG_PATH', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE', 'CODEBUDDY_FORCE_HEADLESS_BUNDLE'].map(key => [key, process.env[key]])) });`);
   await writeFile(lite, fixture.replace('async function turn() {', `async function turn() {
     if (prompt === 'invalid-auth') {
       process.stderr.write('Invalid OIDC token\\n', () => process.exit(1));

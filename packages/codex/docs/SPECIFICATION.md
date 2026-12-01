@@ -31,6 +31,8 @@ One JSON object per newline over stdin/stdout; requests/responses include numeri
 - `item/agentMessage/delta`: `{ threadId, turnId, itemId, delta }`.
 - `turn/completed`: `{ threadId, turn: { id, status, items, error, ... } }` — not a top-level `turnId`.
 
+On `turn/completed`, a failed resumed turn with `error.codexErrorInfo: "contextWindowExceeded"` can discard its thread mapping, release the old thread using `thread/unsubscribe`, and replay the original batch once on a new thread. See generated `TurnError.ts` and `CodexErrorInfo.ts`. The bridge does not replay after tool activity or live steering, or for generic `badRequest` or authorization errors.
+
 ## Bidirectional tools
 
 Server request `item/tool/call`: `{ threadId, turnId, callId, namespace, tool, arguments }`. Response: `{ contentItems: [{ type: "inputText", text }], success: boolean }`. This is not MCP `content`/`isError`.

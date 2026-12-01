@@ -1,7 +1,7 @@
 import { ActivityLease } from './activity.js';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { RuntimeMissingResultError } from './sdk-turn.js';
+import { RuntimeInvalidResumeError, RuntimeMissingResultError } from './sdk-turn.js';
 import type { BridgeClient } from './bridge-client.js';
 import type { CardAction, ThreadMessage, ThreadCancel, ActivityState, BridgeToolDefinition } from './types.js';
 import { PublicationQueue } from './publications.js';
@@ -28,7 +28,7 @@ export interface TurnContext {
 export type TurnResult = void;
 export type TurnRunner = ((context: TurnContext) => Promise<TurnResult>) & { close?(): Promise<void> };
 export interface SessionHostOptions { clientName?: string; avatar?: string; configDir: string; cwd?: string; runtime: string; approvalTool: string; fullAuto?: boolean; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void; maxQueuedMessages?: number }
-interface Active { frame: ThreadMessage; sessionSignal: AbortSignal; finishing?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
+interface Active { frame: ThreadMessage; sessionSignal: AbortSignal; finishing?: boolean; admitted?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
 interface Thread { frame: ThreadMessage; lifetime: AbortController; reset?: Promise<void>; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
 interface PendingCard { thread: Thread; active: Active; args: Record<string, unknown>; resolve(value: boolean): void }
 
@@ -97,6 +97,7 @@ export class SessionHost {
     }
     const active = thread.active;
     if (!thread.queue.length && active && !active.finishing && !active.controller.signal.aborted && active.steer?.(resolveThreadPrompt(frame))) {
+      active.admitted = true;
       active.frame = frame;
       return;
     }
@@ -170,7 +171,8 @@ export class SessionHost {
         };
         try { await this.runner(context); }
         catch (error) {
-          if (!resume || signal.aborted || usedTool || !RuntimeMissingResultError.canRetry(error)) throw error;
+          if (!resume || signal.aborted || usedTool || active.admitted ||
+              !(error instanceof RuntimeInvalidResumeError || RuntimeMissingResultError.canRetry(error))) throw error;
           active.steer = undefined;
           await this.store.delete(frame.agentThreadId);
           signal.throwIfAborted();

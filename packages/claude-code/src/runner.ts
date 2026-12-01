@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { query, type McpSdkServerConfigWithInstance, type Query, type SDKUserMessage, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { createToolServer, findExecutable, executableCommand, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { createToolServer, findExecutable, executableCommand, RuntimeInvalidResumeError, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 
 export interface ClaudeRunnerOptions { cwd: string; model?: string; fullAuto?: boolean; claudeBin?: string }
 export async function resolveClaudeBinary(explicit?: string): Promise<string> {
@@ -16,6 +16,15 @@ interface ActiveTurn {
   pending: Set<string>;
   finish(error?: unknown): void;
   error?: Error;
+  usedTool?: boolean;
+  admitted?: boolean;
+  promptTooLong?: boolean;
+}
+
+// CLI 2.1.319 emits this text on both the invalid_request assistant frame
+// and failed result, optionally with request/tool token attribution.
+function promptTooLong(text: string): boolean {
+  return text === 'Prompt is too long' || /^Prompt is too long · the request is ~\d+ tokens \(limit \d+\)/.test(text);
 }
 
 class ClaudeSession {
@@ -52,6 +61,7 @@ class ClaudeSession {
           const context = this.turn?.context;
           if (!context || context.signal.aborted) return { behavior: 'deny', message: 'No active Claude Code turn' };
           signal.throwIfAborted();
+          if (this.turn) this.turn.usedTool = true;
           detail.signal?.throwIfAborted();
           // Collaboration tools own their server-side authorization and confirmations.
           if (name.startsWith('mcp__nia__') || fullAuto && name !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
@@ -64,7 +74,7 @@ class ClaudeSession {
     }
     const stop = () => this.stop();
     scope.addEventListener('abort', stop, { once: true });
-    this.done = this.read(initial.resume).finally(() => scope.removeEventListener('abort', stop));
+    this.done = this.read().finally(() => scope.removeEventListener('abort', stop));
   }
 
   stop(): void {
@@ -86,6 +96,7 @@ class ClaudeSession {
         context.onSteer?.(prompt => {
           // Do not admit more input during startup: a rejected resume may retry only the original batch.
           if (!this.sessionId || this.closed || this.turn !== turn || turn.pending.size >= 64) return false;
+          turn.admitted = true;
           this.send(turn, prompt, 'next');
           return true;
         });
@@ -103,7 +114,7 @@ class ClaudeSession {
     this.input.push({ type: 'user', message: { role: 'user', content: prompt }, session_id: '', parent_tool_use_id: null, uuid, priority } satisfies SDKUserMessage);
   }
 
-  private async read(resume?: string): Promise<void> {
+  private async read(): Promise<void> {
     let failure: unknown;
     try {
       for await (const event of this.query) {
@@ -116,10 +127,16 @@ class ClaudeSession {
           if (this.closed || context.signal.aborted) break;
           this.sessionId = event.session_id;
         }
-        if (event.type === 'assistant' && !event.parent_tool_use_id) {
+        if (event.type === 'assistant') {
+          if (!event.parent_tool_use_id) turn.promptTooLong = event.error === 'invalid_request' &&
+            event.message.content.some(block => block.type === 'text' && promptTooLong(block.text));
           const tool = event.message.content.find(block => block.type === 'tool_use');
-          if (tool) await context.activity('executing', `Using ${tool.name}…`);
+          if (tool) {
+            turn.usedTool = true;
+            if (!event.parent_tool_use_id) await context.activity('executing', `Using ${tool.name}…`);
+          }
         } else if (event.type === 'tool_progress') {
+          turn.usedTool = true;
           await context.activity('executing', `Using ${event.tool_name}…`);
         }
         if (event.type !== 'result' || this.closed) continue;
@@ -136,6 +153,10 @@ class ClaudeSession {
         if (!matched) continue;
         turn.error ??= error;
         if (turn.pending.size) continue;
+        if (context.resume && !turn.usedTool && !turn.admitted && turn.promptTooLong &&
+            turn.error && promptTooLong(turn.error.message)) {
+          throw new RuntimeInvalidResumeError(turn.error.message);
+        }
         this.turn = undefined;
         turn.finish(turn.error);
       }
@@ -147,7 +168,8 @@ class ClaudeSession {
       await Promise.allSettled([this.query.return?.(), this.server.close()]);
       const turn = this.turn;
       this.turn = undefined;
-      const missing = resume && !this.sessionId && `No conversation found with session ID: ${resume}`;
+      const resume = turn?.context.resume;
+      const missing = resume && !this.sessionId && !turn?.usedTool && !turn?.admitted && `No conversation found with session ID: ${resume}`;
       if (missing && (this.stderr.includes(missing) || (failure instanceof Error && failure.message.includes(missing)))) {
         failure = new RuntimeMissingResultError(false, missing);
       }
