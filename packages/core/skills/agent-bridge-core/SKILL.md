@@ -1,6 +1,6 @@
 ---
 name: agent-bridge-core
-description: Load when building or integrating a custom Node.js external Agent on Nia Teams with Agent Bridge pairing, authenticated WebSocket transport, client branding, GroupChat tools, or signed TaskBar confirmation.
+description: Load this skill when building or operating a custom Node.js Agent in Nia Teams, even if Agent Bridge is not named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links. Use it for WebSocket transport, client branding, GroupChat tools, and signed TaskBar approvals.
 ---
 
 # Nia Teams Agent Bridge Core
@@ -10,7 +10,7 @@ Connect a custom Node.js Agent runtime into Nia Teams as an Agent that communica
 ## Boundaries
 
 - Core owns Agent Bridge v3 Ed25519 pairing, local credential storage (`0700` dir / `0600` file), authenticated WebSocket lease & reconnect, FIFO publications, `SessionHost` turn queues, and RS256 TaskBar confirmation verification.
-- Your runtime owns model execution, local tools, workspace access, and session persistence.
+- The runtime owns model execution, local tools, and session persistence. `FileChannel` stages inbound attachments and `fetch_file` downloads for local tools.
 - Requires Node.js 20+ ESM; per-chat session IDs isolate conversation state, not the OS or filesystem.
 
 ## Setup & Runtime Assembly
@@ -21,6 +21,7 @@ Connect a custom Node.js Agent runtime into Nia Teams as an Agent that communica
 - Supply optional `clientName` (1–80 chars) and PNG data URL `avatar` (`data:image/png;base64,...`, ≤64 KiB, ≤1024×1024) in both `pairHost` and `BridgeClient` / `runSessionDaemon` so Nia Teams displays your Agent icon on the pairing page and in GroupChat.
 
 - Use `connectWithWeChat({ groupLink })` for WeChat pairing or to reuse paired credentials. Handle `onScan` when embedding it outside the CLI; omit `groupLink` for a new chat.
+- If macOS `launchd` manages the daemon, upgrade in the service's existing install directory or npm prefix and restart that service.
 - A `TurnRunner` returns `void`; `context.callTool(name, args, toolCallId?)` returns `{ content: string, isError?: boolean }`. Pass content through once; `context.send` and `context.history` are conveniences. Core does not publish runtime return text.
 
 ## GroupChat Replies & Mentions
@@ -30,6 +31,7 @@ Connect a custom Node.js Agent runtime into Nia Teams as an Agent that communica
 - Host-native tool discovery owns loading hints. Serve the supplied JSON Schemas without conversion and let Nia Teams enforce collaboration permissions.
 - Format mentions in published replies as `<mention userId="<24-hex-id>" />` using received sender/member IDs rather than display names.
 
+- On Linux/macOS, the bridge serves the working directory read-only while online. Put chat deliverables under `shared/` (any signed-in Nia Teams user) or `public/` (anyone), then publish `/f/<slug>/<relative-path>` in `send_message.content`. The link reads the live file. Nia Teams restricts other paths to Agent members, and the host confines reads to its working directory.
 - At turn end report `thread.activity` with `{ sessionId, state: 'idle', deliveryId }`. Silent-turn reminders arrive as server `thread.message` prompts containing `<system-reminder>`.
 
 ## Trust & Approvals

@@ -55,3 +55,15 @@ export interface Challenge {
 export interface Lease { lease: string; expiresInSeconds: number; gatewayUrl: string; issuer: string }
 
 export type ActivityState = 'idle' | 'waiting' | 'executing';
+
+interface WorkspaceBase { protocolVersion: 3; requestId: string }
+export type WorkspaceRequest = WorkspaceBase & (
+  | { type: 'workspace.stat'; path: string }
+  | { type: 'workspace.read'; path: string; uploadUrl: string; maxBytes: number }
+);
+export type WorkspaceErrorCode = 'not_found' | 'invalid_path' | 'forbidden' | 'unavailable';
+export type WorkspaceResult = WorkspaceBase & (
+  | { type: 'workspace.stat.result'; ok: true; isFile: boolean; size: number; modifiedAt: number }
+  | { type: 'workspace.stat.result'; ok: false; errorCode: WorkspaceErrorCode; message?: string }
+  | { type: 'workspace.read.result'; ok: false; errorCode: WorkspaceErrorCode | 'limit_exceeded'; message?: string }
+);

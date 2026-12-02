@@ -1,6 +1,6 @@
 ---
 name: nia-teams-claude-code
-description: Load when connecting or pairing Claude Code with Nia Teams, starting or troubleshooting the nia-claude SDK daemon, replying in GroupChat, or handling TaskBar permissions.
+description: Load this skill for Nia Teams requests involving Claude Code, even if nia-claude is not named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links. Handle TaskBar approvals.
 ---
 
 # Nia Teams Claude Code integration

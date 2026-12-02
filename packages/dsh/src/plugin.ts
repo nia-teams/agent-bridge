@@ -15,6 +15,7 @@ export interface PluginConfig {
 }
 export interface PluginBridge {
   getContract(): BridgeContract | undefined;
+  registerWorkspaceHandler?: import('@nia-teams/agent-bridge-core').BridgeClient['registerWorkspaceHandler'];
   readonly credentials: Credentials;
   start(): Promise<void>; close(): void;
   rpc(method: RpcMethod, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
@@ -61,7 +62,7 @@ export class NiaTeamsHost {
   private disposal?: Promise<void>;
   constructor(private readonly ctx: HostContext, readonly bridge: PluginBridge, private readonly config: PluginConfig = {}) {
     this.files = new FileChannel(bridge, config.configDir ?? defaultConfigDir(), config.cwd);
-    this.publications = new PublicationQueue(bridge, { files: this.files });
+    this.publications = new PublicationQueue(bridge);
     this.lease = new ActivityLease(bridge, { intervalMs: config.activityRefreshMs, onError: error => this.warn(error) });
     this.disposers.push(
       bridge.onThreadMessage(frame => this.enqueue(frame.agentThreadId, () => this.message(frame))),
@@ -94,7 +95,7 @@ export class NiaTeamsHost {
               const input = args as Record<string, unknown>;
               if (kind === 'send_message') {
                 if (typeof input.content !== 'string' || !input.content.trim()) throw new Error('content must not be empty');
-                await this.sendMessage(thread, input.content, exec.callId, exec.signal, input.attachments);
+                await this.sendMessage(thread, input.content, exec.callId, exec.signal);
                 const output = this.outputs.get(exec.agent!.id);
                 if (output) output.toolSent = true;
                 return '消息已发布到聊天';
@@ -305,12 +306,12 @@ export class NiaTeamsHost {
     if (value.state !== 'idle') return this.lease.report(thread.frame.agentThreadId, thread.frame.sessionId, value.state, { label: value.label, signal: this.signal(thread) });
     return this.bridge.rpc('thread.activity', { sessionId: thread.frame.sessionId, ...value });
   }
-  private async sendMessage(thread: Thread, content: string, toolCallId: string, signal?: AbortSignal, attachments?: unknown) {
+  private async sendMessage(thread: Thread, content: string, toolCallId: string, signal?: AbortSignal) {
     const niaSessionId = thread.frame.sessionId;
     const publicationSignal = this.signal(thread, signal);
     const activityAfter = { state: 'executing' as const, label: 'Thinking…' };
     const revision = this.setActivity(thread, activityAfter);
-    await this.publications.enqueue({ niaSessionId, toolCallId, content, attachments, activityAfter,
+    await this.publications.enqueue({ niaSessionId, toolCallId, content, activityAfter,
       shouldSyncActivity: () => !publicationSignal.aborted && thread.frame.sessionId === niaSessionId && thread.activityRevision === revision,
       signal: publicationSignal,
     });
@@ -469,7 +470,7 @@ export class NiaTeamsHost {
   }
   close(): Promise<void> {
     if (this.disposal) return this.disposal;
-    this.lifetime.abort(); this.publications.close(); this.lease.close();
+    this.lifetime.abort(); this.publications.close(); this.files.close(); this.lease.close();
     for (const dispose of this.disposers.splice(0).reverse()) dispose();
     this.disposal = (async () => {
       await Promise.allSettled([...this.queues.values(), ...[...this.threads.values()].flatMap(thread => thread.opening ? [thread.opening] : [])]);

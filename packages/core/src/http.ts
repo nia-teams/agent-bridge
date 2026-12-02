@@ -8,6 +8,17 @@ export function normalizeServerUrl(value: string): string {
   if (url.pathname !== '/') throw new Error('Server URL must not contain a path');
   return url.origin;
 }
+/** Validate a server-issued transfer URL. Callers must disable redirects. */
+export function assertAllowedTransferUrl(input: string, serverUrl: string, { sameOrigin = false } = {}): URL {
+  const origin = new URL(serverUrl).origin;
+  let url: URL;
+  try { url = new URL(input, origin); } catch { throw new Error('Invalid file transfer URL'); }
+  if (url.username || url.password || url.hash || (sameOrigin && url.origin !== origin)
+    || (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.origin === origin))) {
+    throw new Error('Invalid file transfer URL');
+  }
+  return url;
+}
 export class BridgeHttpError extends Error {
   constructor(readonly status: number, path: string) { super(`Agent Bridge ${path} returned HTTP ${status}`); }
 }

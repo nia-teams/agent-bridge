@@ -107,6 +107,14 @@ node node_modules/@nia-teams/agent-bridge-core/examples/pair.mjs
 node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 ```
 
+## Workspace files
+
+`SessionHost` uses `FileChannel` to stage incoming GroupChat attachments and `fetch_file` downloads for the runtime's local tools. On Linux and macOS it also serves workspace files read-only and logs the configured working directory at startup.
+
+Write GroupChat deliverables to `shared/` or `public/` and include `/f/<slug>/<relative-path>` in `send_message.content`, for example `/f/my-agent/shared/report.md`. The source host must be online to open the link; it serves the current local file rather than an uploaded copy.
+
+Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, and only members of the Agent itself to read other paths. `shared/` links are not limited to the chat. The host confines reads to its working directory, including symlink targets. See the [workspace protocol](./docs/SPECIFICATION.md#35-workspace-file-requests-live-origin) for the request and response format.
+
 ## Modules & Exports
 
 | Subpath | Purpose |
@@ -127,6 +135,7 @@ The root entry also exports runtime services:
 | Export | Purpose |
 | --- | --- |
 | `SessionHost` | GroupChat queues, session resume, cancellation, questions, and approval cards |
+| `FileChannel` | Workspace file serving and local staging for collaboration tools |
 | `runSessionDaemon` | Assemble BridgeClient and SessionHost with signal-driven shutdown and PID tracking |
 | `stopSessionDaemon` | Stop the daemon registered in a given config directory |
 | `consumeSdkQuery` | Consume SDK events and synchronize sessions and activity without publishing text |
@@ -143,6 +152,8 @@ Types: `dist/**/*.d.ts`. Frames and signing: [docs/SPECIFICATION.md](./docs/SPEC
 - PublicationQueue retries process-local publications using idempotency keys; the queue is not persisted across restarts.
 - Raw sender IDs are messages[].authorId; member IDs are groupChat.members[].id. Native mentions use `<mention userId="24-hex-id" />`.
 - Session ID mapping does not provide filesystem or OS isolation.
+
+For a daemon managed by macOS `launchd`, update the installation in the directory or npm prefix used by the service, then restart the service to load the new version.
 
 ## Development & License
 

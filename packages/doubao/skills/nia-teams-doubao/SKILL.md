@@ -1,6 +1,6 @@
 ---
 name: nia-teams-doubao
-description: Load when the user asks to connect or pair Doubao Work or Doubao CLI with Nia Teams, start or troubleshoot the nia-doubao daemon (including offline status), or reply in GroupChat.
+description: Load this skill for Nia Teams requests involving Doubao Work or Doubao CLI, even if nia-doubao is not named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links.
 ---
 
 # Nia Teams Doubao Integration

@@ -4,7 +4,7 @@ import { appendFile, readFile, readdir, rename, stat, symlink, writeFile } from 
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import test from 'node:test';
-import { BridgeClient, BridgeRpcError, FileChannel, PublicationQueue, SessionHost, ToolHttpServer } from '../dist/index.js';
+import { BridgeClient, FileChannel, SessionHost, ToolHttpServer } from '../dist/index.js';
 import { contract, fixture, message, sessionId, teamId, until } from './helpers.mjs';
 
 const canonicalUrl = '/api/group-chats/example/attachments/report.txt';
@@ -157,10 +157,11 @@ function uploadFixture(f, receipt = { url: canonicalUrl, name: 'report.txt', mim
 }
 
 test('SessionHost uploads local paths through the ticket RPC and rewrites only the schema-defined tool inputs', async t => {
-  const f = await fixture(t), { receipt, posts } = uploadFixture(f);
+  const f = await fixture(t), { posts } = uploadFixture(f);
   const path = join(f.dir, 'report.txt'); await writeFile(path, bytes);
   const canonical = { type: 'object', properties: { url: { type: 'string' } } };
-  f.readyOverrides = { tools: [{ ...contract.tools[0], inputSchema: { type: 'object', properties: { attachments: { type: 'array', items: canonical } } } }, ...['update_agent_avatar', 'image', 'video'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }))] };
+  const unmodified = { ...contract.tools[0], inputSchema: { type: 'object', properties: { attachments: { type: 'array', items: canonical } } } };
+  f.readyOverrides = { tools: [unmodified, ...['update_agent_avatar', 'image', 'video'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }))] };
   let tickets = 0;
   f.handleRpc = (frame, ws) => {
     if (frame.method !== 'file.upload_ticket') return false;
@@ -168,18 +169,16 @@ test('SessionHost uploads local paths through the ticket RPC and rewrites only t
     reply(ws, frame, { uploadUrl: `${f.url}/upload?ticket=${++tickets}`, maxBytes: bytes.length }); return true;
   };
   const remote = 'https://cdn.example.test/ref.png';
-  const remoteAttachment = { ...receipt, url: '/api/group-chats/example/attachments/existing.txt' };
   const { errors } = await setupHost(t, f, async ctx => {
-    const accepted = ctx.tools[0].inputSchema.properties.attachments.items.anyOf;
-    assert.equal(accepted[0].type, 'string'); assert.deepEqual(accepted[1].required, ['path']); assert.deepEqual(accepted[2], canonical);
-    await ctx.callTool('send_message', { content: 'See files', attachments: [path, { path, name: 'Readable.txt' }, remoteAttachment] }, 'send');
+    assert.deepEqual(ctx.tools[0], unmodified);
+    await ctx.callTool('send_message', { content: 'See files', attachments: [path, { path, name: 'Readable.txt' }] }, 'send');
     await ctx.callTool('update_agent_avatar', { path: 'report.txt' }, 'avatar');
     await ctx.callTool('image', { action: 'edit', url: path, urls: [path, remote, canonicalUrl], prompt: path }, 'img');
     await ctx.callTool('video', { materials: [{ id: 'a', role: 'first_frame', file: path }, { id: 'b', role: 'last_frame', file: remote }] }, 'vid');
   });
   f.send(message()); await until(() => idle(f).length === 1);
   assert.deepEqual(errors, []);
-  assert.equal(tickets, 4); assert.equal(posts.length, 4);
+  assert.equal(tickets, 3); assert.equal(posts.length, 3);
   for (const [i, post] of posts.entries()) {
     assert.equal(post.method, 'POST'); assert.equal(post.ticket, String(i + 1)); assert.equal(post.headers.authorization, undefined);
     assert.match(post.headers['content-type'], /^multipart\/form-data; boundary=/);
@@ -189,7 +188,7 @@ test('SessionHost uploads local paths through the ticket RPC and rewrites only t
   }
   const tools = f.rpcs.filter(r => r.method === 'tool.call').map(({ params }) => [params.name, params.arguments]);
   assert.deepEqual(tools, [
-    ['send_message', { content: 'See files', attachments: [receipt, { ...receipt, name: 'Readable.txt' }, remoteAttachment] }],
+    ['send_message', { content: 'See files' }],
     ['update_agent_avatar', { path: canonicalUrl }],
     ['image', { action: 'edit', url: canonicalUrl, urls: [canonicalUrl, remote, canonicalUrl], prompt: path }],
     ['video', { materials: [{ id: 'a', role: 'first_frame', file: canonicalUrl }, { id: 'b', role: 'last_frame', file: remote }] }],
@@ -244,26 +243,6 @@ test('upload rejects a file that grows past the ticket limit before the POST', a
   } }, f.dir);
   await assert.rejects(channel.uploadLocalFile(sessionId, path), /size limit/);
   assert.deepEqual(posts, []);
-});
-
-test('publication retries reuse uploaded references and preserve FIFO and publication-before-idle', async () => {
-  const calls = [], seen = [];
-  const queue = new PublicationQueue({ onReady: () => () => {}, async rpc(method, params) {
-    calls.push([method, params]);
-    if (calls.length === 1) throw new BridgeRpcError('retry', 'Test retry', true);
-    return {};
-  } }, { retryMs: 1, files: { async prepareArguments(id, name, args) {
-    seen.push([id, name, args]); return { ...args, attachments: [{ url: canonicalUrl }] };
-  } } });
-  try {
-    const common = { niaSessionId: sessionId, shouldSyncActivity: () => true };
-    await Promise.all([
-      queue.enqueue({ ...common, toolCallId: 'send', content: 'attachment', attachments: ['local.txt'], activityAfter: { state: 'executing' } }),
-      queue.enqueue({ ...common, toolCallId: 'finish', activityAfter: { state: 'idle' } }),
-    ]);
-    assert.equal(seen.length, 1); assert.deepEqual(calls[0], calls[1]);
-    assert.deepEqual(calls.map(([method, params]) => [method, params.state]), [['tool.call', undefined], ['tool.call', undefined], ['thread.activity', 'executing'], ['thread.activity', 'idle']]);
-  } finally { queue.close(); }
 });
 
 test('canceling a turn aborts the attachment stream without invoking the runner or leaving a partial file', async t => {

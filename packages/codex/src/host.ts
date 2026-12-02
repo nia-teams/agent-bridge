@@ -21,7 +21,7 @@ export function dynamicToolSpecs(tools: import('@nia-teams/agent-bridge-core').B
 }
 export function toolsFingerprint(tools: unknown): string { return createHash('sha256').update(canonicalJson(tools)).digest('hex'); }
 
-export type CodexBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onCardAction' | 'onThreadCancel' | 'verifyCardApproval'>;
+export type CodexBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onCardAction' | 'onThreadCancel' | 'verifyCardApproval'> & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface CodexOptions { configDir: string; cwd: string; model?: string; sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'; fullAuto?: boolean; codexBin?: string; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void }
 interface Turn { frame: ThreadMessage; batch: ThreadMessage[]; resumed: boolean; finishing?: boolean; id?: string; controller: AbortController; usedTool?: boolean; admitted?: boolean }
 interface Thread { frame: ThreadMessage; codexId?: string; turn?: Turn; queued: ThreadMessage[]; items: Map<string, JsonObject> }
@@ -53,7 +53,7 @@ export class CodexHost {
     this.app = new AppServer(options.codexBin);
     this.store = new ThreadStore(options.configDir);
     this.files = new FileChannel(bridge, options.configDir, options.cwd);
-    this.publications = new PublicationQueue(bridge, { files: this.files });
+    this.publications = new PublicationQueue(bridge);
     this.app.onMessage = message => this.receive(message);
     this.app.onExit = error => { if (!this.closed) { this.report(error); void this.failTurns(error); } };
   }
@@ -253,7 +253,7 @@ export class CodexHost {
         if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Expected nonempty content');
         const frame = thread.frame;
         const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: 'Thinking in Codex…' }, turn.controller.signal);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, attachments: args.attachments, activityAfter: { state: 'executing', label: 'Thinking in Codex…' }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter: { state: 'executing', label: 'Thinking in Codex…' }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
         content = '消息已发布到聊天';
       } else {
         const result = await this.files.callTool(thread.frame.sessionId, toolCallId, p.tool, args, turn.controller.signal);
@@ -332,7 +332,7 @@ export class CodexHost {
     this.closed = true;
     for (const off of this.unregister) off();
     this.lease.close();
-    this.publications.close();
+    this.publications.close(); this.files.close();
     await Promise.all([...this.threads.values()].map(t => this.stopTurn(t).catch(e => this.report(e))));
     this.app.close(); this.sleep.close();
   }

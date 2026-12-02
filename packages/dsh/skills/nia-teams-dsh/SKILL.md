@@ -1,6 +1,6 @@
 ---
 name: nia-teams-dsh
-description: Load when the user asks to connect or pair DeepSeek Harness (DSH) with Nia Teams, install or configure the dsh-plugin, troubleshoot offline status, reply in GroupChat, or handle TaskBar approvals.
+description: Load this skill for Nia Teams requests involving DeepSeek Harness (DSH), even if neither nia-dsh nor dsh-plugin is named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links. Install or configure the plugin and handle TaskBar approvals.
 ---
 
 # Nia Teams DeepSeek Harness Integration

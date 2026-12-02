@@ -9,7 +9,7 @@ import { AcpClient, AcpRpcError, isObject, type AcpMessage, type JsonObject } fr
 import { McpRelay } from './mcp-relay.js';
 
 export type AgyMode = 'default' | 'accept-edits' | 'auto' | 'plan';
-export type AgyBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean };
+export type AgyBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean } & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface AgyOptions {
   configDir: string; cwd: string; agyBin?: string; model?: string; mode?: AgyMode; sandbox?: boolean; fullAuto?: boolean;
   requestTimeoutMs?: number; promptTimeoutMs?: number; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void;
@@ -76,7 +76,7 @@ export class AgyHost {
     this.store = new ThreadMapStore(options.configDir);
     this.lease = new ActivityLease(bridge, { intervalMs: options.activityRefreshMs, onError: error => this.report(error) });
     this.files = new FileChannel(bridge, options.configDir, options.cwd);
-    this.publications = new PublicationQueue(bridge, { files: this.files });
+    this.publications = new PublicationQueue(bridge);
   }
   private report(error: unknown): void { try { this.options.onError?.(asError(error)); } catch {} }
   async start(): Promise<void> {
@@ -367,7 +367,7 @@ export class AgyHost {
       if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
       const activityAfter = { state: 'executing' as const, label: THINKING };
       const revision = this.lease.record(frame.agentThreadId, frame.sessionId, activityAfter, turn.controller.signal);
-      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, attachments: args.attachments, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
       return { content: '消息已发布到聊天' };
     }
     const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
@@ -451,7 +451,7 @@ export class AgyHost {
     this.closed = true;
     for (const off of this.unregister) off();
     for (const thread of this.threads.values()) { thread.queued.length = 0; thread.lifetime.abort(); this.interrupt(thread); this.dropSession(thread); }
-    this.lease.close(); this.publications.close(); this.sleep.close();
+    this.lease.close(); this.publications.close(); this.files.close(); this.sleep.close();
     await Promise.all([...this.children].map(client => client.close()));
     await this.starting?.catch(() => {});
     await Promise.all(this.workers);

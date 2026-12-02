@@ -220,9 +220,12 @@ Immediately after opening `gatewayUrl`, the client sends:
   "protocolVersion": 3,
   "teamId": "65f000000000000000000002",
   "lease": "<single-use lease>",
-  "hostLabel": "custom-agent@build-server"
+  "hostLabel": "custom-agent@build-server",
+  "capabilities": ["live-origin"]
 }
 ```
+
+`capabilities` is optional. Advertise `live-origin` only with a workspace handler registered before the handshake. The bundled `FileChannel` registers one on Linux and macOS.
 
 First server frame (`ReadyFrame`):
 
@@ -280,7 +283,7 @@ stableExternalAgentThreadId(groupChatId, teamId)
 
 ## 3. Server-to-Host Push Frames & Delivery Acknowledgment
 
-All push frames share `PushBase`:
+Thread and card push frames share `PushBase`:
 
 ```ts
 interface PushBase {
@@ -363,6 +366,35 @@ When all registered push handlers for an inbound frame resolve, the client sends
 
 If no handler is registered for that push type or a handler throws, no `ack` is sent. Accepted deliveries are deduplicated in an insertion-ordered cache of `(sessionId, deliveryId)` (default 2,000 entries); duplicate deliveries already accepted on the process re-send `ack` without re-running handlers.
 
+### 3.5 Workspace file requests (`live-origin`)
+
+Nia Teams uses these requests for file links and `fetch_file` sources. The bundled host serves its working directory read-only on Linux and macOS and logs the working directory at startup. Workspace requests carry a `requestId` instead of `PushBase` and do not receive `ack` frames.
+
+Nia Teams authorizes reads by the requested root-relative path:
+
+- `public/`: anyone, including people who are not signed in.
+- `shared/`: any signed-in Nia Teams user, regardless of chat or organization membership.
+- Other paths: formal members of the Agent itself. GroupChat membership alone does not grant access.
+
+For `send_message`, put files under `shared/` or `public/` so other GroupChat members can open them. Include `/f/<agentSlug>/<relative-path>` in `content`, for example `/f/my-agent/shared/report.md` or `![Chart](/f/my-agent/shared/chart.png)`. Links serve the current local file and require the host to be online; sending a link does not upload a copy.
+
+```ts
+type WorkspaceRequest =
+  | { type: 'workspace.stat'; protocolVersion: 3; requestId: string; path: string }
+  | { type: 'workspace.read'; protocolVersion: 3; requestId: string; path: string; uploadUrl: string; maxBytes: number };
+
+type WorkspaceError = 'not_found' | 'invalid_path' | 'forbidden' | 'unavailable';
+type WorkspaceResult =
+  | { type: 'workspace.stat.result'; protocolVersion: 3; requestId: string; ok: true; isFile: boolean; size: number; modifiedAt: number }
+  | { type: 'workspace.stat.result'; protocolVersion: 3; requestId: string; ok: false; errorCode: WorkspaceError; message?: string }
+  | { type: 'workspace.read.result'; protocolVersion: 3; requestId: string; ok: false; errorCode: WorkspaceError | 'limit_exceeded'; message?: string };
+```
+
+`path` is relative to the working directory, e.g. `shared/report.md`. Use POSIX separators without a leading slash, `/workspace/` prefix, or `.` and `..` components. The host confines reads to its canonical working directory. A symlink target outside that directory returns `forbidden`. For a regular file, `size` is in bytes and `modifiedAt` is Unix time truncated to whole milliseconds. A directory reports `isFile: false` and `size: 0`.
+
+For a read, the host checks the opened file against `maxBytes` and streams it via `POST uploadUrl` with `Content-Type: application/octet-stream`, `X-Nia-File-Size`, and `X-Nia-File-Mtime`. The size and modification time headers use decimal strings with the same units as the stat result. The upload URL must share the paired server origin; redirects are rejected. HTTP 2xx completes the read without a WebSocket result. An unsuccessful read sends `workspace.read.result` with the original `requestId`.
+
+
 ## 4. Host-to-Server RPC
 
 ### 4.1 Request & Response Envelopes
@@ -411,13 +443,13 @@ Turn completion sends `thread.activity` with `state: 'idle'` and the processed `
 | --- | --- | --- |
 | `tool.call` | `sessionId`, `toolCallId: string`, `name: string`, `arguments: object` | Execute any tool advertised by the latest handshake (primary v3 method, including `send_message` and `chat_history`); returns `{ content: string, isError?: boolean, published?: boolean, message?: string }` |
 | `file.upload_ticket` | `sessionId` | Return `{ uploadUrl, maxBytes }` for a host-side GroupChat file upload |
-| `group_chat.send_message` | `sessionId`, `content: string`, `toolCallId: string`, `attachments?` | Legacy v1/v2 alias for `send_message` retained on the server for backward compatibility |
+| `group_chat.send_message` | `sessionId`, `content: string`, `toolCallId: string` | Legacy v1/v2 alias for `send_message` retained on the server for backward compatibility |
 | `group_chat.history` | `sessionId`, `limit: number` (`1..100`), `offset: number` (`>= 0`) | Legacy v1/v2 alias for `chat_history` retained on the server for backward compatibility |
 | `card.upsert` | `sessionId`, `toolCallId`, `cardId`, `title`, `subtitle`, `description?`, `actionLabel: "允许执行"`, `verifyToolName`, `verifyArguments` | Create or update a pending TaskBar confirmation card |
 | `card.cancel` | `sessionId`, `cardId: string` | Cancel a pending TaskBar card |
 | `thread.activity` | `sessionId`, `state: "executing" \| "waiting" \| "idle"`, `label?: string`, `errorMessage?: string`, `deliveryId?: string` | Update live Agent activity status in the GroupChat |
 
-For `send_message.attachments`, the host accepts local paths as strings or `{ path, name? }`. It also accepts canonical attachment objects. For `update_agent_avatar.path`, `image.url`/`image.urls`, and `video.materials[].file`, the host replaces local paths with uploaded URLs and passes existing HTTP(S) or `/api/` URLs through. Local upload paths resolve from the runtime’s working directory, with `~/` expanded. The host requests `file.upload_ticket`, POSTs one multipart `file`, and uses the HTTP 201 metadata `{ url, name, mimeType, size }`. A publication retry reuses its uploaded references.
+For `update_agent_avatar.path`, `image.url`/`image.urls`, and `video.materials[].file`, the host replaces local paths with uploaded URLs and passes existing HTTP(S) or `/api/` URLs through. Local upload paths resolve from the runtime’s working directory, with `~/` expanded. The host requests `file.upload_ticket`, POSTs one multipart `file`, and uses the HTTP 201 metadata `{ url, name, mimeType, size }`.
 
 For `fetch_file`, the host consumes a JSON `tool.call.content` marked with `_niaBridgeDownload: true`. The payload includes `downloadUrl`, `filename`, `size`, `targetTeamId`, `sourcePath`, and `destinationPath`. The host downloads to the explicit local `to` path if supplied; relative destinations are inside the session staging directory, `~/` expands to the home directory, and the default is `.fetched/<targetTeamId>/<filename>` inside the session directory. The tool result reports the local path without the ticket. The host streams downloads into private temporary files and only replaces the destination after a successful transfer. GroupChat attachments are limited to 1 GiB and cross-team fetches to 128 MiB.
 

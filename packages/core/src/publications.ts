@@ -1,5 +1,4 @@
 import { BridgeRpcError } from './bridge-client.js';
-import type { FileChannel } from './file-channel.js';
 import type { RpcMethod } from './types.js';
 
 interface PublicationBridge {
@@ -10,21 +9,18 @@ export interface Publication {
   niaSessionId: string;
   toolCallId: string;
   content?: string;
-  attachments?: unknown;
   activityAfter: { state: 'idle' | 'waiting' | 'executing'; label?: string; errorMessage?: string; deliveryId?: string };
   shouldSyncActivity: () => boolean;
   signal?: AbortSignal;
 }
 interface PendingPublication extends Publication {
   bytes: number;
-  messageKey: string;
-  preparedArgs?: Record<string, unknown>;
   published: boolean;
   controller: AbortController;
   completion: Promise<void>;
   finish(error?: unknown): void;
 }
-export interface PublicationQueueOptions { maxItems?: number; maxBytes?: number; retryMs?: number; files?: Pick<FileChannel, 'prepareArguments'> }
+export interface PublicationQueueOptions { maxItems?: number; maxBytes?: number; retryMs?: number }
 
 /** Process-local, FIFO, idempotent publication retries. Never evicts an accepted publication. */
 export class PublicationQueue {
@@ -44,11 +40,10 @@ export class PublicationQueue {
     publication.signal?.throwIfAborted();
     // Session identity is part of the key because Nia sessions can rotate independently of the host thread.
     const key = JSON.stringify([publication.niaSessionId, publication.toolCallId]);
-    const args = { content: publication.content, ...(publication.attachments !== undefined ? { attachments: publication.attachments } : {}) };
-    const messageKey = JSON.stringify(args);
+    const args = { content: publication.content };
     const previous = this.pendingPublications.get(key);
     if (previous) {
-      if (previous.messageKey !== messageKey) throw new Error('Publication idempotency key reused with different content');
+      if (previous.content !== publication.content) throw new Error('Publication idempotency key reused with different content');
       return previous.completion;
     }
     const params = { sessionId: publication.niaSessionId, toolCallId: publication.toolCallId, name: 'send_message', arguments: args };
@@ -66,7 +61,7 @@ export class PublicationQueue {
     void completion.catch(() => {});
     const controller = new AbortController();
     const abort = (): void => entry.finish(publication.signal?.reason ?? new Error('Publication aborted'));
-    const entry: PendingPublication = { ...publication, bytes, messageKey, published: !publication.content, controller, completion,
+    const entry: PendingPublication = { ...publication, bytes, published: !publication.content, controller, completion,
       finish: error => {
         if (this.pendingPublications.get(key) !== entry) return;
         this.pendingPublications.delete(key); this.bytes -= bytes;
@@ -101,18 +96,7 @@ export class PublicationQueue {
       const entry = this.pendingPublications.values().next().value!;
       try {
         if (!entry.published) {
-          if (!entry.preparedArgs) {
-            const args = JSON.parse(entry.messageKey) as Record<string, unknown>;
-            try {
-              entry.preparedArgs = entry.attachments === undefined || !this.options.files ? args :
-                await this.options.files.prepareArguments(entry.niaSessionId, 'send_message', args, entry.controller.signal);
-            } catch (error) {
-              // An HTTP ticket/upload failure is a tool error, not a publication retry.
-              entry.finish(error); continue;
-            }
-          }
-          if (entry.controller.signal.aborted) continue;
-          const result = await this.bridge.rpc('tool.call', { sessionId: entry.niaSessionId, toolCallId: entry.toolCallId, name: 'send_message', arguments: entry.preparedArgs }, entry.controller.signal);
+          const result = await this.bridge.rpc('tool.call', { sessionId: entry.niaSessionId, toolCallId: entry.toolCallId, name: 'send_message', arguments: { content: entry.content } }, entry.controller.signal);
           if (result.isError) throw new BridgeRpcError('publication_failed', String(result.content ?? result.message ?? 'Message publication failed'), false);
           entry.published = true;
         }

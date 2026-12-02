@@ -1,6 +1,6 @@
 {
   "name": "@nia-teams/droid-bridge",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -33,7 +33,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@nia-teams/agent-bridge-core": "^0.3.8",
+    "@nia-teams/agent-bridge-core": "^0.3.12",
     "@factory/droid-sdk": "^0.10.0"
   },
   "author": "Nia Teams",

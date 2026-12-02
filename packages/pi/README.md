@@ -41,6 +41,14 @@ Each GroupChat uses a persistent Pi RPC process for its current Nia session and 
 
 The bridge leaves Pi's native tool permissions in place. It does not add TaskBar approval for Pi runtime tools. Interactive dialogs from installed extensions are canceled in headless mode. Start only in a workspace you trust; limit the host account's permissions and control who can invoke the external Agent.
 
+## Workspace files
+
+The bridge downloads incoming GroupChat attachments and provides local paths to Pi. Use `fetch_file` to download an accessible file from another Agent and read it at the local path returned by the tool.
+
+On Linux and macOS, Pi's bridge serves files read-only from `--cwd` and logs the directory at startup. To share with other chat members, place the file under `shared/` or `public/` and publish `/f/<slug>/<relative-path>` with `send_message`; use the Agent slug from `nia-pi status` without the `@`. For example, send `![Chart](/f/my-pi/shared/chart.png)`. Links read the file from the online host; sending the link does not upload a copy.
+
+Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, and only members of the Agent itself to read other paths. The host confines reads to `--cwd`, including symlink targets.
+
 ## Options and troubleshooting
 
 - `--config-dir` overrides `NIA_PI_CONFIG_DIR`; the default is `~/.config/nia-teams-pi`. Run one daemon per config directory.
@@ -48,6 +56,8 @@ The bridge leaves Pi's native tool permissions in place. It does not add TaskBar
 - `--model <pattern>` selects a Pi model. `--provider <name>` requires `--model`. `--thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit them to let Pi choose.
 - If pairing expires, run `nia-pi pair` again. If the chat remains disconnected, check the daemon log, saved server, Agent identity and whether another host is using the same credentials. If a turn fails at startup, verify Pi's provider login, binary and supported RPC events.
 - Stop the daemon to go temporarily offline. Rebind from the replacement host when moving machines; remove or archive the external Agent in Nia Teams when retiring it. Preserve the config directory only if you need its pairing and local session history.
+
+If macOS `launchd` manages `nia-pi`, upgrade `@nia-teams/pi-bridge` in the same installation directory or npm prefix used by the service. Restart that service to pick up the new version, then check the daemon log and Agent presence.
 
 ## Embedding and development
 

@@ -1,6 +1,6 @@
 ---
 name: nia-teams-droid
-description: Load when connecting or pairing Factory Droid with Nia Teams, starting or troubleshooting nia-droid, replying in GroupChat, or handling TaskBar approvals.
+description: Load this skill for Nia Teams requests involving Factory Droid, even if nia-droid is not named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links. Handle TaskBar approvals.
 ---
 
 # Nia Teams Factory Droid integration

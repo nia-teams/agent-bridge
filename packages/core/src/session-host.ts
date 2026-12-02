@@ -9,7 +9,7 @@ import { ThreadMapStore } from './state.js';
 import { IdleSleepGuard } from './process.js';
 import { FileChannel, hasDownloadableAttachments } from './file-channel.js';
 import { resolveThreadPrompt } from './format.js';
-export type SessionBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean };
+export type SessionBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean } & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface PermissionDecision { behavior: 'allow' | 'deny'; updatedInput?: Record<string, unknown>; message?: string }
 export interface ToolCallResult { content: string; isError?: boolean }
 export interface TurnContext {
@@ -56,7 +56,7 @@ export class SessionHost {
     this.cwd = options.cwd ? resolve(options.cwd) : undefined;
     this.store = new ThreadMapStore(options.configDir);
     this.files = new FileChannel(bridge, options.configDir, this.cwd);
-    this.publications = new PublicationQueue(bridge, { files: this.files });
+    this.publications = new PublicationQueue(bridge);
   }
   private report(error: unknown): void { try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); } catch {} }
   async start(): Promise<void> {
@@ -152,7 +152,7 @@ export class SessionHost {
           if (name === 'send_message') {
             if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
             const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, signal);
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, attachments: args.attachments, activityAfter: { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter: { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
             return { content: '消息已发布到聊天' };
           }
           const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
@@ -294,7 +294,7 @@ export class SessionHost {
     this.closed = true;
     for (const off of this.unregister) off();
     for (const thread of this.threads.values()) { thread.queue.length = 0; thread.lifetime.abort(); thread.active?.controller.abort(); }
-    this.lease.close(); this.publications.close(); this.sleep.close();
+    this.lease.close(); this.publications.close(); this.files.close(); this.sleep.close();
     await Promise.allSettled([...this.threads.values()].flatMap(t => [t.worker, t.reset]));
     try { await this.runner.close?.(); } finally { this.threads.clear(); }
   }

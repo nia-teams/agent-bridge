@@ -41,6 +41,14 @@ nia-pi start --cwd "/path/to/workspace" --daemon
 
 桥接程序保留 Pi 原有的工具权限，不为 Pi 工具新增 TaskBar 审批。后台运行时，扩展发起的交互对话框会被取消。请使用可信工作目录，限制运行账号的权限，并控制哪些成员可以调用外部 Agent。
 
+## 工作目录文件
+
+桥接程序下载群聊收到的附件并把本地路径交给 Pi。要读取其他 Agent 提供的文件，先用 `fetch_file` 下载有权访问的文件，再读取工具返回的本地路径。
+
+在 Linux 和 macOS 上，桥接程序以只读方式提供 `--cwd` 中的文件，并在启动日志中记录该目录。要在群聊分享文件，把文件放到 `shared/` 或 `public/`，再用 `send_message` 发送 `/f/<slug>/<relative-path>` 链接。`slug` 取 `nia-pi status` 输出中 `@` 后面的标识。例如，发送 `![图表](/f/my-pi/shared/chart.png)`。打开链接时从在线主机读取文件；发送链接不会上传副本。
+
+Nia Teams 允许任何人读取 `public/`、已登录用户读取 `shared/`，其他路径仅对 Agent 自身的成员开放。主机只读取 `--cwd` 内的文件，符号链接的目标也必须位于该目录内。
+
 ## 启动选项
 
 - `--config-dir` 优先于 `NIA_PI_CONFIG_DIR`，默认路径为 `~/.config/nia-teams-pi`。每个配置目录只运行一个后台进程。
@@ -53,6 +61,8 @@ nia-pi start --cwd "/path/to/workspace" --daemon
 - 群聊显示离线：检查后台日志、已保存的服务器和 Agent 身份，并确认没有其他进程占用同一凭证。
 - Pi 无法启动：检查模型登录、可执行文件及 Pi 版本所支持的 RPC 事件。
 - 临时离线：停止后台进程即可。更换主机或解绑主机：在新主机上重新配对，或在 Nia Teams 中解绑原主机。停用归档：在 Nia Teams 中移除或归档外部 Agent。
+
+如果 `nia-pi` 由 macOS 的 `launchd` 管理，请在服务所用的同一安装目录或 npm 前缀下升级 `@nia-teams/pi-bridge`。升级后重启该服务，再检查后台日志和 Agent 在线状态。
 
 ## 嵌入与开发
 

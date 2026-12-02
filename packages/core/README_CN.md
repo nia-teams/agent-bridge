@@ -103,6 +103,14 @@ node node_modules/@nia-teams/agent-bridge-core/examples/pair.mjs
 node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 ```
 
+## 工作目录文件
+
+`SessionHost` 通过 `FileChannel` 把群聊收到的附件和 `fetch_file` 下载的文件保存到本机，供运行时的本地工具读取。在 Linux 和 macOS 上，`FileChannel` 也会以只读方式提供工作目录中的文件，并在启动日志中记录所配置的目录。
+
+把要在群聊中分享的文件写到 `shared/` 或 `public/`，然后在 `send_message.content` 中发送 `/f/<slug>/<relative-path>`，例如 `/f/my-agent/shared/report.md`。打开链接时从在线主机读取当前文件；发送链接不会上传副本。
+
+Nia Teams 允许任何人读取 `public/`、已登录用户读取 `shared/`，其他路径仅对 Agent 自身的成员开放。`shared/` 链接不限群聊成员。主机只读取工作目录内的文件，符号链接的目标也必须位于该目录内。报文格式见[工作目录文件协议](./docs/SPECIFICATION.md#35-workspace-file-requests-live-origin)。
+
 ## 三、模块导出
 
 | 子路径 | 用途 |
@@ -123,6 +131,7 @@ node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 | 导出 | 用途 |
 | --- | --- |
 | `SessionHost` | 群聊输入队列、会话恢复、取消、人工问答与确认卡 |
+| `FileChannel` | 提供工作目录文件，并为协作工具在本机保存文件 |
 | `runSessionDaemon` | 装配 BridgeClient 与 SessionHost，记录 PID 并处理退出信号 |
 | `stopSessionDaemon` | 停止指定配置目录中登记的守护进程 |
 | `consumeSdkQuery` | 消费 SDK 事件并同步会话与状态，不发布文本 |
@@ -139,6 +148,8 @@ node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 - PublicationQueue 使用幂等键重试进程内待发布消息；队列不跨进程保存。
 - 原始消息的发送者 ID 位于 messages[].authorId；成员 ID 位于 groupChat.members[].id。原生提及使用 `<mention userId="24-hex-id" />`。
 - 会话 ID 映射不构成文件系统或操作系统隔离。
+
+如果后台进程由 macOS 的 `launchd` 管理，请在服务所用的同一安装目录或 npm 前缀下升级，再重启服务以加载新版本。
 
 ## 五、开发验证与许可证
 

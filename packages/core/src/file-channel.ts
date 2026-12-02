@@ -10,6 +10,9 @@ import { pipeline } from 'node:stream/promises';
 import mime from 'mime';
 import { configDirectory } from './credentials.js';
 import { resolveThreadPrompt } from './format.js';
+import { assertAllowedTransferUrl } from './http.js';
+import { liveOriginSupported, workspaceHandler } from './workspace.js';
+import type { BridgeClient } from './bridge-client.js';
 import type { BridgeToolDefinition, RpcMethod, ThreadAttachment, ThreadMessage } from './types.js';
 
 const MAX_ATTACHMENT_BYTES = 1024 ** 3;
@@ -17,6 +20,7 @@ const MAX_FETCH_BYTES = 128 * 1024 ** 2;
 const HTTP_TIMEOUT_MS = 60_000;
 const ATTACHMENT_TIMEOUT_MS = 600_000;
 interface FileBridge {
+  registerWorkspaceHandler?: BridgeClient['registerWorkspaceHandler'];
   credentials: { serverUrl: string };
   rpc(method: RpcMethod, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
@@ -96,36 +100,27 @@ export function fileChannelTool(tool: BridgeToolDefinition): BridgeToolDefinitio
       ...properties.to, description: 'Local destination path. Relative paths resolve in this session’s staging directory; ~/ resolves in your home directory. Existing files are overwritten.',
     } } } };
   }
-  if (tool.name !== 'send_message' || !record(properties.attachments) || !record(properties.attachments.items)) return tool;
-  const attachments = properties.attachments;
-  return { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...properties, attachments: {
-    ...attachments,
-    description: 'Files to publish with this message. Pass local paths as strings or as {path, name?}.',
-    items: { anyOf: [
-      { type: 'string', minLength: 1 },
-      { type: 'object', properties: { path: { type: 'string', minLength: 1 }, name: { type: 'string' } }, required: ['path'], additionalProperties: false },
-      attachments.items,
-    ] },
-  } } } };
+  return tool;
 }
 
 /** Host-only file staging and materialization of collaboration tool inputs/results. */
 export class FileChannel {
-  constructor(private readonly bridge: FileBridge, private readonly configDir: string, private readonly cwd = process.cwd()) {}
+  private readonly unregisterWorkspace?: () => void;
+  constructor(private readonly bridge: FileBridge, private readonly configDir: string, private readonly cwd = process.cwd()) {
+    if (liveOriginSupported && bridge.registerWorkspaceHandler) {
+      const workspace = resolve(cwd);
+      this.unregisterWorkspace = bridge.registerWorkspaceHandler(workspaceHandler(workspace, bridge.credentials.serverUrl));
+      console.error(`Live-origin file serving enabled (read-only) for ${JSON.stringify(workspace)}`);
+    }
+  }
+  close(): void { this.unregisterWorkspace?.(); }
 
   private async sessionDirectory(sessionId: string, ...parts: string[]): Promise<string> {
     return privateDirectory(await configDirectory(this.configDir, true), 'files', identifier(sessionId), ...parts);
   }
 
   private url(input: string): URL {
-    const origin = new URL(this.bridge.credentials.serverUrl).origin;
-    let url: URL;
-    try { url = new URL(input, origin); } catch { throw new Error('Invalid file transfer URL'); }
-    if (url.username || url.password || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.origin === origin))) {
-      throw new Error('Invalid file transfer URL');
-    }
-    // URLs are issued by the authenticated server. Do not follow redirects or attach bridge credentials.
-    return url;
+    return assertAllowedTransferUrl(input, this.bridge.credentials.serverUrl);
   }
 
   private async download(url: URL, path: string, signal?: AbortSignal, expectedSize?: number): Promise<number> {
@@ -252,14 +247,6 @@ export class FileChannel {
       return items;
     };
     switch (name) {
-      case 'send_message':
-        if (!Array.isArray(args.attachments)) return args;
-        return { ...args, attachments: await map(args.attachments, async item => {
-          if (localFile(item)) return upload(item);
-          if (!record(item) || !localFile(item.path)) return item;
-          const received = await upload(item.path);
-          return { ...received, ...(typeof item.name === 'string' && item.name.trim() ? { name: item.name } : {}) };
-        }) };
       case 'update_agent_avatar': return localFile(args.path) ? { ...args, path: await url(args.path) } : args;
       case 'image': return {
         ...args,

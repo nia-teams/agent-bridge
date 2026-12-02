@@ -1,0 +1,246 @@
+import { constants } from 'node:fs';
+import { lstat, open, readlink, realpath } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
+import { isAbsolute, join, sep } from 'node:path';
+import { assertAllowedTransferUrl } from './http.js';
+import type { WorkspaceErrorCode, WorkspaceRequest, WorkspaceResult } from './types.js';
+
+export type WorkspaceHandler = (request: WorkspaceRequest, signal: AbortSignal) => Promise<WorkspaceResult | undefined>;
+export const liveOriginSupported = process.platform === 'linux' || process.platform === 'darwin';
+const DEADLINE_MS = 28_000;
+const MAX_ACTIVE = 8;
+const MAX_WAITING = 32;
+// Darwin opens the canonical path without following symlinks in any component.
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+type ErrorCode = WorkspaceErrorCode | 'limit_exceeded';
+class WorkspaceError extends Error { constructor(readonly code: ErrorCode) { super(code); } }
+
+function failure(error: unknown): ErrorCode {
+  if (error instanceof WorkspaceError) return error.code;
+  switch ((error as NodeJS.ErrnoException | undefined)?.code) {
+    case 'ENOTDIR': case 'ENOENT': return 'not_found';
+    case 'EACCES': case 'EPERM': case 'ELOOP': return 'forbidden';
+    case 'ENAMETOOLONG': return 'invalid_path';
+    default: return 'unavailable';
+  }
+}
+function rootPrefix(root: string): string { return root.endsWith(sep) ? root : root + sep; }
+function inside(root: string, target: string): boolean { return target === root || target.startsWith(rootPrefix(root)); }
+function validatePath(path: string): string[] {
+  const parts = path.split('/');
+  if (Buffer.byteLength(path) > 4096 || /[\\\0]/u.test(path) || /^[a-z]:/iu.test(path)
+    || parts.some(part => !part || part === '.' || part === '..')) throw new WorkspaceError('invalid_path');
+  return parts;
+}
+
+async function workspaceRoot(cwd: string): Promise<string> {
+  try {
+    const root = await realpath(cwd);
+    if ((await lstat(root)).isDirectory()) return root;
+  } catch { /* Root errors must not be mistaken for a missing requested path. */ }
+  throw new WorkspaceError('unavailable');
+}
+
+/** Inspect links before following them, including dangling links to locations outside the root. */
+async function workspaceTarget(root: string, cwd: string, parts: string[], signal: AbortSignal): Promise<string> {
+  let pending = parts;
+  const segments: string[] = [];
+  let links = 0;
+  for (let index = 0; index < pending.length; index++) {
+    signal.throwIfAborted();
+    const part = pending[index]!;
+    if (part === '' || part === '.') continue; // Can occur inside a symlink destination.
+    if (part === '..') {
+      if (!segments.length) throw new WorkspaceError('forbidden');
+      segments.pop(); continue;
+    }
+    const candidate = join(root, ...segments, part);
+    const info = await lstat(candidate);
+    if (!info.isSymbolicLink()) {
+      if (index < pending.length - 1 && !info.isDirectory()) throw new WorkspaceError('not_found');
+      segments.push(part); continue;
+    }
+    if (++links > 40) throw new WorkspaceError('forbidden');
+    let destination = await readlink(candidate);
+    if (isAbsolute(destination)) {
+      let base = root;
+      if (!inside(root, destination)) {
+        if (!inside(cwd, destination) || await realpath(cwd).catch(() => undefined) !== root) throw new WorkspaceError('forbidden');
+        base = cwd;
+      }
+      destination = destination.slice(rootPrefix(base).length);
+      segments.length = 0;
+    }
+    pending = [...destination.split(sep), ...pending.slice(index + 1)];
+    index = -1;
+  }
+  const target = await realpath(join(root, ...segments));
+  if (!inside(root, target)) throw new WorkspaceError('forbidden');
+  return target;
+}
+
+async function openWorkspaceFile(root: string, target: string, signal: AbortSignal): Promise<FileHandle> {
+  signal.throwIfAborted();
+  // NONBLOCK prevents a concurrent replacement with a FIFO from hanging the worker.
+  const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
+    | (process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : 0);
+  if (!liveOriginSupported) throw new WorkspaceError('unavailable');
+  const file = await open(target, flags);
+  try {
+    if (process.platform === 'linux') {
+      // O_NOFOLLOW covers the final component only. Check the opened descriptor,
+      // not the requested name, before handling metadata or streaming any bytes.
+      let openedPath: string;
+      try { openedPath = await readlink(`/proc/self/fd/${file.fd}`); }
+      catch { throw new WorkspaceError('unavailable'); }
+      if (!inside(root, openedPath)) throw new WorkspaceError('forbidden');
+      if (openedPath !== target) throw new WorkspaceError('unavailable');
+    }
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+async function upload(file: FileHandle, url: URL, size: number, mtimeMs: number, signal: AbortSignal, closeEarly: () => void): Promise<void> {
+  let offset = 0;
+  let stopped = false;
+  let stop: ((reason: unknown) => void) | undefined;
+  const body = size === 0 ? Buffer.alloc(0) : new ReadableStream<Uint8Array>({
+    start(controller) {
+      stop = reason => {
+        if (stopped) return;
+        stopped = true;
+        controller.error(reason);
+      };
+    },
+    async pull(controller) {
+      signal.throwIfAborted();
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size - offset));
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, offset);
+      if (stopped) return;
+      signal.throwIfAborted();
+      if (!bytesRead) throw new Error('File changed size');
+      offset += bytesRead;
+      controller.enqueue(chunk.subarray(0, bytesRead));
+      if (offset === size) { stopped = true; controller.close(); }
+    },
+    cancel() { stopped = true; closeEarly(); },
+  }, { highWaterMark: 0 });
+  const init: RequestInit & { duplex: 'half' } = {
+    method: 'POST', body, duplex: 'half', redirect: 'error', signal,
+    headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size),
+      'X-Nia-File-Size': String(size), 'X-Nia-File-Mtime': String(Math.trunc(mtimeMs)) },
+  };
+  const abort = () => stop?.(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const response = await fetch(url, init);
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok || offset !== size) throw new WorkspaceError('unavailable');
+  } finally {
+    signal.removeEventListener('abort', abort);
+    stop?.(new WorkspaceError('unavailable'));
+  }
+}
+
+/** Let the wire reply on time even if a native filesystem operation is still draining. */
+async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([task, aborted]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+/** Bound the active jobs and backlog; do not release an active job until its cleanup completes. */
+function limiter() {
+  type Waiter = (acquire: boolean) => boolean;
+  let active = 0;
+  const pending = new Set<Waiter>();
+  function release(): void {
+    for (const settle of pending) if (settle(true)) return;
+    active--;
+  }
+  return async function run<T>(job: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    signal.throwIfAborted();
+    if (active < MAX_ACTIVE) active++;
+    else {
+      if (pending.size >= MAX_WAITING) throw new WorkspaceError('unavailable');
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => { settle(false); };
+        const settle: Waiter = acquire => {
+          // Dequeue exactly once before either returning the reservation or rejecting.
+          if (!pending.delete(settle)) return false;
+          signal.removeEventListener('abort', abort);
+          if (acquire && !signal.aborted) { resolve(); return true; }
+          reject(signal.reason);
+          return false;
+        };
+        pending.add(settle);
+        signal.addEventListener('abort', abort, { once: true });
+      });
+    }
+    try { signal.throwIfAborted(); return await job(); }
+    finally { release(); }
+  };
+}
+
+export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandler {
+  const stat = limiter(), read = limiter();
+  // Pin the canonical root at registration; replacing cwd with a symlink cannot move the boundary.
+  const rootPath = workspaceRoot(cwd).catch(() => undefined);
+  return async (request, connectionSignal) => {
+    const { type, requestId } = request;
+    const base = { protocolVersion: 3 as const, requestId };
+    try {
+      const parts = validatePath(request.path);
+      const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(DEADLINE_MS)]);
+      const task = (type === 'workspace.stat' ? stat : read)<WorkspaceResult | undefined>(async () => {
+        let url: URL | undefined;
+        if (type === 'workspace.read') {
+          try { url = assertAllowedTransferUrl(request.uploadUrl, serverUrl, { sameOrigin: true }); }
+          catch { throw new WorkspaceError('forbidden'); }
+        }
+        const root = await rootPath;
+        if (root === undefined || await workspaceRoot(root) !== root) throw new WorkspaceError('unavailable');
+        const target = await workspaceTarget(root, cwd, parts, signal);
+        // Avoid opening an observed device, socket or pipe. Recheck the opened descriptor below.
+        const candidate = await lstat(target);
+        if (!candidate.isFile() && !candidate.isDirectory()) throw new WorkspaceError('forbidden');
+        const file = await openWorkspaceFile(root, target, signal);
+        // Node defers the actual close until any native read has returned.
+        let closing: Promise<void> | undefined;
+        const close = () => closing ??= file.close();
+        const closeEarly = () => { void close().catch(() => {}); };
+        signal.addEventListener('abort', closeEarly, { once: true });
+        try {
+          signal.throwIfAborted();
+          const info = await file.stat();
+          const isFile = info.isFile();
+          if (!isFile && !info.isDirectory()) throw new WorkspaceError('forbidden');
+          signal.throwIfAborted();
+          if (type === 'workspace.stat') {
+            return { ...base, type: 'workspace.stat.result', ok: true, isFile, size: isFile ? info.size : 0, modifiedAt: Math.trunc(info.mtimeMs) };
+          }
+          if (!isFile) throw new WorkspaceError('forbidden');
+          if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > request.maxBytes) throw new WorkspaceError('limit_exceeded');
+          await upload(file, url!, info.size, info.mtimeMs, signal, closeEarly);
+        } finally {
+          signal.removeEventListener('abort', closeEarly);
+          await close();
+        }
+      }, signal);
+      return await untilAbort(task, signal);
+    } catch (error) {
+      const errorCode = failure(error);
+      return type === 'workspace.stat'
+        ? { ...base, type: 'workspace.stat.result', ok: false, errorCode: errorCode === 'limit_exceeded' ? 'unavailable' : errorCode }
+        : { ...base, type: 'workspace.read.result', ok: false, errorCode };
+    }
+  };
+}

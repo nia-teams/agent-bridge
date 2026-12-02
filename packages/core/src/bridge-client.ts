@@ -6,9 +6,11 @@ import { acquireLease } from './pairing.js';
 import { diagnosticText } from './errors.js';
 import { fileChannelTool } from './file-channel.js';
 import { stableExternalAgentThreadId } from './crypto.js';
-import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod } from './types.js';
+import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult } from './types.js';
+import type { WorkspaceHandler } from './workspace.js';
 
 type Handler<T> = (frame: T) => void | Promise<void>;
+interface WorkspaceRegistration { handler: WorkspaceHandler; controller: AbortController }
 interface PendingRpc { resolve: (result: Record<string, unknown>) => void; reject: (error: Error) => void }
 export interface BridgeClientOptions {
   clientName?: string; avatar?: string;
@@ -49,6 +51,7 @@ export class BridgeClient {
   getContract(): BridgeContract | undefined { return this.contract; }
   isReady(): boolean { return this.ready && this.socket?.readyState === WebSocket.OPEN; }
   private socket?: WebSocket;
+  private workspace?: WorkspaceRegistration;
   private verifier?: WorkloadOidcVerifier;
   private readonly lifetime = new AbortController();
   private connecting?: Promise<void>;
@@ -75,6 +78,16 @@ export class BridgeClient {
   onThreadMessage(handler: Handler<ThreadMessage>): () => void { this.messageHandlers.add(handler); return () => { this.messageHandlers.delete(handler); }; }
   onCardAction(handler: Handler<CardAction>): () => void { this.cardHandlers.add(handler); return () => { this.cardHandlers.delete(handler); }; }
   onThreadCancel(handler: Handler<ThreadCancel>): () => void { this.cancelHandlers.add(handler); return () => { this.cancelHandlers.delete(handler); }; }
+  /** Register before start so hello advertises support on the first connection. */
+  registerWorkspaceHandler(handler: WorkspaceHandler): () => void {
+    if (this.workspace) throw new Error('Agent Bridge workspace handler is already registered');
+    const workspace = { handler, controller: new AbortController() };
+    this.workspace = workspace;
+    return () => {
+      workspace.controller.abort();
+      if (this.workspace === workspace) this.workspace = undefined;
+    };
+  }
   private report(error: unknown): void {
     try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); } catch { /* Diagnostics must not break delivery. */ }
   }
@@ -104,12 +117,16 @@ export class BridgeClient {
     this.socket = socket;
     await new Promise<void>((resolve, reject) => {
       let established = false, idleTimeout = false;
+      let workspace: WorkspaceRegistration | undefined;
+      const connection = new AbortController();
       let lastSocketError: unknown;
       const timer = setTimeout(() => { reject(new Error('Agent Bridge ready timeout')); socket.terminate(); }, 15_000);
       const stop = (): void => { socket.terminate(); };
       this.lifetime.signal.addEventListener('abort', stop, { once: true });
       socket.on('open', () => {
-        try { this.send({ type: 'hello', protocolVersion: 3, teamId: this.credentials.teamId, lease: lease.lease, hostLabel: this.credentials.hostLabel }); }
+        workspace = this.workspace;
+        try { this.send({ type: 'hello', protocolVersion: 3, teamId: this.credentials.teamId, lease: lease.lease, hostLabel: this.credentials.hostLabel,
+          ...(workspace ? { capabilities: ['live-origin'] } : {}) }); }
         catch (error) { reject(error); socket.terminate(); }
       });
       socket.on('message', (data, binary) => {
@@ -144,6 +161,10 @@ export class BridgeClient {
           for (const handler of this.readyHandlers) void Promise.resolve().then(() => handler(frame)).catch(error => this.report(error));
           return;
         }
+        if (value.type === 'workspace.stat' || value.type === 'workspace.read') {
+          void this.receiveWorkspace(value, socket, connection.signal, workspace).catch(error => this.report(error));
+          return;
+        }
         void this.receive(value, socket).catch(error => this.report(error));
       });
       socket.on('error', error => {
@@ -152,6 +173,7 @@ export class BridgeClient {
         socket.terminate();
       });
       socket.on('close', (code, reason) => {
+        connection.abort();
         clearTimeout(timer); this.lifetime.signal.removeEventListener('abort', stop);
         const closeReason = diagnosticText(reason.toString('utf8'));
         const details = `${code}${closeReason ? `, reason=${closeReason}` : ''}`;
@@ -180,6 +202,21 @@ export class BridgeClient {
     const text = JSON.stringify(frame);
     if (Buffer.byteLength(text) > 512 * 1024) throw new BridgeRpcError('invalid_request', 'Agent Bridge frame exceeds 512 KB', false);
     this.socket.send(text);
+  }
+  private async receiveWorkspace(value: Record<string, unknown>, socket: WebSocket, signal: AbortSignal, workspace?: WorkspaceRegistration): Promise<void> {
+    if (typeof value.requestId !== 'string' || !value.requestId || typeof value.path !== 'string'
+      || (value.type === 'workspace.read' && (typeof value.uploadUrl !== 'string' || typeof value.maxBytes !== 'number' || !Number.isSafeInteger(value.maxBytes) || value.maxBytes < 0))) {
+      socket.close(4400, 'invalid workspace request'); return;
+    }
+    const request = value as unknown as WorkspaceRequest;
+    const unavailable: WorkspaceResult = { type: request.type === 'workspace.stat' ? 'workspace.stat.result' : 'workspace.read.result',
+      protocolVersion: 3, requestId: request.requestId, ok: false, errorCode: 'unavailable' };
+    let result: WorkspaceResult | undefined = unavailable;
+    if (workspace && !workspace.controller.signal.aborted) {
+      try { result = await workspace.handler(request, AbortSignal.any([signal, workspace.controller.signal])); }
+      catch { /* Do not send or log the local path, URL or ticket. */ }
+    }
+    if (result && this.socket === socket && this.isReady()) this.send(result);
   }
   private async receive(value: Record<string, unknown>, socket: WebSocket): Promise<void> {
     if (value.type === 'heartbeat') return;
