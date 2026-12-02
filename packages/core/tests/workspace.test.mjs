@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { constants } from 'node:fs';
 import fs, { mkdir, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BridgeClient, FileChannel } from '../dist/index.js';
+import { openWorkspaceFlags } from '../dist/workspace.js';
 import { fixture, message, until } from './helpers.mjs';
 
 const supported = ['linux', 'darwin'].includes(process.platform);
@@ -35,6 +37,40 @@ async function setup(t, { cwdName = 'workspace', attach = true, create = true } 
   await bridge.start();
   return { f, bridge, files, cwd, hello, send, request, result, expectError };
 }
+
+test('openWorkspaceFlags avoids combining O_NOFOLLOW with O_NOFOLLOW_ANY on darwin', () => {
+  const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+  const darwinFlags = openWorkspaceFlags('darwin');
+  assert.equal(darwinFlags, constants.O_RDONLY | constants.O_NONBLOCK | DARWIN_O_NOFOLLOW_ANY);
+  assert.equal(darwinFlags & constants.O_NOFOLLOW, 0);
+
+  const linuxFlags = openWorkspaceFlags('linux');
+  assert.equal(linuxFlags, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  assert.equal(linuxFlags & DARWIN_O_NOFOLLOW_ANY, 0);
+});
+
+test('workspace.stat opens files with platform openWorkspaceFlags', { skip: !supported }, async t => {
+  const { cwd, request } = await setup(t);
+  const file = join(cwd, 'check.txt');
+  await writeFile(file, 'ok');
+  const seenFlags = [];
+  const open = fs.open;
+  const hook = t.mock.method(fs, 'open', async (path, flags, ...rest) => {
+    if (path === file) seenFlags.push(flags);
+    return open(path, flags, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const [, frame] = await request('workspace.stat', 'check.txt');
+    assert.equal(frame.ok, true);
+    assert.deepEqual(seenFlags, [openWorkspaceFlags(process.platform)]);
+  } finally { hook.mock.restore(); syncBuiltinESMExports(); }
+  if (process.platform === 'darwin') {
+    const link = join(cwd, 'direct-link.txt');
+    await symlink(file, link);
+    await assert.rejects(() => fs.open(link, openWorkspaceFlags('darwin')), { code: 'ELOOP' });
+  }
+});
 
 test('hello omits live-origin for a bare BridgeClient', async t => {
   const startup = t.mock.method(console, 'error', () => {});

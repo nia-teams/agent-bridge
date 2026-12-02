@@ -11,7 +11,14 @@ const DEADLINE_MS = 28_000;
 const MAX_ACTIVE = 8;
 const MAX_WAITING = 32;
 // Darwin opens the canonical path without following symlinks in any component.
+// O_NOFOLLOW_ANY already covers the final component and cannot be combined with O_NOFOLLOW (EINVAL).
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+
+export function openWorkspaceFlags(platform: NodeJS.Platform = process.platform): number {
+  // NONBLOCK prevents a concurrent replacement with a FIFO from hanging the worker.
+  return constants.O_RDONLY | constants.O_NONBLOCK
+    | (platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : constants.O_NOFOLLOW);
+}
 type ErrorCode = WorkspaceErrorCode | 'limit_exceeded';
 class WorkspaceError extends Error { constructor(readonly code: ErrorCode) { super(code); } }
 
@@ -81,11 +88,8 @@ async function workspaceTarget(root: string, cwd: string, parts: string[], signa
 
 async function openWorkspaceFile(root: string, target: string, signal: AbortSignal): Promise<FileHandle> {
   signal.throwIfAborted();
-  // NONBLOCK prevents a concurrent replacement with a FIFO from hanging the worker.
-  const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
-    | (process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : 0);
   if (!liveOriginSupported) throw new WorkspaceError('unavailable');
-  const file = await open(target, flags);
+  const file = await open(target, openWorkspaceFlags());
   try {
     if (process.platform === 'linux') {
       // O_NOFOLLOW covers the final component only. Check the opened descriptor,
