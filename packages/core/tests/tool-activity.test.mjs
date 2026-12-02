@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acpToolActivity, formatCurrentToolActivity as activity, THINKING_ACTIVITY } from '../dist/index.js';
+import { acpToolActivity, formatCurrentToolActivity as activity, SdkToolActivity, THINKING_ACTIVITY } from '../dist/index.js';
 
 test('normalizes common harness names, Nia prefixes and documented argument spellings', () => {
   for (const name of ['Bash', 'bash', 'run_command', 'command_execution', 'execute_command', 'Execute']) {
@@ -15,7 +15,7 @@ test('normalizes common harness names, Nia prefixes and documented argument spel
   for (const name of ['WebFetch', 'web_fetch', 'read_url_content']) assert.equal(activity(name, { Url: 'https://example.com/a' }), 'Fetching example.com / a…', name);
   for (const name of ['Agent', 'Task', 'Subagent']) assert.equal(activity(name, { prompt: '# Review copy\nprivate notes' }), 'Starting subtask · Review copy…', name);
   for (const name of ['chat_history', 'mcp__nia__chat_history', 'mcp__nia_deferred__chat_history', 'mcp__nia-teams__chat_history', 'nia___chat_history', 'nia:chat_history']) assert.equal(activity(name), 'Reading chat history…', name);
-  assert.equal(activity('mcp__nia__send_message', { content: 'private' }), 'Sending message…');
+  assert.equal(activity('tool_search', { query: 'chat' }), 'Searching tools…');
   assert.equal(activity('mcp__nia__gitlab', { action: 'create_mr', repo: 'project', source: 'feature', target: 'main' }), 'Creating MR · project · feature → main…');
   assert.equal(activity('nia-teams___remind', { action: 'delete' }), 'Deleting reminder…');
   assert.equal(activity('grep', { pattern: 'first', Query: 'second' }), 'Searching files · first…');
@@ -108,9 +108,24 @@ test('ACP third-party MCP tools never use native names, kinds, or command previe
 });
 
 test('ACP Nia MCP tools require exact catalog names', () => {
-  assert.equal(acpToolActivity({ title: 'MCP Tool send_message', rawInput: { server: 'nia' } }), 'Sending message…');
+  assert.equal(acpToolActivity({ title: 'MCP Tool send_message', rawInput: { server: 'nia' } }), undefined);
   for (const name of ['unknown_utility', 'search', 'bash', 'read_file']) {
     assert.equal(acpToolActivity({ name, kind: 'execute', rawInput: { server: 'nia', command: 'echo private' } }), 'Working…', name);
   }
   assert.equal(acpToolActivity({ rawInput: { server: 'nia', command: 'echo private' } }), 'Working…');
+});
+
+
+test('send_message is invisible and does not replace SDK tool progress', () => {
+  const sdk = new SdkToolActivity();
+  const bash = { name: 'Bash', id: 'command', input: { command: 'pwd' } };
+  const names = ['send_message', 'mcp__nia__send_message', 'mcp__nia-teams__send_message', 'nia___send_message'];
+  assert.equal(sdk.startBatch([{ name: names[1] }, bash]), 'pwd');
+  for (const name of names) {
+    assert.equal(activity(name, { content: 'private' }), undefined, name);
+    assert.equal(acpToolActivity({ name }), undefined, name);
+    assert.equal(sdk.start({ name }), undefined, name);
+    assert.equal(sdk.progress(name), undefined, name);
+    assert.equal(sdk.progress('bash', 'command'), 'pwd', name);
+  }
 });

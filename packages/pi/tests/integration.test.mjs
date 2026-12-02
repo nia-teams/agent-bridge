@@ -49,9 +49,9 @@ async function idleTool(start) {
   return (await response.json()).result;
 }
 
-test('Pi reports bash commands and find patterns as live activity', async t => {
+test('Pi reports bash, find, and tool_search as live activity', async t => {
   const { f, host } = await setup(t);
-  for (const [tool, label] of [['bash', 'pwd'], ['find', 'Searching files · *.ts…']]) {
+  for (const [tool, label] of [['bash', 'pwd'], ['find', 'Searching files · *.ts…'], ['tool_search', 'Searching tools…']]) {
     host.message(frameFor(`preview ${tool}`));
     await waitForTool(f, label);
     const finish = frameFor('complete steer');
@@ -60,12 +60,39 @@ test('Pi reports bash commands and find patterns as live activity', async t => {
   }
 });
 
+test('Pi publishes without replacing parallel bash activity', async t => {
+  const { f, host } = await setup(t);
+  host.message(frameFor('publish beside bash'));
+  const activity = () => f.rpcs.filter(r => r.method === 'thread.activity');
+  await until(() => activity().filter(r => r.params.label === 'echo job 4').length === 2, 'bash label reapplied after publication');
+  const send = f.rpcs.findIndex(r => r.params.name === 'send_message');
+  assert.ok(send >= 0);
+  assert.equal(f.rpcs[send].params.arguments.content, 'Pi parallel update');
+  assert.equal(activity()[0].params.label, 'Thinking…');
+  assert.ok(activity().slice(1).every(r => /^echo job [1-4]$/.test(r.params.label)));
+  assert.equal(f.rpcs.slice(send + 1).find(r => r.method === 'thread.activity').params.label, 'echo job 4');
+  const finish = frameFor('complete steer');
+  host.message(finish);
+  await until(() => idle(f, finish));
+});
+
+test('PiRunner passes only deferred contract tool names in the child environment', async t => {
+  const { f } = await setup(t, {}, f => {
+    f.readyOverrides = { tools: [contract.tools[0], { ...contract.tools[1], deferLoading: true }] };
+  });
+  assert.equal((await turn(f, 'use tools')).errorMessage, undefined);
+  const [start] = await launches(f);
+  assert.deepEqual(JSON.parse(start.deferredTools), ['chat_history']);
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'tool.call').map(r => r.params.name), ['chat_history', 'send_message']);
+});
+
 test('Pi reuses its GroupChat child across idle turns and rebinds tools to the current context', async t => {
   const { f, host, contexts, errors } = await setup(t);
   await turn(f, 'fresh');
   const original = await saved(f);
   const [start] = await launches(f);
   assert.ok(alive(start.pid));
+  assert.equal(start.deferredTools, undefined);
   assert.equal(await readFile(start.flags['--append-system-prompt'], 'utf8'), contract.systemPrompt);
   assert.deepEqual(await idleTool(start), { isError: true, content: [{ type: 'text', text: 'Error: No active Pi turn' }] });
   const reminder = frameFor('use tools');
@@ -202,6 +229,7 @@ for (const lifecycle of ['removed_from_group', 'rotation', 'shutdown']) test(`Pi
   else await until(() => idle(f, first), 'idle before revocation');
   const [start] = await launches(f);
   assert.ok(alive(start.pid));
+  assert.equal(start.deferredTools, undefined);
   if (lifecycle === 'shutdown') await host.close();
   else if (lifecycle === 'removed_from_group') await cancel(host, first, lifecycle);
   else {

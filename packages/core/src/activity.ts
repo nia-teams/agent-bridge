@@ -28,6 +28,18 @@ export class ActivityLease {
   isCurrent(key: string, revision: number | undefined): boolean {
     return revision !== undefined && this.entries.get(key)?.revision === revision;
   }
+  /** Reassert the current lease after publishing, without replacing parallel activity. */
+  afterPublication(key: string, sessionId: string, fallback: ActiveActivity, signal?: AbortSignal): () => (ActiveActivity & { signal: AbortSignal }) | undefined {
+    const currentEntry = () => {
+      const entry = this.entries.get(key);
+      return entry?.sessionId === sessionId ? entry : undefined;
+    };
+    if (!currentEntry()) this.record(key, sessionId, fallback, signal);
+    return () => {
+      const entry = currentEntry();
+      return entry && { ...entry.value, signal: entry.controller.signal };
+    };
+  }
   async report(key: string, sessionId: string, state: ActiveActivity['state'], opts: { label?: string; signal?: AbortSignal } = {}): Promise<void> {
     this.record(key, sessionId, { state, ...(opts.label ? { label: opts.label } : {}) }, opts.signal);
     const entry = this.entries.get(key);

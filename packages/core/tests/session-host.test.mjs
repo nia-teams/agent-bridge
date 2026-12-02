@@ -46,6 +46,28 @@ for (const [label, events, expected] of [
 });
 
 
+for (const sendFirst of [true, false]) test(`SDK preserves each command's progress label with send_message ${sendFirst ? 'first' : 'after bash'}`, async () => {
+  const activities = [];
+  const send = { type: 'tool_use', id: 'send', name: 'mcp__nia-teams__send_message' };
+  const first = { type: 'tool_use', id: 'first', name: 'Bash', input: { command: 'pwd' } };
+  const second = { type: 'tool_use', id: 'second', name: 'Bash', input: { command: 'ls' } };
+  const events = [
+    { type: 'assistant', message: { content: sendFirst ? [send, first] : [first, send] } },
+    { type: 'tool_progress', tool_name: 'bash', tool_use_id: 'first' },
+    { type: 'tool_progress', tool_name: 'nia___send_message', tool_use_id: 'send' },
+    { type: 'assistant', message: { content: sendFirst ? [send, first, second] : [first, send, second] } },
+    { type: 'tool_progress', tool_name: 'Bash', tool_use_id: 'second' },
+    { type: 'tool_progress', tool_use_id: 'send' },
+    { type: 'tool_progress', tool_name: 'bash', tool_use_id: 'first' },
+    { type: 'result', subtype: 'success' },
+  ];
+  await consumeSdkQuery({ async *[Symbol.asyncIterator]() { yield* events; } }, {
+    signal: new AbortController().signal,
+    activity: async (state, label) => activities.push([state, label]),
+  });
+  assert.deepEqual(activities, ['pwd', 'pwd', 'pwd', 'ls', 'pwd'].map(label => ['executing', label]));
+});
+
 test('server reminder resumes the local session; only explicit send publishes and idle is delivery-scoped', async t => {
   const f = await fixture(t), contexts = [];
   const bridge = new BridgeClient(f.credentials);
@@ -159,23 +181,27 @@ for (const outcome of ['complete', 'cancel']) test(`active SDK executing and que
   if (outcome === 'complete') assert.equal(activities('idle').at(-1).params.deliveryId, frame.deliveryId);
 });
 
-test('parallel SDK progress supersedes a pending send activity revision without interrupting renewal', async t => {
+for (const scenario of ['send alone', 'command already running', 'command starts during send']) test(`message publication reasserts current activity: ${scenario}`, async t => {
   const f = await fixture(t), bridge = new BridgeClient(f.credentials);
   let context, release;
   const hold = new Promise(resolve => { release = resolve; });
-  const host = new SessionHost(bridge, async ctx => { context = ctx; await hold; }, { configDir: f.dir, runtime: 'Test', approvalTool: 'test', activityRefreshMs: 40 });
+  const host = new SessionHost(bridge, async ctx => { context = ctx; await hold; }, { configDir: f.dir, runtime: 'Test', approvalTool: 'test' });
   t.after(async () => { release(); await host.close(); bridge.close(); });
   await host.start(); await bridge.start(); host.message(message());
   await until(() => context);
-  f.holdRpc.add('tool.call'); const sending = context.send('Progress', 'held-send');
+  const command = 'Running command…';
+  if (scenario === 'command already running') await context.activity('executing', command);
+  f.holdRpc.add('tool.call');
+  const sending = context.send('Progress', 'held-send');
   await until(() => f.rpcs.some(r => r.params.name === 'send_message'));
   const held = f.rpcs.find(r => r.params.name === 'send_message');
-  await context.activity('executing', 'Running newer command…');
+  if (scenario === 'command starts during send') await context.activity('executing', command);
   const offset = f.rpcs.length;
   f.socket.send(JSON.stringify({ type: 'rpc.response', protocolVersion: 3, requestId: held.requestId, ok: true, result: { published: true } }));
   await sending;
-  await until(() => f.rpcs.slice(offset).some(r => r.method === 'thread.activity'));
-  assert.ok(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').every(r => r.params.label === 'Running newer command…'));
+  assert.deepEqual(f.rpcs.slice(offset).map(r => [r.method, r.params.state, r.params.label]), [
+    ['thread.activity', 'executing', scenario === 'send alone' ? 'Thinking…' : command],
+  ]);
   release(); await until(() => context.signal.aborted);
 });
 

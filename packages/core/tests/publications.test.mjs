@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PublicationQueue } from '../dist/publications.js';
+import { ActivityLease } from '../dist/activity.js';
 import { sessionId, until } from './helpers.mjs';
 function stubBridge() {
   const handlers = new Set();
@@ -87,3 +88,59 @@ test('tool.call publication keeps the session/idempotency envelope and rejects i
     assert.deepEqual(bridge.calls, [{ method: 'tool.call', params: { sessionId, toolCallId: 'call-1', name: 'send_message', arguments: { content: 'call-1' } } }]);
   } finally { queue.close(); }
 });
+
+
+test('a replaced activity lease cancels pending sync and retries only activity with the latest label', async t => {
+  const bridge = stubBridge(); bridge.online = true;
+  const queue = new PublicationQueue(bridge);
+  const lease = new ActivityLease(bridge);
+  t.after(() => { queue.close(); lease.close(); });
+  const rpc = bridge.rpc;
+  bridge.rpc = async (method, params, signal) => {
+    if (method === 'thread.activity' && params.label === 'First command') {
+      bridge.calls.push({ method, params });
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    return rpc.call(bridge, method, params);
+  };
+  lease.record('thread', sessionId, { state: 'executing', label: 'First command' });
+  const pending = queue.enqueue(publication('sent', { activityAfter: lease.afterPublication('thread', sessionId, { state: 'executing', label: 'Thinking…' }) }));
+  await until(() => bridge.calls.some(call => call.params.label === 'First command'));
+  lease.record('thread', sessionId, { state: 'executing', label: 'Newer command' });
+  await pending;
+  assert.deepEqual(bridge.calls.map(({ method, params }) => [method, params.label]), [
+    ['tool.call', undefined], ['thread.activity', 'First command'], ['thread.activity', 'Newer command'],
+  ]);
+});
+
+for (const scenario of ['cleared during sync', 'same signal aborted during sync', 'already aborted']) {
+  test(`publication finishes cleanly with a lease ${scenario}`, async t => {
+    const bridge = stubBridge(); bridge.online = true;
+    const queue = new PublicationQueue(bridge);
+    const lease = new ActivityLease(bridge), controller = new AbortController();
+    t.after(() => { queue.close(); lease.close(); });
+    let calls = 0;
+    const rpc = bridge.rpc;
+    bridge.rpc = async (method, params, signal) => {
+      if (params.label !== 'Original command') return rpc.call(bridge, method, params);
+      // Fail deterministically instead of hanging the suite if the old spin recurs.
+      if (++calls > 1) return {};
+      signal.throwIfAborted();
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    };
+    const activity = { state: 'executing', label: 'Original command' };
+    const clearLease = scenario === 'cleared during sync';
+    lease.record('thread', sessionId, activity);
+    if (scenario === 'already aborted') controller.abort();
+    const sent = queue.enqueue(publication('sent', {
+      activityAfter: clearLease ? lease.afterPublication('thread', sessionId, activity) : () => ({ ...activity, signal: controller.signal }),
+    }));
+    if (scenario !== 'already aborted') {
+      await until(() => calls > 0);
+      if (clearLease) lease.clear('thread'); else controller.abort();
+    }
+    await Promise.all([sent, queue.enqueue(publication('next'))]);
+    assert.equal(calls, scenario === 'already aborted' ? 0 : 1);
+    assert.deepEqual(bridge.calls.filter(call => call.method === 'tool.call').map(call => call.params.toolCallId), ['sent', 'next']);
+  });
+}

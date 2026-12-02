@@ -77,8 +77,9 @@ export function createDroidRunner(options: DroidOptions): TurnRunner {
       for await (const event of session.stream(context.prompt, { abortSignal: context.signal, includePartialMessages: true })) {
         // The SDK maps live tool_call notifications to tool_call_delta, and
         // surfaces the finalized call separately in an assistant message.
-        if (event.type === 'tool_call_delta') await context.activity('executing', formatCurrentToolActivity(event.toolUse.name, event.toolUse.input));
-        else if (event.type === 'tool_call') await context.activity('executing', formatCurrentToolActivity(event.name, event.input));
+        const label = event.type === 'tool_call_delta' ? formatCurrentToolActivity(event.toolUse.name, event.toolUse.input)
+          : event.type === 'tool_call' ? formatCurrentToolActivity(event.name, event.input) : undefined;
+        if (label) await context.activity('executing', label);
         if (event.type === 'result') {
           result = true;
           if (!event.success || event.subtype !== 'success') throw new Error(event.error?.message || `Droid turn failed: ${event.subtype}`);

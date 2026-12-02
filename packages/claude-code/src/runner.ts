@@ -131,14 +131,18 @@ class ClaudeSession {
         if (event.type === 'assistant') {
           if (!event.parent_tool_use_id) turn.promptTooLong = event.error === 'invalid_request' &&
             event.message.content.some(block => block.type === 'text' && promptTooLong(block.text));
-          const tool = event.message.content.find(block => block.type === 'tool_use');
-          if (tool) {
+          const tools = event.message.content.filter(block => block.type === 'tool_use');
+          if (tools.length) {
             turn.usedTool = true;
-            if (!event.parent_tool_use_id) await context.activity('executing', turn.toolActivity.start(tool));
+            if (!event.parent_tool_use_id) {
+              const label = turn.toolActivity.startBatch(tools);
+              if (label) await context.activity('executing', label);
+            }
           }
         } else if (event.type === 'tool_progress') {
           turn.usedTool = true;
-          await context.activity('executing', turn.toolActivity.progress(event.tool_name, event.tool_use_id));
+          const label = turn.toolActivity.progress(event.tool_name, event.tool_use_id);
+          if (label) await context.activity('executing', label);
         }
         if (event.type !== 'result' || this.closed) continue;
         const error = event.subtype !== 'success' ? new Error(event.errors.join('\n') || `Claude Code turn failed: ${event.subtype}`) :

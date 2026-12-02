@@ -420,14 +420,18 @@ class WorkBuddySession {
           }
           if (turn.phase === 'starting' && this.sessionId && (event.type === 'system' && event.subtype === 'init' || event.type === 'assistant' && !event.parent_tool_use_id || event.type === 'tool_progress')) turn.phase = 'active';
           if (event.type === 'assistant') {
-            const tool = event.message.content.find(block => block.type === 'tool_use');
-            if (tool) {
+            const tools = event.message.content.filter(block => block.type === 'tool_use');
+            if (tools.length) {
               turn.usedTool = true;
-              if (!event.parent_tool_use_id) await context.activity('executing', turn.toolActivity.start(tool));
+              if (!event.parent_tool_use_id) {
+                const label = turn.toolActivity.startBatch(tools);
+                if (label) await context.activity('executing', label);
+              }
             }
           } else if (event.type === 'tool_progress') {
             turn.usedTool = true;
-            await context.activity('executing', turn.toolActivity.progress(event.tool_name, event.tool_use_id));
+            const label = turn.toolActivity.progress(event.tool_name, event.tool_use_id);
+            if (label) await context.activity('executing', label);
           }
           if (event.type !== 'result') continue;
           const declined = (await Promise.all(turn.steers)).filter((prompt): prompt is string => prompt !== undefined);

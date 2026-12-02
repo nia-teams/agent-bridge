@@ -91,11 +91,15 @@ class PiSession {
     }
     signal.throwIfAborted();
     const endpoint = await this.server.start();
+    const deferredTools = context.tools.filter(tool => tool.deferLoading).map(tool => tool.name);
     const launch = async (resumeFile?: string) => {
       signal.throwIfAborted();
       const command = executableCommand(binary, resumeFile ? [...args, '--session', resumeFile] : args);
       this.client = new PiRpcClient(spawn(command.file, command.args, {
-        cwd, ...command.options, stdio: 'pipe', env: { ...process.env, NIA_BRIDGE_MCP_URL: endpoint.url, NIA_BRIDGE_MCP_TOKEN: endpoint.headers.Authorization.slice('Bearer '.length) },
+        cwd, ...command.options, stdio: 'pipe', env: {
+          ...process.env, NIA_BRIDGE_MCP_URL: endpoint.url, NIA_BRIDGE_MCP_TOKEN: endpoint.headers.Authorization.slice('Bearer '.length),
+          NIA_BRIDGE_DEFERRED_TOOLS: deferredTools.length ? JSON.stringify(deferredTools) : undefined,
+        },
       }));
       return getState(this.client, signal);
     };
@@ -219,7 +223,8 @@ async function promptRun(client: PiRpcClient, context: TurnContext, message: str
     } else if (event.type === 'agent_settled') { finishing = true; resolveSettled(event); }
     else if (event.type === 'tool_execution_start') {
       usedTool = true;
-      void context.activity('executing', formatCurrentToolActivity(event.toolName, event.args)).catch(() => {});
+      const label = formatCurrentToolActivity(event.toolName, event.args);
+      if (label) void context.activity('executing', label).catch(() => {});
     } else if (event.type === 'message_end') {
       const msg = asObject(event.message);
       if (msg?.role === 'assistant') {

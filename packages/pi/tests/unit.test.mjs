@@ -104,7 +104,7 @@ test('responses correlate by ID rather than request order', async t => {
 test('the extension registers exact schemas, calls real ToolHttpServer and propagates errors', async t => {
   const controller = new AbortController(), calls = [];
   const inputSchema = { type: 'object', properties: { mode: { oneOf: [{ const: 'all' }, { type: 'integer' }] } }, additionalProperties: false };
-  const tools = [{ name: 'dynamic_test', description: 'Server description', inputSchema }];
+  const tools = [{ name: 'dynamic_test', description: 'Server description', inputSchema, deferLoading: true }];
   const server = new ToolHttpServer({ signal: controller.signal, tools, async callTool(name, args) {
     calls.push([name, args]);
     return args.mode === -1 ? { content: 'Rejected by server', isError: true } : { content: 'Collaboration result' };
@@ -113,6 +113,7 @@ test('the extension registers exact schemas, calls real ToolHttpServer and propa
   const endpoint = await server.start();
   setEnv(t, 'NIA_BRIDGE_MCP_URL', endpoint.url);
   setEnv(t, 'NIA_BRIDGE_MCP_TOKEN', 'wrong-token');
+  setEnv(t, 'NIA_BRIDGE_DEFERRED_TOOLS', JSON.stringify(['dynamic_test']));
   await assert.rejects(extension({ registerTool: () => assert.fail('registered without auth') }), /HTTP 401/);
   process.env.NIA_BRIDGE_MCP_TOKEN = endpoint.headers.Authorization.slice('Bearer '.length);
   const registered = [];
@@ -120,6 +121,7 @@ test('the extension registers exact schemas, calls real ToolHttpServer and propa
   assert.equal(registered.length, 1);
   const [tool] = registered;
   assert.equal(tool.name, 'dynamic_test');
+  assert.ok(!Object.hasOwn(tool, 'exposure'), 'legacy Pi registers deferred tools normally');
   assert.equal(tool.description, tools[0].description);
   assert.deepEqual(tool.parameters, inputSchema);
   assert.deepEqual(await tool.execute('one', { mode: 'all' }), { content: [{ type: 'text', text: 'Collaboration result' }], details: {} });
@@ -128,6 +130,41 @@ test('the extension registers exact schemas, calls real ToolHttpServer and propa
   assert.deepEqual(calls, [['dynamic_test', { mode: 'all' }], ['dynamic_test', { mode: -1 }]]);
 });
 
+
+for (const search of ['native', 'missing', 'same name only']) test(`modern Pi handles ${search} tool_search`, async t => {
+  const tools = ['send_message', 'dynamic_test'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+  const server = new ToolHttpServer({ signal: new AbortController().signal, tools, async callTool() { return { content: 'ok' }; } });
+  t.after(() => server.close());
+  const endpoint = await server.start();
+  setEnv(t, 'NIA_BRIDGE_MCP_URL', endpoint.url);
+  setEnv(t, 'NIA_BRIDGE_MCP_TOKEN', endpoint.headers.Authorization.slice('Bearer '.length));
+  setEnv(t, 'NIA_BRIDGE_DEFERRED_TOOLS', JSON.stringify(['dynamic_test', 'not_on_server']));
+  const registered = [], changes = [];
+  let onStart, active = ['bash', 'send_message'];
+  await extension({
+    registerTool: tool => registered.push(tool),
+    on(event, handler) { assert.equal(event, 'session_start'); onStart = handler; },
+    getAllTools: () => [...registered, ...(search === 'missing' ? [] : [{ name: 'tool_search', reachesTools: search === 'native' ? () => 'all' : true }])],
+    getActiveTools: () => active,
+    setActiveTools(tools) { changes.push(tools); active = tools; },
+  });
+  assert.deepEqual(registered.map(tool => [tool.name, tool.exposure]), [['send_message', undefined], ['dynamic_test', 'deferred']]);
+  assert.deepEqual(changes, [], 'activation waits for the session tool registry');
+  onStart(); onStart();
+  assert.deepEqual(changes, [['bash', 'send_message', search === 'native' ? 'tool_search' : 'dynamic_test']]);
+});
+
+test('modern Pi reports the same configuration error for invalid JSON and invalid tool names', async t => {
+  setEnv(t, 'NIA_BRIDGE_MCP_URL', 'http://localhost:1');
+  setEnv(t, 'NIA_BRIDGE_MCP_TOKEN', 'unused');
+  setEnv(t, 'NIA_BRIDGE_DEFERRED_TOOLS', '');
+  const never = () => assert.fail('invalid configuration should fail before registration');
+  const pi = { registerTool: never, on: never, getAllTools: never, getActiveTools: never, setActiveTools: never };
+  for (const raw of ['[', '{}', '[1]']) {
+    process.env.NIA_BRIDGE_DEFERRED_TOOLS = raw;
+    await assert.rejects(extension(pi), { message: 'NIA_BRIDGE_DEFERRED_TOOLS must be a JSON array of tool names' });
+  }
+});
 
 test('selects completion by the verified prompt response shape, not a version string', () => {
   assert.equal(promptDisposition(undefined), 'legacy');

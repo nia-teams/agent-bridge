@@ -152,8 +152,8 @@ export class SessionHost {
           usedTool = true;
           if (name === 'send_message') {
             if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
-            const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, signal);
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter: { state: 'executing', label: THINKING_ACTIVITY }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+            const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, signal);
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId, signal });
             return { content: '消息已发布到聊天' };
           }
           const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);

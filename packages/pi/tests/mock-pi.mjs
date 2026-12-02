@@ -13,7 +13,7 @@ const log = (type, data = {}) => appendFile('mock-pi.jsonl', `${JSON.stringify({
 const resume = flags.get('--session');
 const sessionFile = resume ?? join(flags.get('--session-dir'), `${randomUUID()}.jsonl`);
 const promptPath = flags.get('--append-system-prompt');
-await log('start', { pid: process.pid, flags: Object.fromEntries(flags), sessionFile, systemPrompt: promptPath && await readFile(promptPath, 'utf8'), endpoint: process.env.NIA_BRIDGE_MCP_URL, token: process.env.NIA_BRIDGE_MCP_TOKEN });
+await log('start', { pid: process.pid, flags: Object.fromEntries(flags), sessionFile, systemPrompt: promptPath && await readFile(promptPath, 'utf8'), endpoint: process.env.NIA_BRIDGE_MCP_URL, token: process.env.NIA_BRIDGE_MCP_TOKEN, deferredTools: process.env.NIA_BRIDGE_DEFERRED_TOOLS });
 if (resume && await readFile(resume, 'utf8') === 'unloadable') {
   console.error(`Session file is not a valid pi session: ${resume}`);
   process.exit(1);
@@ -173,10 +173,19 @@ async function receive(request) {
     await sendTool('Pi settled only after follow-up');
     return settle();
   }
-  if (message === 'preview bash' || message === 'preview find') {
+  if (message === 'publish beside bash') {
+    agentStart();
+    for (let i = 1; i <= 4; i++) activity('bash', { command: `echo job ${i}` });
+    activity('mcp__nia-teams__send_message', { content: 'Pi parallel update' });
+    await sendTool('Pi parallel update');
+    // Leave the turn open until the test sends a completion message.
+    return;
+  }
+  if (['preview bash', 'preview find', 'preview tool_search'].includes(message)) {
     agentStart();
     if (message === 'preview bash') return activity('bash', { command: 'pwd\necho later' });
-    return activity('find', { pattern: '*.ts' });
+    if (message === 'preview find') return activity('find', { pattern: '*.ts' });
+    return activity('tool_search', { query: 'find tools' });
   }
   if (message === 'model error') {
     emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'mock provider failed' } });

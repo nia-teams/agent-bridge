@@ -354,6 +354,7 @@ const TOOL_PRESENTATIONS: Readonly<Record<string, ToolPresentation>> = {
     detail: input.action === 'delete' || input.action === 'list' ? undefined : formatReminderTime(value(input, 'time')),
   }),
   send_message: label('Send message'),
+  tool_search: label('Search tools'),
   question: label('Ask questions'),
   update_group_chat_title: label('Rename chat', 'title'),
   invoke_routine: label('Invoke routine', 'name', 'routineId', 'topicId'),
@@ -547,9 +548,10 @@ function browserCurrentActivity(input: Record<string, unknown>): string {
   return withEllipsis(progressiveVerb(activity.action) || 'Using browser');
 }
 
-/** Format the latest tool call as a concise, safe, present-progress activity. */
-export function formatCurrentToolActivity(name: unknown, rawInput?: unknown): string {
+/** Format live tool activity. Timeline publications do not change the activity bar. */
+export function formatCurrentToolActivity(name: unknown, rawInput?: unknown): string | undefined {
   const canonical = typeof name === 'string' ? canonicalToolName(name) : '';
+  if (canonical === 'send_message') return;
   const input = normalizeInput(canonical, rawInput);
   if (canonical === 'shell') return shellCurrentActivity(input);
   if (canonical === 'mac_shell' || canonical === 'win_shell') {
@@ -647,6 +649,7 @@ export function acpToolActivity(update: Record<string, unknown>): string | undef
     return 'Working…';
   }
   if (server || mcpTitle || /^mcp__/i.test(nameHint)) return 'Working…';
+  if ([nameHint, rawTitle].some(name => canonicalToolName(name) === 'send_message')) return;
 
   const shellInput = normalizeInput('shell', input);
   const command = value(shellInput, 'command');
@@ -661,10 +664,12 @@ export function acpToolActivity(update: Record<string, unknown>): string | undef
 
   const title = compactActivity(redactActivityCredentials(rawTitle.replace(/\s+/g, ' ')));
   const genericLabel = formatCurrentToolActivity(name);
+  if (!genericLabel) return;
   const specificTitle = title && titleKey !== kindKey && !toolFromTitle && titleKey !== toolNameKey(genericLabel)
     && (!hasToolPresentation(name) || titleKey !== toolNameKey(toolActivityLabel(name, {})));
   if (name === 'shell') return shellCommandPreview(shellInput) || (specificTitle ? title : genericLabel);
 
   const label = formatCurrentToolActivity(name, redactInput(input));
+  if (!label) return;
   return specificTitle && (label === 'Working…' || label === genericLabel) ? title : compactActivity(label);
 }

@@ -309,10 +309,11 @@ export class NiaTeamsHost {
   private async sendMessage(thread: Thread, content: string, toolCallId: string, signal?: AbortSignal) {
     const niaSessionId = thread.frame.sessionId;
     const publicationSignal = this.signal(thread, signal);
-    const activityAfter = { state: 'executing' as const, label: THINKING_ACTIVITY };
-    const revision = this.setActivity(thread, activityAfter);
+    const fallback = { state: 'executing' as const, label: THINKING_ACTIVITY };
+    if (thread.activity.state === 'idle') this.setActivity(thread, fallback);
+    const activityAfter = this.lease.afterPublication(thread.frame.agentThreadId, niaSessionId, fallback, this.signal(thread));
     await this.publications.enqueue({ niaSessionId, toolCallId, content, activityAfter,
-      shouldSyncActivity: () => !publicationSignal.aborted && thread.frame.sessionId === niaSessionId && thread.activityRevision === revision,
+      shouldSyncActivity: () => !publicationSignal.aborted && thread.frame.sessionId === niaSessionId && thread.activity.state !== 'idle',
       signal: publicationSignal,
     });
   }
@@ -328,7 +329,8 @@ export class NiaTeamsHost {
       this.outputs.set(sessionId, { turn: data.turn ?? 0, toolSent: false });
       await this.activity(thread, { state: 'executing', label: THINKING_ACTIVITY });
     } else if (event.type === 'tool/call') {
-      await this.activity(thread, { state: 'executing', label: formatCurrentToolActivity(data.name ?? data.toolName, data.args ?? data.arguments ?? data.input) });
+      const label = formatCurrentToolActivity(data.name ?? data.toolName, data.args ?? data.arguments ?? data.input);
+      if (label) await this.activity(thread, { state: 'executing', label });
     } else if (event.type === 'turn/end') {
       const output = this.outputs.get(sessionId);
       const alreadySentViaTool = Boolean(output && output.turn === data.turn && output.toolSent);
@@ -397,7 +399,8 @@ export class NiaTeamsHost {
     const result = await this.card(thread, 'dsh.approval', { agentThreadId: thread.frame.agentThreadId, toolName: request.toolName, callId: request.callId ?? '', reason: request.reason ?? '' },
       { title: `Allow ${request.toolName}?`, subtitle: request.reason || 'This Agent needs permission to continue.', callId: request.callId }, request.signal);
     if (result === 'approved') {
-      await this.activity(thread, { state: 'executing', label: formatCurrentToolActivity(request.toolName) }).catch(error => this.warn(error));
+      const label = formatCurrentToolActivity(request.toolName);
+      if (label) await this.activity(thread, { state: 'executing', label }).catch(error => this.warn(error));
       return 'allowed-once';
     }
     return result;

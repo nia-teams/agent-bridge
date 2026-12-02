@@ -26,3 +26,5 @@ After Pi reports that its own compact-and-retry attempt still overflowed, the br
 ## Collaboration tools
 
 The bundled `dist/pi-extension.js` imports no Pi package. It reads a per-session loopback endpoint and bearer token from the Pi child's environment, initializes MCP Streamable HTTP, registers `tools/list` entries with their supplied JSON Schemas, and forwards `tools/call` to core `ToolHttpServer`. Tool calls are dispatched to the current turn, including during steering, and refused while the process is idle. Core handles `tool.call` on the authenticated bridge. The child does not receive the Nia signing key from the adapter. Only explicit calls such as `send_message` publish replies; Pi's assistant text stays local.
+
+Tools marked `deferLoading` in the bridge contract register with Pi's native deferred exposure when tool activation APIs are available. On `session_start` the extension enables Pi's `tool_search` to load matching schemas on demand. If search is unavailable, the extension activates the deferred tools directly. Older Pi versions without the activation APIs register all tools normally.

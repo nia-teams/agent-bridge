@@ -268,8 +268,8 @@ export class CodexHost {
       if (p.tool === 'send_message') {
         if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Expected nonempty content');
         const frame = thread.frame;
-        const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, turn.controller.signal);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter: { state: 'executing', label: THINKING_ACTIVITY }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
+        const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, turn.controller.signal);
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
         content = '消息已发布到聊天';
       } else {
         const result = await this.files.callTool(thread.frame.sessionId, toolCallId, p.tool, args, turn.controller.signal);

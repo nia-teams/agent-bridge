@@ -5,11 +5,14 @@ interface PublicationBridge {
   onReady(handler: () => void): () => void;
   rpc(method: RpcMethod, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
+type ActivityAfter = { state: 'idle' | 'waiting' | 'executing'; label?: string; errorMessage?: string; deliveryId?: string };
+type LiveActivityAfter = ActivityAfter & { signal?: AbortSignal };
 export interface Publication {
   niaSessionId: string;
   toolCallId: string;
   content?: string;
-  activityAfter: { state: 'idle' | 'waiting' | 'executing'; label?: string; errorMessage?: string; deliveryId?: string };
+  /** Resolve fresh activity on each attempt. A missing or aborted lease has ended. */
+  activityAfter: ActivityAfter | (() => LiveActivityAfter | undefined);
   shouldSyncActivity: () => boolean;
   signal?: AbortSignal;
 }
@@ -48,7 +51,9 @@ export class PublicationQueue {
     }
     const params = { sessionId: publication.niaSessionId, toolCallId: publication.toolCallId, name: 'send_message', arguments: args };
     const messageBytes = Buffer.byteLength(JSON.stringify(params));
-    const activityBytes = Buffer.byteLength(JSON.stringify({ sessionId: publication.niaSessionId, ...publication.activityAfter }));
+    // A live activity value isn't retained in the queue. Its RPC still has the bridge frame limit.
+    const activityBytes = typeof publication.activityAfter === 'function' ? 0
+      : Buffer.byteLength(JSON.stringify({ sessionId: publication.niaSessionId, ...publication.activityAfter }));
     const bytes = messageBytes + activityBytes;
     // Include the RPC envelope and UUID overhead in the protocol frame bound.
     if (Math.max(messageBytes, activityBytes) + 256 > 512 * 1024) throw new BridgeRpcError('invalid_request', 'Publication exceeds the Agent Bridge frame limit', false);
@@ -100,9 +105,7 @@ export class PublicationQueue {
           if (result.isError) throw new BridgeRpcError('publication_failed', String(result.content ?? result.message ?? 'Message publication failed'), false);
           entry.published = true;
         }
-        if (!entry.controller.signal.aborted && entry.shouldSyncActivity()) {
-          await this.bridge.rpc('thread.activity', { sessionId: entry.niaSessionId, ...entry.activityAfter }, entry.controller.signal);
-        }
+        await this.syncActivity(entry);
         entry.finish();
       } catch (error) {
         if (entry.controller.signal.aborted) continue;
@@ -116,6 +119,22 @@ export class PublicationQueue {
       }
     }
     this.flushRequested = false;
+  }
+  private async syncActivity(entry: PendingPublication): Promise<void> {
+    const { activityAfter, controller, niaSessionId } = entry;
+    for (let attempt = 0; !controller.signal.aborted && entry.shouldSyncActivity(); attempt++) {
+      const activity: LiveActivityAfter | undefined = typeof activityAfter === 'function' ? activityAfter() : activityAfter;
+      if (!activity || activity.signal?.aborted) return;
+      // Try one fresh lease immediately; further churn uses the normal queue retry delay.
+      if (attempt === 2) throw new Error('Activity lease changed repeatedly during publication');
+      const { signal, ...params } = activity;
+      try {
+        await this.bridge.rpc('thread.activity', { sessionId: niaSessionId, ...params }, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal);
+        return;
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+      }
+    }
   }
   close(): void {
     if (this.closed) return;

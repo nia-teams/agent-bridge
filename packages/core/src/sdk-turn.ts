@@ -11,18 +11,34 @@ export class RuntimeMissingResultError extends Error {
 export class RuntimeInvalidResumeError extends Error {}
 
 export interface SdkEvent { type: string; session_id?: string; subtype?: string; is_error?: boolean; result?: unknown; errors?: string[]; parent_tool_use_id?: string | null; message?: { content?: Array<{ type: string; text?: string; name?: string; id?: string; input?: unknown }> }; tool_name?: string; tool_use_id?: string }
-/** Tool progress events omit arguments. Keep the last full input summary for the same call. */
+type SdkTool = { id?: string; name?: string; input?: unknown };
+type ToolActivity = { id?: string; name: string; label?: string };
+
+/** Tool progress events omit arguments. Keep the full input summary for each call. */
 export class SdkToolActivity {
-  private latest?: { id?: string; name: string; label: string };
-  start(tool: { id?: string; name?: string; input?: unknown }): string {
+  private readonly tools = new Map<string, ToolActivity>();
+  private latest?: ToolActivity;
+  start(tool: SdkTool): string | undefined {
     const label = formatCurrentToolActivity(tool.name, tool.input);
-    if (tool.name) this.latest = { id: tool.id, name: canonicalToolName(tool.name), label };
-    else this.latest = undefined;
+    const activity = { id: tool.id, name: tool.name ? canonicalToolName(tool.name) : '', label };
+    if (tool.id) this.tools.set(tool.id, activity);
+    if (label) this.latest = tool.name ? activity : undefined;
     return label;
   }
-  progress(name?: string, id?: string): string {
+  startBatch(tools: readonly SdkTool[]): string | undefined {
+    let first: string | undefined;
+    for (const tool of tools) {
+      const label = this.start(tool);
+      first ??= label;
+    }
+    return first;
+  }
+  progress(name?: string, id?: string): string | undefined {
+    const canonical = name ? canonicalToolName(name) : undefined;
+    const tool = id ? this.tools.get(id) : undefined;
+    if (tool && (!canonical || tool.name === canonical)) return tool.label;
     const previous = this.latest;
-    if (previous && name && previous.name === canonicalToolName(name) && (!id || !previous.id || id === previous.id)) return previous.label;
+    if (previous && canonical === previous.name && (!id || !previous.id)) return previous.label;
     return formatCurrentToolActivity(name);
   }
 }
@@ -41,15 +57,19 @@ export async function consumeSdkQuery(query: AsyncIterable<unknown> & { close?: 
       context.signal.throwIfAborted();
       if (event.session_id && event.session_id !== lastSession) { await context.session(event.session_id); lastSession = event.session_id; }
       if (event.type === 'assistant') {
-        const tool = event.message?.content?.find(b => b.type === 'tool_use');
-        if (tool) {
+        const tools = event.message?.content?.filter(b => b.type === 'tool_use');
+        if (tools?.length) {
           usedTool = true;
-          if (!event.parent_tool_use_id) await context.activity('executing', toolActivity.start(tool));
+          if (!event.parent_tool_use_id) {
+            const label = toolActivity.startBatch(tools);
+            if (label) await context.activity('executing', label);
+          }
         }
       }
       if (event.type === 'tool_progress') {
         usedTool = true;
-        await context.activity('executing', toolActivity.progress(event.tool_name, event.tool_use_id));
+        const label = toolActivity.progress(event.tool_name, event.tool_use_id);
+        if (label) await context.activity('executing', label);
       }
       if (event.type === 'result') {
         sawResult = true;
