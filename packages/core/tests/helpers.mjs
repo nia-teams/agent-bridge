@@ -42,6 +42,7 @@ export async function fixture(t) {
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, fixture.url);
+      if (await fixture.handleHttp?.(req, res, url)) return;
       let body;
       if (req.method === 'POST') {
         const parts = []; for await (const part of req) parts.push(part);

@@ -7,6 +7,7 @@ import type { CardAction, ThreadMessage, ThreadCancel, ActivityState, BridgeTool
 import { PublicationQueue } from './publications.js';
 import { ThreadMapStore } from './state.js';
 import { IdleSleepGuard } from './process.js';
+import { FileChannel, hasDownloadableAttachments } from './file-channel.js';
 import { resolveThreadPrompt } from './format.js';
 export type SessionBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean };
 export interface PermissionDecision { behavior: 'allow' | 'deny'; updatedInput?: Record<string, unknown>; message?: string }
@@ -42,6 +43,7 @@ export class SessionHost {
   private readonly lease: ActivityLease;
   private readonly store: ThreadMapStore;
   private readonly cwd?: string;
+  private readonly files: FileChannel;
   private readonly publications: PublicationQueue;
   private readonly threads = new Map<string, Thread>();
   private readonly cards = new Map<string, PendingCard>();
@@ -52,7 +54,9 @@ export class SessionHost {
   constructor(private readonly bridge: SessionBridge, private readonly runner: TurnRunner, private readonly options: SessionHostOptions) {
     this.lease = new ActivityLease(bridge, { intervalMs: options.activityRefreshMs, onError: error => this.report(error) });
     this.cwd = options.cwd ? resolve(options.cwd) : undefined;
-    this.store = new ThreadMapStore(options.configDir); this.publications = new PublicationQueue(bridge);
+    this.store = new ThreadMapStore(options.configDir);
+    this.files = new FileChannel(bridge, options.configDir, this.cwd);
+    this.publications = new PublicationQueue(bridge, { files: this.files });
   }
   private report(error: unknown): void { try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); } catch {} }
   async start(): Promise<void> {
@@ -96,7 +100,7 @@ export class SessionHost {
       }
     }
     const active = thread.active;
-    if (!thread.queue.length && active && !active.finishing && !active.controller.signal.aborted && active.steer?.(resolveThreadPrompt(frame))) {
+    if (!thread.queue.length && active && !active.finishing && !active.controller.signal.aborted && !hasDownloadableAttachments(frame) && active.steer?.(resolveThreadPrompt(frame))) {
       active.admitted = true;
       active.frame = frame;
       return;
@@ -148,13 +152,14 @@ export class SessionHost {
           if (name === 'send_message') {
             if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
             const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, signal);
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter: { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, attachments: args.attachments, activityAfter: { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
             return { content: '消息已发布到聊天' };
           }
-          const result = await this.bridge.rpc('tool.call', { sessionId: frame.sessionId, toolCallId, name, arguments: args }, signal);
+          const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
           return { content: typeof result.content === 'string' ? result.content : JSON.stringify(result), ...(result.isError ? { isError: true } : {}) };
         };
-        const context: TurnContext = { ...contract, deliveryId: frame.deliveryId, prompt: batch.map(resolveThreadPrompt).join('\n\n'), resume, signal, turnId: active.id, sessionSignal: active.sessionSignal,
+        const prompt = await this.files.batchPrompt(batch, signal);
+        const context: TurnContext = { ...contract, deliveryId: frame.deliveryId, prompt, resume, signal, turnId: active.id, sessionSignal: active.sessionSignal,
           onSteer: accept => { signal.throwIfAborted(); active.steer = accept; },
           session: async id => {
             signal.throwIfAborted(); active.sessionSignal.throwIfAborted();

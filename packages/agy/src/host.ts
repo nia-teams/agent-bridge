@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, resolveThreadPrompt,
+  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, resolveThreadPrompt,
   type BridgeClient, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
 } from '@nia-teams/agent-bridge-core';
 import { AcpClient, AcpRpcError, isObject, type AcpMessage, type JsonObject } from './acp-client.js';
@@ -51,6 +51,7 @@ export class AgyHost {
   private readonly fullAuto: boolean;
   private readonly store: ThreadMapStore;
   private readonly lease: ActivityLease;
+  private readonly files: FileChannel;
   private readonly publications: PublicationQueue;
   private readonly sleep = new IdleSleepGuard();
   private readonly relay = new McpRelay();
@@ -74,7 +75,8 @@ export class AgyHost {
     this.cwd = resolve(options.cwd);
     this.store = new ThreadMapStore(options.configDir);
     this.lease = new ActivityLease(bridge, { intervalMs: options.activityRefreshMs, onError: error => this.report(error) });
-    this.publications = new PublicationQueue(bridge);
+    this.files = new FileChannel(bridge, options.configDir, options.cwd);
+    this.publications = new PublicationQueue(bridge, { files: this.files });
   }
   private report(error: unknown): void { try { this.options.onError?.(asError(error)); } catch {} }
   async start(): Promise<void> {
@@ -220,9 +222,9 @@ export class AgyHost {
       thread = undefined;
     }
     if (!thread) { thread = { frame, queued: [], lifetime: new AbortController() }; this.threads.set(frame.agentThreadId, thread); }
-    if (thread.turn?.accepting && thread.session?.client.available) {
+    if (thread.turn?.accepting && thread.session?.client.available && !thread.queued.length && !hasDownloadableAttachments(frame)) {
       thread.frame = frame;
-      this.prompt(thread, thread.turn, thread.session, [frame]);
+      this.prompt(thread, thread.turn, thread.session, frame, resolveThreadPrompt(frame));
       return;
     }
     if (thread.queued.length >= 64) throw new Error('Runtime message queue is full');
@@ -254,7 +256,11 @@ export class AgyHost {
         const session = thread.session?.client.available ? thread.session : await this.open(thread, turn);
         turn.opening = false;
         if (this.ownsTurn(thread, turn) && !turn.controller.signal.aborted) {
-          this.prompt(thread, turn, session, thread.queued.splice(0));
+          const batch = thread.queued.splice(0);
+          turn.frame = batch.at(-1)!;
+          const prompt = await this.files.batchPrompt(batch, turn.controller.signal);
+          turn.controller.signal.throwIfAborted();
+          this.prompt(thread, turn, session, turn.frame, prompt);
           error = await completion;
         }
       } catch (cause) {
@@ -279,8 +285,8 @@ export class AgyHost {
       }
     }
   }
-  private prompt(thread: Thread, turn: Turn, session: Session, batch: ThreadMessage[]): void {
-    turn.frame = batch.at(-1)!;
+  private prompt(thread: Thread, turn: Turn, session: Session, frame: ThreadMessage, prompt: string): void {
+    turn.frame = frame;
     turn.accepting = true; turn.client = session.client;
     clearTimeout(turn.promptTimer);
     const request = new AbortController();
@@ -297,7 +303,7 @@ export class AgyHost {
       turn.accepting = false;
       turn.complete(error);
     };
-    void session.client.request('session/prompt', { sessionId: session.sid, prompt: [{ type: 'text', text: batch.map(resolveThreadPrompt).join('\n\n') }] }, null, request.signal).then(
+    void session.client.request('session/prompt', { sessionId: session.sid, prompt: [{ type: 'text', text: prompt }] }, null, request.signal).then(
       result => settle(result.stopReason === 'end_turn' ? undefined : new Error(`ACP turn did not complete: ${String(result.stopReason)}`)),
       error => settle(asError(error)),
     );
@@ -361,10 +367,10 @@ export class AgyHost {
       if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
       const activityAfter = { state: 'executing' as const, label: THINKING };
       const revision = this.lease.record(frame.agentThreadId, frame.sessionId, activityAfter, turn.controller.signal);
-      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, attachments: args.attachments, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
       return { content: '消息已发布到聊天' };
     }
-    const result = await this.bridge.rpc('tool.call', { sessionId: frame.sessionId, toolCallId, name, arguments: args }, signal);
+    const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
     return { content: typeof result.content === 'string' ? result.content : JSON.stringify(result), ...(result.isError ? { isError: true } : {}) };
   }
   private receive(client: AcpClient, message: AcpMessage): void | Promise<void> {

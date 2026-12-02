@@ -18,6 +18,7 @@ export interface PushBase {
   sessionId: string;
   agentThreadId: string;
 }
+export interface ThreadAttachment { name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string }
 export interface ThreadMessage extends PushBase {
   type: 'thread.message';
   prompt?: string;
@@ -28,7 +29,7 @@ export interface ThreadMessage extends PushBase {
   messages: Array<{
     id: string; kind: 'human' | 'agent' | 'system'; authorId?: string; authorName: string;
     replyToMessageId?: string; content: string; createdAt: string;
-    attachments?: Array<{ name: string; mimeType: string; size: number; url: string; transcript?: string }>;
+    attachments?: ThreadAttachment[];
   }>;
 }
 export interface CardAction extends PushBase {
@@ -47,7 +48,7 @@ export interface ReadyFrame {
   agent: { teamId: string; slug: string; name: string; orgName?: string }; issuer: string;
   systemPrompt: string; tools: BridgeToolDefinition[];
 }
-export type RpcMethod = 'tool.call' | 'group_chat.send_message' | 'group_chat.history' | 'card.upsert' | 'card.cancel' | 'thread.activity';
+export type RpcMethod = 'file.upload_ticket' | 'tool.call' | 'group_chat.send_message' | 'group_chat.history' | 'card.upsert' | 'card.cancel' | 'thread.activity';
 export interface Challenge {
   challengeId: string; teamId: string; keyGeneration: number; nonce: string; expiresInSeconds: number;
 }

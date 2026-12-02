@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { ActivityLease, IdleSleepGuard, PublicationQueue, resolveThreadPrompt, type BridgeClient, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
+import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, type BridgeClient, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
 import { AppServer, type JsonObject, type ServerMessage } from './app-server.js';
 import { ThreadStore } from './threads.js';
 
@@ -38,6 +38,7 @@ export class CodexHost {
   readonly app: AppServer;
   private readonly lease: ActivityLease;
   private readonly store: ThreadStore;
+  private readonly files: FileChannel;
   private readonly publications: PublicationQueue;
   private readonly threads = new Map<string, Thread>();
   private readonly operations = new Map<string, Promise<void>>();
@@ -51,7 +52,8 @@ export class CodexHost {
     this.lease = new ActivityLease(bridge, { intervalMs: options.activityRefreshMs, onError: error => this.report(error) });
     this.app = new AppServer(options.codexBin);
     this.store = new ThreadStore(options.configDir);
-    this.publications = new PublicationQueue(bridge);
+    this.files = new FileChannel(bridge, options.configDir, options.cwd);
+    this.publications = new PublicationQueue(bridge, { files: this.files });
     this.app.onMessage = message => this.receive(message);
     this.app.onExit = error => { if (!this.closed) { this.report(error); void this.failTurns(error); } };
   }
@@ -91,7 +93,7 @@ export class CodexHost {
       thread.frame = frame;
       if (thread.turn) {
         try {
-          if (!thread.turn.id || thread.turn.finishing || thread.queued.length) throw new Error('Turn cannot accept steering');
+          if (!thread.turn.id || thread.turn.finishing || thread.queued.length || hasDownloadableAttachments(frame)) throw new Error('Turn cannot accept steering');
           // An interrupted request may have reached Codex before its reply was lost.
           thread.turn.admitted = true;
           await this.app.request('turn/steer', { threadId: thread.codexId, expectedTurnId: thread.turn.id, input: this.input(resolveThreadPrompt(frame)) });
@@ -142,7 +144,9 @@ export class CodexHost {
       thread.codexId = id;
       await this.activity(thread, 'executing', 'Thinking in Codex…');
       controller.signal.throwIfAborted();
-      const started = await this.app.request('turn/start', { threadId: id, input: this.input(batch.map(resolveThreadPrompt).join('\n\n')) });
+      const prompt = await this.files.batchPrompt(batch, controller.signal);
+      controller.signal.throwIfAborted();
+      const started = await this.app.request('turn/start', { threadId: id, input: this.input(prompt) });
       turn.id ??= started.turn?.id ?? started.turnId;
       if (!turn.id) throw new Error('Codex did not return a turn id');
       if (recovering) await this.store.set(frame.agentThreadId, mapping);
@@ -249,10 +253,10 @@ export class CodexHost {
         if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Expected nonempty content');
         const frame = thread.frame;
         const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: 'Thinking in Codex…' }, turn.controller.signal);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter: { state: 'executing', label: 'Thinking in Codex…' }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, attachments: args.attachments, activityAfter: { state: 'executing', label: 'Thinking in Codex…' }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
         content = '消息已发布到聊天';
       } else {
-        const result = await this.bridge.rpc('tool.call', { sessionId: thread.frame.sessionId, toolCallId, name: p.tool, arguments: args }, turn.controller.signal);
+        const result = await this.files.callTool(thread.frame.sessionId, toolCallId, p.tool, args, turn.controller.signal);
         content = typeof result.content === 'string' ? result.content : JSON.stringify(result);
         isError = Boolean(result.isError);
       }

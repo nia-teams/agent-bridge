@@ -317,13 +317,13 @@ interface ThreadMessage extends PushBase {
     content: string;
     createdAt: string;
     attachments?: Array<{
-      name: string; mimeType: string; size: number; url: string; transcript?: string;
+      name: string; mimeType: string; size: number; url: string; downloadUrl?: string; transcript?: string;
     }>;
   }>;
 }
 ```
 
-Forward nonempty `prompt` verbatim through `resolveThreadPrompt(frame)`, including resumed sessions; absent or empty prompts use `formatThreadMessage(frame)`. A silent turn may receive another `thread.message` whose prompt contains `<system-reminder>`. Reminder policy belongs to the server.
+Use the nonempty server `prompt` as the base, including for resumed sessions; absent or empty prompts use `formatThreadMessage(frame)`. Before model delivery, the host stages each transferable attachment using `downloadUrl` or an eligible `url`. It adds the attachment’s `Local path:` or a download-failure note, without exposing its ticket. Staging is session-scoped under `<configDir>/files/<sessionId>/attachments/`; the host reuses private copies of the same URL and filename. A file-bearing push can wait for the next turn if the runtime only accepts synchronous steering. A silent turn may receive another `thread.message` whose prompt contains `<system-reminder>`. Reminder policy belongs to the server.
 
 ### 3.2 `card.action`
 
@@ -410,11 +410,16 @@ Turn completion sends `thread.activity` with `state: 'idle'` and the processed `
 | Method | Parameters (`params`) | Description |
 | --- | --- | --- |
 | `tool.call` | `sessionId`, `toolCallId: string`, `name: string`, `arguments: object` | Execute any tool advertised by the latest handshake (primary v3 method, including `send_message` and `chat_history`); returns `{ content: string, isError?: boolean, published?: boolean, message?: string }` |
-| `group_chat.send_message` | `sessionId`, `content: string`, `toolCallId: string` | Legacy v1/v2 alias for `send_message` retained on the server for backward compatibility |
+| `file.upload_ticket` | `sessionId` | Return `{ uploadUrl, maxBytes }` for a host-side GroupChat file upload |
+| `group_chat.send_message` | `sessionId`, `content: string`, `toolCallId: string`, `attachments?` | Legacy v1/v2 alias for `send_message` retained on the server for backward compatibility |
 | `group_chat.history` | `sessionId`, `limit: number` (`1..100`), `offset: number` (`>= 0`) | Legacy v1/v2 alias for `chat_history` retained on the server for backward compatibility |
 | `card.upsert` | `sessionId`, `toolCallId`, `cardId`, `title`, `subtitle`, `description?`, `actionLabel: "允许执行"`, `verifyToolName`, `verifyArguments` | Create or update a pending TaskBar confirmation card |
 | `card.cancel` | `sessionId`, `cardId: string` | Cancel a pending TaskBar card |
 | `thread.activity` | `sessionId`, `state: "executing" \| "waiting" \| "idle"`, `label?: string`, `errorMessage?: string`, `deliveryId?: string` | Update live Agent activity status in the GroupChat |
+
+For `send_message.attachments`, the host accepts local paths as strings or `{ path, name? }`. It also accepts canonical attachment objects. For `update_agent_avatar.path`, `image.url`/`image.urls`, and `video.materials[].file`, the host replaces local paths with uploaded URLs and passes existing HTTP(S) or `/api/` URLs through. Local upload paths resolve from the runtime’s working directory, with `~/` expanded. The host requests `file.upload_ticket`, POSTs one multipart `file`, and uses the HTTP 201 metadata `{ url, name, mimeType, size }`. A publication retry reuses its uploaded references.
+
+For `fetch_file`, the host consumes a JSON `tool.call.content` marked with `_niaBridgeDownload: true`. The payload includes `downloadUrl`, `filename`, `size`, `targetTeamId`, `sourcePath`, and `destinationPath`. The host downloads to the explicit local `to` path if supplied; relative destinations are inside the session staging directory, `~/` expands to the home directory, and the default is `.fetched/<targetTeamId>/<filename>` inside the session directory. The tool result reports the local path without the ticket. The host streams downloads into private temporary files and only replaces the destination after a successful transfer. GroupChat attachments are limited to 1 GiB and cross-team fetches to 128 MiB.
 
 Permission card identifiers use the namespace and request binding defined below.
 

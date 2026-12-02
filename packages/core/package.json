@@ -1,6 +1,6 @@
 {
   "name": "@nia-teams/agent-bridge-core",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -70,6 +70,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@nia-teams/mcp-sdk": "^0.1.0",
+    "mime": "^4.1.2",
     "qrcode": "^1.5.4",
     "ws": "^8.18.0"
   },

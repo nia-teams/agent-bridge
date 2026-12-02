@@ -14,3 +14,4 @@ export * from './sdk-turn.js';
 export * from './daemon.js';
 export * from './mcp.js';
 export * from './activity.js';
+export * from './file-channel.js';

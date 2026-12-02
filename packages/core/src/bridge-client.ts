@@ -4,6 +4,7 @@ import { createWorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import type { ExpectedHumanActionContext, WorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import { acquireLease } from './pairing.js';
 import { diagnosticText } from './errors.js';
+import { fileChannelTool } from './file-channel.js';
 import { stableExternalAgentThreadId } from './crypto.js';
 import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod } from './types.js';
 
@@ -28,7 +29,7 @@ function validPush(value: Record<string, unknown>, teamId: string): value is Rec
       && Array.isArray(value.groupChat.members) && value.groupChat.members.every(m => record(m) && typeof m.name === 'string' && typeof m.id === 'string')
       && (value.invokedBy === undefined || (record(value.invokedBy) && typeof value.invokedBy.userName === 'string' && (value.invokedBy.userId === undefined || typeof value.invokedBy.userId === 'string')))
       && Array.isArray(value.messages) && value.messages.every(m => record(m) && typeof m.id === 'string' && typeof m.content === 'string' && typeof m.authorName === 'string' && typeof m.createdAt === 'string'
-        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && typeof a.url === 'string'))));
+        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string') && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
     case 'card.action': return typeof value.cardId === 'string' && value.cardId.startsWith(`agent_bridge:${teamId}:`)
       && ['approved', 'canceled'].includes(String(value.decision)) && record(value.clickedBy) && typeof value.clickedBy.userId === 'string' && typeof value.clickedBy.name === 'string'
       && (value._meta === undefined || record(value._meta));
@@ -124,7 +125,7 @@ export class BridgeClient {
             || !frame.tools.every(t => record(t) && typeof t.name === 'string' && t.name.length > 0 && typeof t.description === 'string' && record(t.inputSchema) && (t.deferLoading === undefined || typeof t.deferLoading === 'boolean'))) {
             socket.close(4401, 'invalid ready'); return;
           }
-          this.contract = { systemPrompt: frame.systemPrompt, tools: frame.tools };
+          this.contract = { systemPrompt: frame.systemPrompt, tools: frame.tools.map(fileChannelTool) };
           this.verifier = createWorkloadOidcVerifier({ issuer: frame.issuer, jwksUrl: new URL('/oauth2/jwks', this.credentials.serverUrl).href });
           established = true; this.ready = true; this.attempt = 0; clearTimeout(timer);
           const idleTimeoutMs = this.options.idleTimeoutMs ?? 60_000;
