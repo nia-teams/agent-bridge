@@ -53,8 +53,15 @@ test('ACP initialize, private streaming text/thoughts, reuse one configured sess
   assert.equal(e.filter(e => e.method === 'session/resume').length, 0);
   assert.deepEqual(e.filter(e => e.method === 'session/prompt').map(e => e.params.sessionId), Array(2).fill(saved[agentThreadId].sessionId.slice(3)));
   assert.deepEqual(sends(f), []);
-  assert.ok(f.rpcs.some(r => r.params.label === 'Running Read project…'));
+  assert.ok(f.rpcs.some(r => r.params.label === 'Reading file · project.ts…'));
   assert.deepEqual(errors, []);
+});
+test('ACP activity uses native and Nia argument summaries without exposing credentials or terminal updates', async t => {
+  const { f, host } = await setup(t);
+  host.message({ ...message('activity copy'), prompt: 'activity copy' });
+  await until(() => idles(f).length === 1);
+  const labels = f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === 'executing').map(r => r.params.label);
+  assert.deepEqual([...new Set(labels)], ['Thinking…', 'Reading file · project.ts…', 'Running · TOKEN=[redacted] echo hello', 'Searching chats for release notes…']);
 });
 const savedSession = { sessionId: 'v2:saved-acp', groupChatId: message().groupChatId, updatedAt: 'now' };
 

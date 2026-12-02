@@ -47,6 +47,11 @@ test('native SDK initializes, preserves private text, routes MCP, resumes durabl
   for (const event of events.filter(e => e.started)) assert.throws(() => process.kill(event.pid, 0), /ESRCH/);
   for (const event of events.filter(e => e.mcp)) await assert.rejects(fetch(event.mcp.url));
 });
+test('native SDK tool calls carry their arguments into Cloud activity copy', async t => {
+  const { f, host, done } = await setup(t);
+  host.message(message('activity copy')); await done(1);
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'thread.activity').map(r => r.params.label), ['Thinking…', 'Reading file · readme.md…', undefined]);
+});
 for (const outcome of ['approved', 'tampered', 'canceled', 'timeout']) test(`signed TaskBar ${outcome} produces one-shot approval or cancellation`, async t => {
   const { f, host, errors, logs, done } = await setup(t, { fullAuto: false });
   host.message(message('permission spoof'));

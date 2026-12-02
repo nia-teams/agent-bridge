@@ -65,6 +65,25 @@ test('dynamic tool request results use contentItems/inputText; history is sessio
   assert.equal((await waitResponse(log, 'stale')).result.success, false);
 });
 
+test('Codex reports Cloud copy from command, patch, web and MCP item arguments', async t => {
+  const { f, emit, active } = await setup(t);
+  const ids = await active();
+  for (const [item, label] of [
+    [{ type: 'commandExecution', command: 'npm test' }, 'Running tests…'],
+    [{ type: 'fileChange', changes: [{ path: '/work/src/change.ts' }] }, 'Editing file · change.ts…'],
+    [{ type: 'webSearch', query: 'release notes' }, 'Searching for release notes…'],
+    [{ type: 'mcpToolCall', server: 'nia', tool: 'chat_history', arguments: {} }, 'Reading chat history…'],
+    [{ type: 'dynamicToolCall', tool: 'chat_search', arguments: { query: 'release' } }, 'Searching chats for release…'],
+    [{ type: 'mcpToolCall', server: 'private', tool: 'read', arguments: { path: '/private/secret.md' } }, 'Working…'],
+  ]) {
+    await emit({ method: 'item/started', params: { ...ids, item: { id: label, ...item } } });
+    await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.label === label), label);
+  }
+  assert.equal(f.rpcs.find(r => r.method === 'thread.activity').params.label, 'Thinking…');
+  await emit(complete(ids));
+  await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle'));
+});
+
 for (const method of ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'execCommandApproval', 'applyPatchApproval']) {
   for (const outcome of ['valid', 'tampered', 'canceled']) {
     test(`${method}: ${outcome} RS256 confirmation → correct decision`, async t => {

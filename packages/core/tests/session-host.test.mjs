@@ -29,6 +29,7 @@ test('activity transport failures cannot turn a successful SDK result into a fai
   await host.start(); t.after(() => host.close()); host.message(message());
   await until(() => calls.some(c => c.method === 'thread.activity' && c.params.state === 'idle'));
   assert.deepEqual(calls.filter(c => (c.method === 'tool.call' && c.params.name === 'send_message')).map(c => c.params.arguments.content), []);
+  assert.deepEqual(calls.filter(c => c.method === 'thread.activity').map(c => c.params.label), ['Thinking…', 'Running command…', undefined]);
   assert.equal(errors.length, 2); assert.equal(closed, 1);
   // A later turn still runs after those errors.
   host.message(message('next'));

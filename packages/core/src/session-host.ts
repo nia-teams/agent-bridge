@@ -1,3 +1,4 @@
+import { THINKING_ACTIVITY } from './tool-activity.js';
 import { ActivityLease } from './activity.js';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -140,7 +141,7 @@ export class SessionHost {
         const resume = saved && (!saved.niaSessionId || saved.niaSessionId === frame.sessionId) &&
           (!saved.cwd || !cwd || comparableCwd(saved.cwd) === comparableCwd(cwd)) ? saved.sessionId : undefined;
         let usedTool = false;
-        await this.activity(thread, frame, active, 'executing', `Thinking in ${this.options.runtime}…`);
+        await this.activity(thread, frame, active, 'executing', THINKING_ACTIVITY);
         signal.throwIfAborted();
         const contract = this.bridge.getContract();
         if (!contract) throw new Error('Bridge contract is missing');
@@ -151,8 +152,8 @@ export class SessionHost {
           usedTool = true;
           if (name === 'send_message') {
             if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
-            const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, signal);
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter: { state: 'executing', label: `Thinking in ${this.options.runtime}…` }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+            const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, signal);
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter: { state: 'executing', label: THINKING_ACTIVITY }, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
             return { content: '消息已发布到聊天' };
           }
           const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
@@ -234,7 +235,7 @@ export class SessionHost {
     finally {
       clearTimeout(timer); signal.removeEventListener('abort', deny); this.cards.delete(cardId);
       await this.bridge.rpc('card.cancel', { sessionId: frame.sessionId, cardId }, AbortSignal.timeout(5000)).catch(e => this.report(e));
-      if (!signal.aborted) await this.activity(thread, frame, active, 'executing', `Thinking in ${this.options.runtime}…`).catch(e => this.report(e));
+      if (!signal.aborted) await this.activity(thread, frame, active, 'executing', THINKING_ACTIVITY).catch(e => this.report(e));
     }
   }
   private async question(thread: Thread, frame: ThreadMessage, active: Active, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionDecision> {

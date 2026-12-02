@@ -15,3 +15,4 @@ export * from './daemon.js';
 export * from './mcp.js';
 export * from './activity.js';
 export * from './file-channel.js';
+export * from './tool-activity.js';

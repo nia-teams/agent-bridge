@@ -28,7 +28,7 @@ let turns = 0;
 let behavior, lateSteer, streaming = false, compacting = false, queued = 0;
 const agentStart = () => { streaming = true; emit({ type: 'agent_start' }); };
 const agentEnd = (stillStreaming = false) => { streaming = stillStreaming; emit({ type: 'agent_end', messages: [] }); };
-const activity = toolName => emit({ type: 'tool_execution_start', toolName });
+const activity = (toolName, args) => emit({ type: 'tool_execution_start', toolName, args });
 function assistant(stopReason, errorMessage) {
   emit({ type: 'message_end', message: { role: 'assistant', stopReason, errorMessage } });
 }
@@ -109,7 +109,7 @@ async function receive(request) {
     assert.equal(streaming, true);
     if (behavior === 'steer race') {
       agentEnd();
-      activity('mock_finishing');
+      activity('bash', { command: '# Finalizing the update\ntrue' });
       reply(request, undefined, 'Agent is not streaming');
       // Leave time for a new host delivery to observe the closed admission gate.
       await delay(350);
@@ -154,7 +154,7 @@ async function receive(request) {
     return;
   }
   if (message === 'handled') return reply(request, { disposition: 'handled' });
-  if (message === 'legacy steer' || message === 'legacy stranded steer') { reply(request); agentStart(); return activity('mock_wait'); }
+  if (message === 'legacy steer' || message === 'legacy stranded steer') { reply(request); agentStart(); return activity('read', { path: '/tmp/pending.md' }); }
   if (message.startsWith('legacy ')) {
     reply(request);
     void legacyRun(message).catch(error => { console.error(error); process.exit(1); });
@@ -168,7 +168,7 @@ async function receive(request) {
   if (message === 'modern delayed') {
     agentStart();
     agentEnd();
-    activity('mock_finishing');
+    activity('bash', { command: '# Finalizing the update\ntrue' });
     await delay(500);
     await sendTool('Pi settled only after follow-up');
     return settle();
@@ -177,7 +177,7 @@ async function receive(request) {
     emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'mock provider failed' } });
     return settle();
   }
-  if (['hold', 'hang', 'steer race', 'stranded steer', 'handled stranded steer', 'invalid steer'].includes(message)) { agentStart(); return activity('mock_wait'); }
+  if (['hold', 'hang', 'steer race', 'stranded steer', 'handled stranded steer', 'invalid steer'].includes(message)) { agentStart(); return activity('read', { path: '/tmp/pending.md' }); }
   if (message === 'dialogs') {
     for (const method of ['select', 'confirm', 'input', 'editor', 'notify']) {
       const id = randomUUID();
@@ -191,7 +191,7 @@ async function receive(request) {
     // This arrives after agent_end, as follow-up work can in Pi.
     await delay(50);
     for (const [name, args] of [['chat_history', { limit: 2 }], ['send_message', { content: 'Pi interim' }]]) {
-      emit({ type: 'tool_execution_start', toolName: name });
+      activity(name, args);
       const tool = tools.get(name);
       assert.ok(tool, `missing tool ${name}`);
       const result = await tool.execute(randomUUID(), args, new AbortController().signal);

@@ -31,6 +31,9 @@ async function prompt(text) {
   notify({ type: 'assistant_text_delta', messageId: 'private', blockIndex: 0, textDelta: 'PRIVATE ASSISTANT TEXT' });
   notify({ type: 'assistant_text_complete', messageId: 'private', blockIndex: 0 });
   if (text.includes('hold')) return;
+  if (text.includes('activity copy')) {
+    notify({ type: 'tool_call', toolUse: { type: 'tool_use', id: 'copy', name: 'Read', input: { filePath: '/workspace/readme.md' } } });
+  }
   if (text.includes('crash turn')) { process.exit(2); }
   if (text.includes('question')) {
     const questions = text.includes('multi-question')

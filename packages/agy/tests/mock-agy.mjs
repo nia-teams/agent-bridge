@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mcpHttp } from './mcp-http.mjs';
 const log = value => { if (process.env.AGY_TEST_LOG) appendFileSync(process.env.AGY_TEST_LOG, JSON.stringify({ pid: process.pid, ...value }) + '\n'); };
 log({ kind: 'spawn', args: process.argv.slice(2) });
@@ -62,7 +63,15 @@ async function request(m) {
     case 'session/prompt': {
       const text = p.prompt?.[0]?.text ?? '', sid = p.sessionId;
       update(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' } });
-      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'activity', name: 'read_file', title: 'Read project', status: 'in_progress' });
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'activity', name: 'read_file', title: 'Read project', status: 'in_progress', rawInput: { AbsolutePath: '/work/src/project.ts' } });
+      if (text === 'activity copy') {
+        await delay(20);
+        update(sid, { sessionUpdate: 'tool_call', toolCallId: 'shell', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'TOKEN="fixture secret" echo hello' } });
+        await delay(20);
+        update(sid, { sessionUpdate: 'tool_call', toolCallId: 'search', title: 'MCP Tool chat_search', status: 'in_progress', rawInput: { server: 'nia-teams', tool: 'chat_search', arguments: { query: 'release notes' } } });
+        await delay(20);
+        update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'search', title: 'Completed search', status: 'completed' });
+      }
       update('foreign-session', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DO NOT PUBLISH' } });
       if (text.includes('crash child')) process.exit(8);
       if (text.includes('oversized')) { update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x'.repeat(481 * 1024) } }); return result(m.id, { stopReason: 'end_turn' }); }

@@ -26,6 +26,7 @@ export interface SessionEvent {
   type: string;
   data: {
     turn?: number; name?: string; toolName?: string; interrupted?: boolean;
+    args?: unknown; arguments?: unknown; input?: unknown;
     message?: { content?: unknown; interrupted?: boolean }; content?: unknown;
     reason?: { kind: string; error?: { message?: string; code?: string } };
   };

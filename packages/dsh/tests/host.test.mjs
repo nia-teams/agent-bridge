@@ -24,7 +24,9 @@ test('thread drives deterministic fresh/resumed sessions, formats roster and kee
   assert.equal(ctx.calls.followup[0].message.role, 'user'); assert.ok(Object.isFrozen(ctx.calls.followup[0].message));
   f.send(message('Second')); f.send(message('Third'));
   await until(() => ctx.calls.followup.length === 3); assert.equal(ctx.calls.create.length, 1);
-  await event(ctx, 'turn/start', { turn: 1 }); await event(ctx, 'tool/call', { turn: 1, name: 'read_file' });
+  await event(ctx, 'turn/start', { turn: 1 });
+  await event(ctx, 'tool/call', { turn: 1, name: 'read_file', args: { file_path: '/tmp/example.md' } });
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'thread.activity').map(r => r.params.label), ['Thinking…', 'Reading file · example.md…']);
   await event(ctx, 'assistant/message', { turn: 1, message: { content: [{ type: 'thinking', text: 'private reasoning' }, { type: 'text', text: 'Final answer' }] } });
   await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
   const sent = f.rpcs.find(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message'));
@@ -291,7 +293,7 @@ for (const newer of ['idle', 'command']) test(`pending DSH send cannot overwrite
   await Promise.all([sending, ending]);
   await new Promise(resolve => setTimeout(resolve, 120));
   const later = f.rpcs.slice(offset).filter(r => r.method === 'thread.activity');
-  assert.ok(later.every(r => newer === 'idle' ? r.params.state === 'idle' : r.params.label === 'Running new-command…'));
+  assert.ok(later.every(r => newer === 'idle' ? r.params.state === 'idle' : r.params.label === 'Working…'));
   assert.equal(f.rpcs.filter(r => r.method === 'thread.activity').at(-1).params.state, newer === 'idle' ? 'idle' : 'executing');
 });
 

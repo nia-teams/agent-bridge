@@ -46,7 +46,7 @@ test('WorkBuddy runner passes bundle and configuration overrides to the SDK sess
               } };
             }
             export const unstable_v2_resumeSession = (_, options) => unstable_v2_createSession(options); export class ExecutionError extends Error {};`,
-            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export class RuntimeMissingResultError extends Error {}; export class RuntimeInvalidResumeError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
+            '@nia-teams/agent-bridge-core': `export const findExecutable = async (_, explicit) => explicit; export class SdkToolActivity {}; export class RuntimeMissingResultError extends Error {}; export class RuntimeInvalidResumeError extends Error {}; export const createToolServer = () => ({ close: async () => {} }); export class ToolHttpServer { async close() {} }; export const findTool = (tools, name) => tools.find(t => t.name === name);`,
             'node:os': `export const homedir = () => ${JSON.stringify(home)}; export const platform = () => ${JSON.stringify(platformName)};`,
           };
           build.onResolve({ filter: /^(@tencent-ai\/agent-sdk|@nia-teams\/agent-bridge-core|node:os)$/ }, args => ({ path: args.path, namespace: 'mock' }));

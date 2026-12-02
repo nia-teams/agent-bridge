@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { query, type McpSdkServerConfigWithInstance, type Query, type SDKUserMessage, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { createToolServer, findExecutable, executableCommand, RuntimeInvalidResumeError, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { createToolServer, findExecutable, executableCommand, RuntimeInvalidResumeError, RuntimeMissingResultError, SdkToolActivity, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 
 export interface ClaudeRunnerOptions { cwd: string; model?: string; fullAuto?: boolean; claudeBin?: string }
 export async function resolveClaudeBinary(explicit?: string): Promise<string> {
@@ -13,6 +13,7 @@ export async function resolveClaudeBinary(explicit?: string): Promise<string> {
 
 interface ActiveTurn {
   context: TurnContext;
+  toolActivity: SdkToolActivity;
   pending: Set<string>;
   finish(error?: unknown): void;
   error?: Error;
@@ -91,7 +92,7 @@ class ClaudeSession {
     context.signal.addEventListener('abort', stop, { once: true });
     try {
       await new Promise<void>((resolve, reject) => {
-        const turn: ActiveTurn = { context, pending: new Set(), finish: error => error ? reject(error) : resolve() };
+        const turn: ActiveTurn = { context, toolActivity: new SdkToolActivity(), pending: new Set(), finish: error => error ? reject(error) : resolve() };
         this.turn = turn;
         context.onSteer?.(prompt => {
           // Do not admit more input during startup: a rejected resume may retry only the original batch.
@@ -133,11 +134,11 @@ class ClaudeSession {
           const tool = event.message.content.find(block => block.type === 'tool_use');
           if (tool) {
             turn.usedTool = true;
-            if (!event.parent_tool_use_id) await context.activity('executing', `Using ${tool.name}…`);
+            if (!event.parent_tool_use_id) await context.activity('executing', turn.toolActivity.start(tool));
           }
         } else if (event.type === 'tool_progress') {
           turn.usedTool = true;
-          await context.activity('executing', `Using ${event.tool_name}…`);
+          await context.activity('executing', turn.toolActivity.progress(event.tool_name, event.tool_use_id));
         }
         if (event.type !== 'result' || this.closed) continue;
         const error = event.subtype !== 'success' ? new Error(event.errors.join('\n') || `Claude Code turn failed: ${event.subtype}`) :

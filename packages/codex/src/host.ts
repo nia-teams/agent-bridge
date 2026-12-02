@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, type BridgeClient, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
+import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeClient, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
 import { AppServer, type JsonObject, type ServerMessage } from './app-server.js';
 import { ThreadStore } from './threads.js';
 
@@ -31,6 +31,22 @@ interface Approval { id: string | number; method: string; thread: Thread; turn: 
 // must be treated as potential tools until their side effects are understood.
 function nonToolItem(item: JsonObject): boolean {
   return ['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type);
+}
+
+function itemActivity(item: JsonObject | undefined): string | undefined {
+  switch (item?.type) {
+    case 'reasoning': return THINKING_ACTIVITY;
+    case 'commandExecution': return formatCurrentToolActivity('shell', { command: item.command });
+    case 'fileChange': return formatCurrentToolActivity('edit', { path: Array.isArray(item.changes) ? item.changes[0]?.path : undefined });
+    case 'webSearch': return formatCurrentToolActivity('web_search', { query: item.query });
+    case 'mcpToolCall': {
+      const name = typeof item.tool === 'string' && !item.tool.startsWith('mcp__') && typeof item.server === 'string' && item.server
+        ? `mcp__${item.server}__${item.tool}` : item.tool;
+      return formatCurrentToolActivity(name, item.arguments);
+    }
+    case 'dynamicToolCall': return formatCurrentToolActivity(item.tool, item.arguments);
+    default: return undefined;
+  }
 }
 
 /** Owns one Codex process with isolated durable GroupChat threads. */
@@ -142,7 +158,7 @@ export class CodexHost {
       if (!recovering) await this.store.set(frame.agentThreadId, mapping);
       controller.signal.throwIfAborted();
       thread.codexId = id;
-      await this.activity(thread, 'executing', 'Thinking in Codex…');
+      await this.activity(thread, 'executing', THINKING_ACTIVITY);
       controller.signal.throwIfAborted();
       const prompt = await this.files.batchPrompt(batch, controller.signal);
       controller.signal.throwIfAborted();
@@ -187,8 +203,8 @@ export class CodexHost {
       if (p.item?.id) thread.items.set(p.item.id, p.item);
       if (p.item && !nonToolItem(p.item)) turn.usedTool = true;
       if (message.method === 'item/started') {
-        const labels: Record<string, string> = { commandExecution: 'Running command…', fileChange: 'Editing files…', mcpToolCall: 'Calling tool…', webSearch: 'Searching the web…' };
-        if (labels[p.item?.type] && ![...this.cards.values()].some(c => c.thread === thread)) await this.activity(thread, 'executing', labels[p.item.type]);
+        const label = itemActivity(p.item);
+        if (label && ![...this.cards.values()].some(c => c.thread === thread)) await this.activity(thread, 'executing', label);
       }
     }
     if (message.method === 'turn/completed') {
@@ -252,8 +268,8 @@ export class CodexHost {
       if (p.tool === 'send_message') {
         if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Expected nonempty content');
         const frame = thread.frame;
-        const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: 'Thinking in Codex…' }, turn.controller.signal);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter: { state: 'executing', label: 'Thinking in Codex…' }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
+        const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, turn.controller.signal);
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter: { state: 'executing', label: THINKING_ACTIVITY }, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal: turn.controller.signal });
         content = '消息已发布到聊天';
       } else {
         const result = await this.files.callTool(thread.frame.sessionId, toolCallId, p.tool, args, turn.controller.signal);
@@ -299,7 +315,7 @@ export class CodexHost {
     this.app.respond(card.id, this.decision(card.method, accepted));
     try { await this.bridge.rpc('card.cancel', { sessionId: card.thread.frame.sessionId, cardId }, AbortSignal.timeout(5000)); }
     catch (error) { this.report(error); }
-    if (card.thread.turn === card.turn && !card.turn.controller.signal.aborted && ![...this.cards.values()].some(c => c.thread === card.thread)) await this.activity(card.thread, 'executing', 'Thinking in Codex…');
+    if (card.thread.turn === card.turn && !card.turn.controller.signal.aborted && ![...this.cards.values()].some(c => c.thread === card.thread)) await this.activity(card.thread, 'executing', THINKING_ACTIVITY);
   }
   private async cancelCards(thread: Thread): Promise<void> {
     await Promise.all([...this.cards].filter(([, c]) => c.thread === thread).map(([id]) => this.finishCard(id, false)));

@@ -1,5 +1,5 @@
 import { createSession, resumeSession, ProcessTransport, AutonomyLevel, ReasoningEffort, ToolConfirmationOutcome, SessionNotFoundError, type DroidSession, type CreateSessionOptions } from '@factory/droid-sdk/node';
-import { ToolHttpServer, findExecutable, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { ToolHttpServer, findExecutable, formatCurrentToolActivity, type TurnRunner } from '@nia-teams/agent-bridge-core';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
@@ -74,8 +74,11 @@ export function createDroidRunner(options: DroidOptions): TurnRunner {
       await context.session(session.id);
       if (context.resume && Object.keys(settings).length) await session.updateSettings(settings);
       let result = false;
-      for await (const event of session.stream(context.prompt, { abortSignal: context.signal })) {
-        if (event.type === 'tool_call') await context.activity('executing', `Using ${event.name ?? 'tool'}…`);
+      for await (const event of session.stream(context.prompt, { abortSignal: context.signal, includePartialMessages: true })) {
+        // The SDK maps live tool_call notifications to tool_call_delta, and
+        // surfaces the finalized call separately in an assistant message.
+        if (event.type === 'tool_call_delta') await context.activity('executing', formatCurrentToolActivity(event.toolUse.name, event.toolUse.input));
+        else if (event.type === 'tool_call') await context.activity('executing', formatCurrentToolActivity(event.name, event.input));
         if (event.type === 'result') {
           result = true;
           if (!event.success || event.subtype !== 'success') throw new Error(event.error?.message || `Droid turn failed: ${event.subtype}`);

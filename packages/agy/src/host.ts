@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, resolveThreadPrompt,
+  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, acpToolActivity, THINKING_ACTIVITY,
   type BridgeClient, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
 } from '@nia-teams/agent-bridge-core';
 import { AcpClient, AcpRpcError, isObject, type AcpMessage, type JsonObject } from './acp-client.js';
@@ -29,7 +29,6 @@ interface Approval {
   settle(accepted: boolean): void;
 }
 
-const THINKING = 'Thinking in Antigravity…';
 const APPROVAL_TOOL = 'agy.approval';
 const asError = (error: unknown) => error instanceof Error ? error : new Error(String(error));
 const comparableCwd = (cwd: string) => process.platform === 'win32' ? resolve(cwd).toLowerCase() : resolve(cwd);
@@ -88,7 +87,7 @@ export class AgyHost {
   private ownsTurn(thread: Thread, turn: Turn): boolean {
     return this.current(thread) && thread.turn === turn && turn.frame.sessionId === thread.frame.sessionId;
   }
-  private activity(thread: Thread, turn: Turn, state: 'executing' | 'waiting', label = THINKING): Promise<void> {
+  private activity(thread: Thread, turn: Turn, state: 'executing' | 'waiting', label = THINKING_ACTIVITY): Promise<void> {
     if (!this.ownsTurn(thread, turn) || turn.controller.signal.aborted) return Promise.resolve();
     const { agentThreadId, sessionId } = turn.frame;
     return this.lease.report(agentThreadId, sessionId, state, { label, signal: turn.controller.signal });
@@ -365,7 +364,7 @@ export class AgyHost {
     const toolCallId = `agy:${turn.id}:${randomUUID()}`;
     if (name === 'send_message') {
       if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
-      const activityAfter = { state: 'executing' as const, label: THINKING };
+      const activityAfter = { state: 'executing' as const, label: THINKING_ACTIVITY };
       const revision = this.lease.record(frame.agentThreadId, frame.sessionId, activityAfter, turn.controller.signal);
       await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting && this.lease.isCurrent(frame.agentThreadId, revision), signal });
       return { content: '消息已发布到聊天' };
@@ -393,8 +392,9 @@ export class AgyHost {
     if (update.sessionUpdate === 'thought_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
       return this.activity(thread, turn, 'executing');
     }
-    if (['tool_call', 'tool_call_update'].includes(String(update.sessionUpdate)) && update.status === 'in_progress') {
-      return this.activity(thread, turn, 'executing', `Running ${String(update.title ?? update.name ?? 'tool').slice(0, 160)}…`);
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      const label = acpToolActivity(update);
+      if (label) return this.activity(thread, turn, 'executing', label);
     }
   }
   private async permission(client: AcpClient, id: string | number, params: JsonObject, thread?: Thread, turn?: Turn): Promise<void> {

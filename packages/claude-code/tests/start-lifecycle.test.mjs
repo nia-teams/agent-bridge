@@ -101,7 +101,7 @@ test('streams multiple live inputs to the same query and batches backlog after t
   f.send(initial);
   await until(() => { try { return saved(f, initial); } catch (error) { if (error.code !== 'ENOENT') throw error; } }, 'SDK init');
   f.send(first);
-  await until(() => f.rpcs.some(r => r.params.label === 'Using MockSteer…'), 'steer received and first SDK result observed');
+  await until(() => f.rpcs.some(r => r.params.label === 'Reading file…'), 'steer received and first SDK result observed');
   assert.deepEqual(idle(f), [], 'first result cannot settle the pending steer');
   f.send(second);
   await until(() => releaseIdle, 'coalesced steer result');
@@ -126,7 +126,7 @@ test('a crash after live steers reports the latest delivery and never replays ad
   await until(() => { try { return saved(f, initial); } catch (error) { if (error.code !== 'ENOENT') throw error; } }, 'SDK init');
   const id = saved(f, initial).sessionId;
   f.send(steer);
-  await until(() => f.rpcs.some(r => r.params.label === 'Using MockSteer…'), 'first SDK result with live input still pending');
+  await until(() => f.rpcs.some(r => r.params.label === 'Reading file…'), 'first SDK result with live input still pending');
   f.send(crash);
   await until(() => idle(f).length === 1 && acked(f, crash), 'crash activity for the last admitted delivery');
   assert.equal(idle(f)[0].deliveryId, crash.deliveryId);

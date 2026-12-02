@@ -34,7 +34,7 @@ async function turn() {
  send({ type: 'system', subtype: 'init', session_id: session, uuid: randomUUID(), tools: [], mcp_servers: [], cwd: process.cwd() });
  if (workBuddyRequestId && prompt.includes('steer-hold')) {
   held = workBuddyRequestId;
-  send({ type: 'tool_progress', session_id: session, tool_name: 'MockWorkBuddy', tool_use_id: 'steer', parent_tool_use_id: null, elapsed_time_seconds: 1 });
+  send({ type: 'tool_progress', session_id: session, tool_name: 'Bash', tool_use_id: 'steer', parent_tool_use_id: null, elapsed_time_seconds: 1 });
   return;
  }
  if (prompt.includes('steer-hold')) { held = id; return; }
@@ -107,7 +107,7 @@ createInterface({ input: process.stdin }).on('line', line => {
    steers.push(inputId);
    if (steers.length === 1) {
     result([held]);
-    send({ type: 'tool_progress', session_id: session, tool_name: 'MockSteer', tool_use_id: 'steer', parent_tool_use_id: null, elapsed_time_seconds: 1, uuid: randomUUID() });
+    send({ type: 'tool_progress', session_id: session, tool_name: 'Read', tool_use_id: 'steer', parent_tool_use_id: null, elapsed_time_seconds: 1, uuid: randomUUID() });
    }
    if (steers.length === 2) { result(steers); held = undefined; }
   } else void turn().catch(e => { console.error(e); process.exit(1); });

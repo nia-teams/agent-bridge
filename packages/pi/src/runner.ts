@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { defaultConfigDir, executableCommand, findExecutable, ToolHttpServer, RuntimeInvalidResumeError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { defaultConfigDir, executableCommand, findExecutable, ToolHttpServer, formatCurrentToolActivity, RuntimeInvalidResumeError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 import { asObject, PiExitError, PiRpcClient, PiRpcError, PiRpcRejection, type RpcRecord } from './rpc-client.js';
 import { LegacyTurnCompletion, promptDisposition, steerDisposition } from './turn-completion.js';
 
@@ -219,8 +219,7 @@ async function promptRun(client: PiRpcClient, context: TurnContext, message: str
     } else if (event.type === 'agent_settled') { finishing = true; resolveSettled(event); }
     else if (event.type === 'tool_execution_start') {
       usedTool = true;
-      const tool = typeof event.toolName === 'string' ? event.toolName : 'tool';
-      void context.activity('executing', `Using ${tool}…`).catch(() => {});
+      void context.activity('executing', formatCurrentToolActivity(event.toolName, event.args)).catch(() => {});
     } else if (event.type === 'message_end') {
       const msg = asObject(event.message);
       if (msg?.role === 'assistant') {

@@ -13,7 +13,7 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
     const require = createRequire(import.meta.url);
     let captured; let listed; let called; let deferredListed; let deferredResult;
     const definitions = [...contract.tools, { name: 'future_tool', description: 'Server-added deferred tool', inputSchema: { type: 'object', properties: { value: { enum: ['one', 'two'] } } }, deferLoading: true }];
-    const permissions = [];
+    const permissions = [], activity = [];
     const signal = new AbortController().signal;
     const input = { content: 'hello' };
     const key = `sdkMock_${runtime.replace(/\W/g, '')}`;
@@ -58,6 +58,13 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
             assert.deepEqual(await captured.canUseTool('Bash', value, { signal }), { behavior: 'allow', updatedInput: value });
             assert.deepEqual(await captured.canUseTool('AskUserQuestion', value, { signal }), { behavior: 'deny', message: 'Needs an answer' });
           }
+          if (captured.permissionMode === 'default') {
+            yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: '/tmp/example.ts' } }] } };
+            yield { type: 'tool_progress', tool_name: 'Read', tool_use_id: 'read-1' };
+            yield { type: 'tool_progress', tool_name: 'Read', tool_use_id: 'read-2' };
+            yield { type: 'tool_progress', tool_name: 'Bash', tool_use_id: 'bash-1' };
+            yield { type: 'tool_progress', tool_name: 'ThirdPartyTool', tool_use_id: 'third-1' };
+          }
           yield { type: 'result', subtype: 'success', result: 'done', user_message_uuid: user?.uuid }; }, close() {} };
       },
     };
@@ -70,8 +77,10 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
       await runner({ ...runnerOptions, fullAuto: false, cwd: process.cwd(), [binKey]: fileURLToPath(new URL('./fixtures/mock-sdk-cli.mjs', import.meta.url)) })({
         ...contract, tools: definitions, deliveryId: 'test', prompt: 'hello', signal: new AbortController().signal, session: async () => {},
         callTool: async name => ({ content: name === 'future_tool' ? '{"future":true}' : '{"history":[]}', ...(name === 'future_tool' ? { isError: true } : {}) }),
+        activity: async (state, label) => activity.push([state, label]),
         permission: async (...args) => { permissions.push(args); return { behavior: 'deny', message: 'Needs approval' }; },
       });
+      assert.deepEqual(activity, ['Reading file · example.ts…', 'Reading file · example.ts…', 'Reading file…', 'Running command…', 'Working…'].map(label => ['executing', label]));
       assertOptions(captured);
       assert.equal(captured.permissionMode, 'default');
       if (runtime !== 'WorkBuddy') assert.equal(captured.allowDangerouslySkipPermissions, false);

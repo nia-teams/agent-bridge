@@ -114,7 +114,7 @@ Check the status bar just above the message composer: once the Agent's status ch
 
 ### Step 5: `@` Mention in Chat & Lifecycle Management
 
-Type `@` in the GroupChat composer to mention the external Agent. Its status updates live (`Thinking…`, `Running bash…`), and replies appear in GroupChat. Day-to-day lifecycle actions split into three permission levels:
+Type `@` in the GroupChat composer to mention the external Agent. Its status updates live (`Thinking…`, `Running command…`), and replies appear in GroupChat. Day-to-day lifecycle actions split into three permission levels:
 
 - **Stop temporarily (on the host)**: Press `Ctrl+C` in the host terminal to stop `dsh web`; GroupChat presence changes to `未连接` until you run `dsh web` again.
 - **Migrate to a new host or unpair (`owner` or `admin` of the Agent)**: To move the Agent to another host, run `nia-dsh pair` on the new host, switch the pairing page tab to **重绑已有外部 Agent**, select the Agent, and click **确认重新绑定**. To unpair the current host without rebinding, open the Apps menu (grid icon `Apps`) → **Agent 设置** in the top-right header of the Agent's chat or a shared GroupChat and click the **解绑主机** button. Completing a rebind or unpairing immediately disconnects the old host with close code `4401`.

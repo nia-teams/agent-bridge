@@ -61,7 +61,7 @@ test('WorkBuddy steers multiple messages in turn and reuses the stream for start
 
   const active = prompt('steer-hold'), a = prompt('first live'), b = prompt('second live');
   host.message(active);
-  await until(() => f.rpcs.some(r => r.params.label === 'Using MockWorkBuddy…'), 'steer gate is open');
+  await until(() => f.rpcs.some(r => r.params.label === 'Running command…'), 'steer gate is open');
   host.message(a); host.message(b);
   await until(() => idle().length === 3, 'steered delivery completion');
   assert.deepEqual(controls().map(r => r.content_blocks[0].text), ['first live', 'second live']);
@@ -75,7 +75,7 @@ test('WorkBuddy steers multiple messages in turn and reuses the stream for start
 for (const mode of ['crash', 'error']) test(`WorkBuddy ${mode} after live inputs reports the latest delivery without replay`, async t => {
   const { f, host, errors, prompts, controls, spawns, idle, stored, prompt, start } = await setup(t);
   const first = prompt('steer-hold'); await start(first);
-  await until(() => f.rpcs.some(r => r.params.label === 'Using MockWorkBuddy…'), 'steer gate is open');
+  await until(() => f.rpcs.some(r => r.params.label === 'Running command…'), 'steer gate is open');
   host.message(prompt('accepted live'));
   await until(() => controls().length === 1, 'first control request');
   const failed = prompt(`steer-${mode}`); host.message(failed);
@@ -97,7 +97,7 @@ for (const mode of ['crash', 'error']) test(`WorkBuddy ${mode} after live inputs
 test('WorkBuddy batches only explicit CLI boundary declines as the next runtime request', async t => {
   const { f, host, errors, prompt, start, idle, prompts, controls, spawns } = await setup(t);
   await start(prompt('steer-hold'));
-  await until(() => f.rpcs.some(r => r.params.label === 'Using MockWorkBuddy…'), 'steer gate is open');
+  await until(() => f.rpcs.some(r => r.params.label === 'Running command…'), 'steer gate is open');
   const last = prompt('steer-race second');
   host.message(prompt('steer-race first')); host.message(last);
   await until(() => idle().length === 1, 'next SDK request finished');

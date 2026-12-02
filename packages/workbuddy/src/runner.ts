@@ -1,6 +1,6 @@
 import { unstable_v2_createSession, unstable_v2_resumeSession, ExecutionError, type Session, type SessionOptions, type UserMessage } from '@tencent-ai/agent-sdk';
 import { randomUUID } from 'node:crypto';
-import { createToolServer, ToolHttpServer, findExecutable, RuntimeInvalidResumeError, RuntimeMissingResultError, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
+import { createToolServer, ToolHttpServer, findExecutable, RuntimeInvalidResumeError, RuntimeMissingResultError, SdkToolActivity, type TurnContext, type TurnRunner } from '@nia-teams/agent-bridge-core';
 import { homedir, platform } from 'node:os';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
@@ -253,6 +253,7 @@ function userInput(prompt: string): UserMessage & { _meta: Record<typeof request
 }
 interface ActiveTurn {
   context: TurnContext;
+  toolActivity: SdkToolActivity;
   finish(error?: unknown): void;
   phase: 'starting' | 'active' | 'draining' | 'complete';
   steerFailure?: Error;
@@ -295,7 +296,7 @@ class WorkBuddySession {
     context.signal.addEventListener('abort', stop, { once: true });
     try {
       await new Promise<void>((resolve, reject) => {
-        const turn: ActiveTurn = { context, finish: error => error ? reject(error) : resolve(), phase: 'starting', admitted: 0, steers: [] };
+        const turn: ActiveTurn = { context, toolActivity: new SdkToolActivity(), finish: error => error ? reject(error) : resolve(), phase: 'starting', admitted: 0, steers: [] };
         this.turn = turn;
         try {
           context.onSteer?.(prompt => this.steer(turn, prompt));
@@ -422,11 +423,11 @@ class WorkBuddySession {
             const tool = event.message.content.find(block => block.type === 'tool_use');
             if (tool) {
               turn.usedTool = true;
-              if (!event.parent_tool_use_id) await context.activity('executing', `Using ${tool.name}…`);
+              if (!event.parent_tool_use_id) await context.activity('executing', turn.toolActivity.start(tool));
             }
           } else if (event.type === 'tool_progress') {
             turn.usedTool = true;
-            await context.activity('executing', `Using ${event.tool_name}…`);
+            await context.activity('executing', turn.toolActivity.progress(event.tool_name, event.tool_use_id));
           }
           if (event.type !== 'result') continue;
           const declined = (await Promise.all(turn.steers)).filter((prompt): prompt is string => prompt !== undefined);

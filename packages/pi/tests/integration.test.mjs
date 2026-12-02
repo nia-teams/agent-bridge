@@ -22,7 +22,7 @@ async function turn(f, content) {
 }
 
 const launches = async f => (await entries(f)).filter(e => e.type === 'start');
-const waitForTool = (f, name) => until(() => f.rpcs.some(r => r.params.label === `Using ${name}…`), name);
+const waitForTool = (f, label) => until(() => f.rpcs.some(r => r.params.label === label), label);
 const cancel = (host, frame, reason) => host.cancel({ ...frame, type: 'thread.cancel', reason });
 
 function alive(pid) {
@@ -108,7 +108,7 @@ for (const mode of ['hold', 'legacy steer']) test(`Pi admits multiple ${mode ===
   const { f, host, contexts, errors } = await setup(t);
   const frames = [mode, ...(mode === 'hold' ? ['handle steer'] : []), 'consume steer', 'complete steer'].map(frameFor);
   host.message(frames[0]);
-  await waitForTool(f, 'mock_wait');
+  await waitForTool(f, 'Reading file · pending.md…');
   for (const frame of frames.slice(1)) host.message(frame);
   await until(() => idle(f, frames.at(-1)), 'steered turn idle');
   assert.equal(contexts.length, 1);
@@ -128,7 +128,7 @@ test('Pi declines during startup and after agent_end so SessionHost batches the 
   assert.ok(idle(f, first)); assert.equal(idle(f, second), undefined);
   const [fourth, fifth, sixth] = ['modern delayed', 'finishing 1', 'finishing 2'].map(frameFor);
   host.message(fourth);
-  await waitForTool(f, 'mock_finishing');
+  await waitForTool(f, 'Finalizing the update…');
   host.message(fifth); host.message(sixth);
   await until(() => idle(f, sixth), 'finishing batch idle');
   assert.ok(idle(f, fourth)); assert.equal(idle(f, fifth), undefined);
@@ -142,9 +142,9 @@ test('Pi drains explicitly rejected steers and unsent suffix in order before rep
   const { f, host, contexts, errors } = await setup(t);
   const [first, raced, pending, next] = ['steer race', 'fallback with tools', 'unsent suffix', 'next host turn'].map(frameFor);
   host.message(first);
-  await waitForTool(f, 'mock_wait');
+  await waitForTool(f, 'Reading file · pending.md…');
   host.message(raced); host.message(pending);
-  await waitForTool(f, 'mock_finishing');
+  await waitForTool(f, 'Finalizing the update…');
   host.message(next);
   await until(() => idle(f, next), 'next host turn idle');
   assert.equal(contexts.length, 2);
@@ -168,7 +168,7 @@ for (const [mode, steer, diagnostic] of [
   const { f, host, errors } = await setup(t);
   const first = frameFor(mode), second = frameFor(steer);
   host.message(first);
-  await waitForTool(f, 'mock_wait');
+  await waitForTool(f, 'Reading file · pending.md…');
   const [start] = await launches(f);
   if (mode === 'hold') host.message(frameFor('consume steer'));
   host.message(second);
@@ -187,7 +187,7 @@ for (const lifecycle of ['removed_from_group', 'rotation', 'shutdown']) test(`Pi
   const { f, host, errors } = await setup(t);
   const first = frameFor(lifecycle === 'rotation' ? 'hold' : 'fresh');
   host.message(first);
-  if (lifecycle === 'rotation') await waitForTool(f, 'mock_wait');
+  if (lifecycle === 'rotation') await waitForTool(f, 'Reading file · pending.md…');
   else await until(() => idle(f, first), 'idle before revocation');
   const [start] = await launches(f);
   assert.ok(alive(start.pid));
@@ -226,7 +226,7 @@ for (const behavior of ['hold', 'hang']) test(`Pi sends abort and releases the t
   const { f, host, errors } = await setup(t);
   const frame = { ...message(behavior), prompt: behavior };
   f.send(frame);
-  await until(() => f.rpcs.some(r => r.params.label === 'Using mock_wait…'), 'Pi tool activity', 10000);
+  await until(() => f.rpcs.some(r => r.params.label === 'Reading file · pending.md…'), 'Pi tool activity', 10000);
   host.cancel({ ...frame, type: 'thread.cancel', reason: 'user_aborted' });
   await turn(f, 'after cancel');
   const logged = (await entries(f)).filter(e => e.type === 'abort');

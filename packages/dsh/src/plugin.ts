@@ -4,7 +4,7 @@ import type { ExpectedHumanActionContext } from '@nia-teams/mcp-sdk/auth';
 import type { Credentials, ThreadMessage, CardAction, ThreadCancel, RpcMethod } from './types.js';
 import type { Agent, AgentHandle, AgentOptions, HostContext, ApprovalRequest, ApprovalOutcome, QuestionRequest, QuestionAnswer, SessionEvent, UserMessage, QuestionIntent } from './dsh-types.js';
 import { PublicationQueue } from './publications.js';
-import { formatError, ActivityLease, FileChannel, type BridgeContract } from '@nia-teams/agent-bridge-core';
+import { formatError, ActivityLease, FileChannel, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeContract } from '@nia-teams/agent-bridge-core';
 import { defaultConfigDir } from './credentials.js';
 import { UserQuestionError, formatQuestions, parseQuestionReply } from './questions.js';
 
@@ -309,7 +309,7 @@ export class NiaTeamsHost {
   private async sendMessage(thread: Thread, content: string, toolCallId: string, signal?: AbortSignal) {
     const niaSessionId = thread.frame.sessionId;
     const publicationSignal = this.signal(thread, signal);
-    const activityAfter = { state: 'executing' as const, label: 'Thinking…' };
+    const activityAfter = { state: 'executing' as const, label: THINKING_ACTIVITY };
     const revision = this.setActivity(thread, activityAfter);
     await this.publications.enqueue({ niaSessionId, toolCallId, content, activityAfter,
       shouldSyncActivity: () => !publicationSignal.aborted && thread.frame.sessionId === niaSessionId && thread.activityRevision === revision,
@@ -326,9 +326,9 @@ export class NiaTeamsHost {
     const data = event.data;
     if (event.type === 'turn/start') {
       this.outputs.set(sessionId, { turn: data.turn ?? 0, toolSent: false });
-      await this.activity(thread, { state: 'executing', label: 'Thinking…' });
+      await this.activity(thread, { state: 'executing', label: THINKING_ACTIVITY });
     } else if (event.type === 'tool/call') {
-      await this.activity(thread, { state: 'executing', label: `Running ${data.name ?? data.toolName ?? 'tool'}…` });
+      await this.activity(thread, { state: 'executing', label: formatCurrentToolActivity(data.name ?? data.toolName, data.args ?? data.arguments ?? data.input) });
     } else if (event.type === 'turn/end') {
       const output = this.outputs.get(sessionId);
       const alreadySentViaTool = Boolean(output && output.turn === data.turn && output.toolSent);
@@ -385,7 +385,7 @@ export class NiaTeamsHost {
       return signal.aborted ? 'cancelled' : 'rejected';
     } finally {
       signal.removeEventListener('abort', aborted); this.cards.delete(cardId);
-      if (!signal.aborted) await this.activity(thread, { state: 'executing', label: 'Thinking…' }).catch(error => this.warn(error));
+      if (!signal.aborted) await this.activity(thread, { state: 'executing', label: THINKING_ACTIVITY }).catch(error => this.warn(error));
     }
   }
   private async approval(request: ApprovalRequest, next: () => Promise<ApprovalOutcome>): Promise<ApprovalOutcome> {
@@ -397,7 +397,7 @@ export class NiaTeamsHost {
     const result = await this.card(thread, 'dsh.approval', { agentThreadId: thread.frame.agentThreadId, toolName: request.toolName, callId: request.callId ?? '', reason: request.reason ?? '' },
       { title: `Allow ${request.toolName}?`, subtitle: request.reason || 'This Agent needs permission to continue.', callId: request.callId }, request.signal);
     if (result === 'approved') {
-      await this.activity(thread, { state: 'executing', label: `Running ${request.toolName}…` }).catch(error => this.warn(error));
+      await this.activity(thread, { state: 'executing', label: formatCurrentToolActivity(request.toolName) }).catch(error => this.warn(error));
       return 'allowed-once';
     }
     return result;
@@ -465,7 +465,7 @@ export class NiaTeamsHost {
       publicationStop.abort();
       signal.removeEventListener('abort', aborted);
       removeWait();
-      if (isCurrent()) await this.activity(thread, { state: 'executing', label: 'Thinking…' }).catch(error => this.warn(error));
+      if (isCurrent()) await this.activity(thread, { state: 'executing', label: THINKING_ACTIVITY }).catch(error => this.warn(error));
     }
   }
   close(): Promise<void> {
