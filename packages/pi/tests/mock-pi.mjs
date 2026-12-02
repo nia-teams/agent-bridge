@@ -173,6 +173,11 @@ async function receive(request) {
     await sendTool('Pi settled only after follow-up');
     return settle();
   }
+  if (message === 'preview bash' || message === 'preview find') {
+    agentStart();
+    if (message === 'preview bash') return activity('bash', { command: 'pwd\necho later' });
+    return activity('find', { pattern: '*.ts' });
+  }
   if (message === 'model error') {
     emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'mock provider failed' } });
     return settle();

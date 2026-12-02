@@ -49,6 +49,17 @@ async function idleTool(start) {
   return (await response.json()).result;
 }
 
+test('Pi reports bash commands and find patterns as live activity', async t => {
+  const { f, host } = await setup(t);
+  for (const [tool, label] of [['bash', 'pwd'], ['find', 'Searching files · *.ts…']]) {
+    host.message(frameFor(`preview ${tool}`));
+    await waitForTool(f, label);
+    const finish = frameFor('complete steer');
+    host.message(finish);
+    await until(() => idle(f, finish), `idle after ${tool}`);
+  }
+});
+
 test('Pi reuses its GroupChat child across idle turns and rebinds tools to the current context', async t => {
   const { f, host, contexts, errors } = await setup(t);
   await turn(f, 'fresh');

@@ -37,7 +37,7 @@ const HARNESS_TOOL_ALIASES: Readonly<Record<string, string>> = {
   run_command: 'shell', running_command: 'shell', command_execution: 'shell', execute_command: 'shell',
   view_file: 'read', multi_edit: 'edit', replace_file_content: 'edit', multi_replace_file_content: 'edit',
   write_to_file: 'write', create_file: 'write',
-  grep_search: 'grep', find_by_name: 'grep', search_files: 'grep', search: 'grep',
+  grep_search: 'grep', find: 'grep', find_by_name: 'grep', search_files: 'grep', search: 'grep',
   list_dir: 'ls', list_files: 'ls', search_web: 'web_search', fetch: 'web_fetch', read_url_content: 'web_fetch',
   agent: 'subagent', task: 'subagent',
 };
@@ -64,6 +64,7 @@ function normalizeInput(name: string, input: unknown): ToolInput {
   const fields = record(input) ?? {};
   const aliases: Record<string, string[]> = {};
   if (/^(?:(?:mac|win)_)?shell$/.test(name)) aliases.command = ['command', 'cmd', 'CommandLine', 'command_line', 'commandLine'];
+  if (name === 'shell') aliases.description = ['description'];
   if (/^(?:(?:mac|win)_)?(?:read|write|edit|ls)$/.test(name)) {
     aliases.path = ['path', 'file_path', 'target_file', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'filePath', 'targetFile', 'directoryPath'];
   }
@@ -175,7 +176,7 @@ function leadingShellComment(command: string): string | undefined {
     if (!trimmed) continue;
     if (/^#!|^#\s*(?:SBATCH|PBS|BSUB|shellcheck|set\b|TODO\b|FIXME\b|NOTE\b|pragma\b|region\b|endregion\b)/i.test(trimmed)) return undefined;
     const match = trimmed.match(/^#\s+(.+)$/);
-    return match ? formatActivityDetailText(match[1]!, 88) : undefined;
+    return match ? formatActivityDetailText(redactActivityCredentials(match[1]!), 88) : undefined;
   }
   return undefined;
 }
@@ -532,14 +533,7 @@ function shellCurrentActivity(input: Record<string, unknown>): string {
   };
   if (Object.hasOwn(terminalActions, action)) return withEllipsis(terminalActions[action]!);
 
-  const command = value(input, 'command', 'cmd');
-  const comment = leadingShellComment(command);
-  if (comment) return withEllipsis(comment);
-  if (/\b(?:vitest|jest|pytest|npm\s+(?:test|run\s+test)|pnpm\s+test|yarn\s+test)\b/i.test(command)) return 'Running tests…';
-  if (/\b(?:tsc|npm\s+run\s+build|pnpm\s+build|yarn\s+build|docker\s+build)\b/i.test(command)) return 'Building project…';
-  if (/\bgit\s+(?:status|diff|log|show)\b/i.test(command)) return 'Inspecting repository…';
-  if (/\bgit\s+(?:fetch|pull|rebase|merge)\b/i.test(command)) return 'Updating repository…';
-  return 'Running command…';
+  return shellCommandPreview(input) || 'Running command…';
 }
 
 function browserCurrentActivity(input: Record<string, unknown>): string {
@@ -609,6 +603,18 @@ function redactActivityCredentials(value: string): string {
     .replace(SECRET_ASSIGNMENT, '$1=[redacted]');
 }
 
+function shellCommandPreview(input: ToolInput): string {
+  const caption = (text: string) => compactActivity(`${text.trim().replace(/[.!?…。！？]+$/u, '').trimEnd()}…`);
+  const description = value(input, 'description');
+  if (description) return caption(redactActivityCredentials(description.replace(/\s+/g, ' ')));
+
+  const command = value(input, 'command');
+  const firstLine = command.split(/[\r\n\u2028\u2029]/).find(line => line.trim()) ?? '';
+  const comment = leadingShellComment(firstLine);
+  if (comment) return caption(comment);
+  return compactActivity(redactActivityCredentials(firstLine).trim());
+}
+
 function nativeToolName(name: string): string | undefined {
   const canonical = canonicalToolName(name);
   return hasToolPresentation(canonical) ? canonical : undefined;
@@ -635,13 +641,15 @@ export function acpToolActivity(update: Record<string, unknown>): string | undef
     // MCP names must match the catalog directly, without harness aliases.
     const catalogName = nameHint.replace(NIA_TOOL_PREFIX, '');
     if (Object.hasOwn(TOOL_PRESENTATIONS, catalogName)) {
-      return formatCurrentToolActivity(catalogName, redactInput(record(input.arguments ?? input.args) ?? input));
+      const args = record(input.arguments ?? input.args) ?? input;
+      return formatCurrentToolActivity(catalogName, catalogName === 'shell' ? args : redactInput(args));
     }
     return 'Working…';
   }
   if (server || mcpTitle || /^mcp__/i.test(nameHint)) return 'Working…';
 
-  const command = value(normalizeInput('shell', input), 'command');
+  const shellInput = normalizeInput('shell', input);
+  const command = value(shellInput, 'command');
   const titleKey = toolNameKey(rawTitle);
   const kindKey = typeof update.kind === 'string' ? toolNameKey(update.kind) : '';
   const toolFromTitle = nativeToolName(titleKey);
@@ -655,15 +663,7 @@ export function acpToolActivity(update: Record<string, unknown>): string | undef
   const genericLabel = formatCurrentToolActivity(name);
   const specificTitle = title && titleKey !== kindKey && !toolFromTitle && titleKey !== toolNameKey(genericLabel)
     && (!hasToolPresentation(name) || titleKey !== toolNameKey(toolActivityLabel(name, {})));
-  if (name === 'shell') {
-    if (!command) return specificTitle ? title : genericLabel;
-    const firstLine = command.split(/[\r\n\u2028\u2029]/).find(line => line.trim()) ?? '';
-    const preview = redactActivityCredentials(firstLine).trim();
-    const comment = leadingShellComment(preview);
-    if (comment) return compactActivity(`${comment.replace(/[.…。]+$/, '')}…`);
-    if (preview) return compactActivity(`Running · ${preview}`);
-    return specificTitle ? title : genericLabel;
-  }
+  if (name === 'shell') return shellCommandPreview(shellInput) || (specificTitle ? title : genericLabel);
 
   const label = formatCurrentToolActivity(name, redactInput(input));
   return specificTitle && (label === 'Working…' || label === genericLabel) ? title : compactActivity(label);

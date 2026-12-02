@@ -61,7 +61,7 @@ test('ACP activity uses native and Nia argument summaries without exposing crede
   host.message({ ...message('activity copy'), prompt: 'activity copy' });
   await until(() => idles(f).length === 1);
   const labels = f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === 'executing').map(r => r.params.label);
-  assert.deepEqual([...new Set(labels)], ['Thinking…', 'Reading file · project.ts…', 'Running · TOKEN=[redacted] echo hello', 'Searching chats for release notes…']);
+  assert.deepEqual([...new Set(labels)], ['Thinking…', 'Reading file · project.ts…', 'TOKEN=[redacted] echo hello', 'Searching chats for release notes…']);
 });
 const savedSession = { sessionId: 'v2:saved-acp', groupChatId: message().groupChatId, updatedAt: 'now' };
 

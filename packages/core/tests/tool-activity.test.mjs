@@ -4,7 +4,7 @@ import { acpToolActivity, formatCurrentToolActivity as activity, THINKING_ACTIVI
 
 test('normalizes common harness names, Nia prefixes and documented argument spellings', () => {
   for (const name of ['Bash', 'bash', 'run_command', 'command_execution', 'execute_command', 'Execute']) {
-    assert.equal(activity(name, { CommandLine: 'npm test' }), 'Running tests…', name);
+    assert.equal(activity(name, { CommandLine: 'npm test' }), 'npm test', name);
   }
   for (const name of ['Read', 'read_file', 'view_file']) assert.equal(activity(name, { AbsolutePath: 'C:\\repo\\main.ts' }), 'Reading file · main.ts…', name);
   for (const name of ['Edit', 'MultiEdit', 'edit_file', 'replace_file_content', 'multi_replace_file_content']) assert.equal(activity(name, { filePath: '/src/main.ts' }), 'Editing file · main.ts…', name);
@@ -19,18 +19,37 @@ test('normalizes common harness names, Nia prefixes and documented argument spel
   assert.equal(activity('mcp__nia__gitlab', { action: 'create_mr', repo: 'project', source: 'feature', target: 'main' }), 'Creating MR · project · feature → main…');
   assert.equal(activity('nia-teams___remind', { action: 'delete' }), 'Deleting reminder…');
   assert.equal(activity('grep', { pattern: 'first', Query: 'second' }), 'Searching files · first…');
+  assert.equal(activity('find', { pattern: '*.ts' }), 'Searching files · *.ts…');
+  assert.equal(activity('find'), 'Searching files…');
   assert.equal(activity('read', { path: '/primary/one.ts', filePath: '/second/two.ts' }), 'Reading file · one.ts…');
 });
 
-test('preserves Cloud shell captions, classifications, terminal verbs and default copy', () => {
+test('uses the same credential-redacted, bounded shell preview for current and ACP activity', () => {
+  for (const [name, args, label] of [
+    ['bash', { command: 'ls -la /tmp' }, 'ls -la /tmp'],
+    ['Bash', { command: 'git status\ngit diff' }, 'git status'],
+    ['shell', { command: '\n  python3 run.py --port 8080\r\necho later' }, 'python3 run.py --port 8080'],
+    ['bash', { description: '  Inspect\n project files!?  ', command: '# Alternate caption\nls' }, 'Inspect project files…'],
+    ['bash', { description: 'Check TOKEN=secret.' }, 'Check TOKEN=[redacted]…'],
+    ['bash', { description: '   ', cmd: '\n# 检查配置。\nls -la' }, '检查配置…'],
+    ['bash', { command: '# Check https://user:pass@host\ncurl https://host' }, 'Check https://[redacted]@host…'],
+    ['bash', { command: '#!/bin/bash\n# A script\npytest -q' }, '#!/bin/bash'],
+    ['bash', { command: '# TODO: do not show as a caption\nnpm run build' }, '# TODO: do not show as a caption'],
+    ['bash', { command: 'TOKEN=secret curl https://user:pass@host' }, 'TOKEN=[redacted] curl https://[redacted]@host'],
+    ['bash', { command: 'curl -H "Authorization: Bearer top-secret" https://host' }, 'curl -H "Authorization: [redacted]'],
+    ['bash', { command: `TOKEN=${'x'.repeat(120)} echo safe` }, 'TOKEN=[redacted] echo safe'],
+    ['bash', { command: `echo ${'x'.repeat(120)}` }, `echo ${'x'.repeat(90)}…`],
+    ['bash', { description: 'x'.repeat(120) }, `${'x'.repeat(95)}…`],
+    ['bash', undefined, 'Running command…'],
+  ]) {
+    assert.equal(activity(name, args), label, name);
+    assert.equal(acpToolActivity({ name, rawInput: args }), label, name);
+  }
+});
+
+test('preserves terminal verbs and desktop shell presentation', () => {
   for (const [args, label] of [
-    [{ cmd: '\n# 检查配置。\nls -la' }, '检查配置…'],
-    [{ command: '#!/bin/bash\n# A script\npytest -q' }, 'Running tests…'],
-    [{ command: '# TODO: do not show\nnpm run build' }, 'Building project…'],
-    [{ command: 'git status -sb' }, 'Inspecting repository…'],
-    [{ command: 'git fetch origin' }, 'Updating repository…'],
-    [{ command: 'printf arbitrary-command' }, 'Running command…'],
-    [{ action: 'terminal_create' }, 'Starting background task…'],
+    [{ action: 'terminal_create', description: 'Ignored', command: 'pwd' }, 'Starting background task…'],
     [{ action: 'terminal_list' }, 'Listing background tasks…'],
     [{ action: 'terminal_read' }, 'Reading background output…'],
     [{ action: 'terminal_write' }, 'Sending background input…'],
@@ -41,6 +60,8 @@ test('preserves Cloud shell captions, classifications, terminal verbs and defaul
   ]) assert.equal(activity('shell', args), label);
   assert.equal(activity('mac_shell', { command: '# Check file\nls' }), 'Running Mac command · Check file…');
   assert.equal(activity('win_shell', { command: 'git status' }), 'Running Windows command…');
+  assert.equal(activity('mac_shell', { command: '# TOKEN=secret\necho' }), 'Running Mac command · TOKEN=[redacted]…');
+  assert.equal(activity('win_shell', { command: `# TOKEN=${'x'.repeat(120)}\necho` }), 'Running Windows command · TOKEN=[redacted]…');
 });
 
 test('preserves Cloud summaries, bounded details and safe unknown/malformed fallbacks', () => {
@@ -64,10 +85,11 @@ test('ACP native and Nia tools follow hosted title selection and redact credenti
   assert.equal(acpToolActivity({ name: 'read_file', title: 'Read project', rawInput: { AbsolutePath: '/project/index.ts' } }), 'Reading file · index.ts…');
   assert.equal(acpToolActivity({ kind: 'search', rawInput: { Query: 'project' } }), 'Searching files · project…');
   assert.equal(acpToolActivity({ kind: 'execute', title: 'Run command', rawInput: { CommandLine: '# Check the configuration\necho hello' } }), 'Check the configuration…');
-  assert.equal(acpToolActivity({ name: 'run_command', rawInput: { CommandLine: 'API_KEY="token with spaces" tool --url https://user:pass@example.com/path' } }), 'Running · API_KEY=[redacted] tool --url https://[redacted]@example.com/path');
+  assert.equal(acpToolActivity({ name: 'run_command', rawInput: { CommandLine: 'API_KEY="token with spaces" tool --url https://user:pass@example.com/path' } }), 'API_KEY=[redacted] tool --url https://[redacted]@example.com/path');
   assert.equal(acpToolActivity({ title: 'Call service · Authorization: Bearer top-secret' }), 'Call service · Authorization: [redacted]');
   assert.equal(acpToolActivity({ title: 'MCP Tool web_search', rawInput: { server: 'nia', toolName: 'web_search', arguments: { query: 'release notes' } } }), 'Searching for release notes…');
-  assert.equal(acpToolActivity({ name: 'mcp__nia-teams__shell', rawInput: { args: { command: 'npm test' } } }), 'Running tests…');
+  assert.equal(acpToolActivity({ kind: 'execute', title: 'Check the runtime' }), 'Check the runtime');
+  assert.equal(acpToolActivity({ name: 'mcp__nia-teams__shell', rawInput: { args: { command: 'npm test\ngit status' } } }), 'npm test');
   for (const status of ['completed', 'failed', 'cancelled']) assert.equal(acpToolActivity({ status, kind: 'read' }), undefined);
   assert.equal(acpToolActivity({}), undefined);
 });

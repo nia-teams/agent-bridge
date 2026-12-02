@@ -62,7 +62,9 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
             yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: '/tmp/example.ts' } }] } };
             yield { type: 'tool_progress', tool_name: 'Read', tool_use_id: 'read-1' };
             yield { type: 'tool_progress', tool_name: 'Read', tool_use_id: 'read-2' };
+            yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'pwd', description: 'Check the working directory.' } }] } };
             yield { type: 'tool_progress', tool_name: 'Bash', tool_use_id: 'bash-1' };
+            yield { type: 'tool_progress', tool_name: 'Bash', tool_use_id: 'bash-2' };
             yield { type: 'tool_progress', tool_name: 'ThirdPartyTool', tool_use_id: 'third-1' };
           }
           yield { type: 'result', subtype: 'success', result: 'done', user_message_uuid: user?.uuid }; }, close() {} };
@@ -80,7 +82,7 @@ export function sdkPermissionSuite(runtime, runnerUrl, sdk, factory, binKey, ass
         activity: async (state, label) => activity.push([state, label]),
         permission: async (...args) => { permissions.push(args); return { behavior: 'deny', message: 'Needs approval' }; },
       });
-      assert.deepEqual(activity, ['Reading file · example.ts…', 'Reading file · example.ts…', 'Reading file…', 'Running command…', 'Working…'].map(label => ['executing', label]));
+      assert.deepEqual(activity, ['Reading file · example.ts…', 'Reading file · example.ts…', 'Reading file…', 'Check the working directory…', 'Check the working directory…', 'Running command…', 'Working…'].map(label => ['executing', label]));
       assertOptions(captured);
       assert.equal(captured.permissionMode, 'default');
       if (runtime !== 'WorkBuddy') assert.equal(captured.allowDangerouslySkipPermissions, false);

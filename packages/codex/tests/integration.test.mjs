@@ -69,7 +69,7 @@ test('Codex reports Cloud copy from command, patch, web and MCP item arguments',
   const { f, emit, active } = await setup(t);
   const ids = await active();
   for (const [item, label] of [
-    [{ type: 'commandExecution', command: 'npm test' }, 'Running tests…'],
+    [{ type: 'commandExecution', command: 'npm test' }, 'npm test'],
     [{ type: 'fileChange', changes: [{ path: '/work/src/change.ts' }] }, 'Editing file · change.ts…'],
     [{ type: 'webSearch', query: 'release notes' }, 'Searching for release notes…'],
     [{ type: 'mcpToolCall', server: 'nia', tool: 'chat_history', arguments: {} }, 'Reading chat history…'],
