@@ -440,3 +440,34 @@ test('cancel during a failed cold Codex resume does not report an error or fall 
     assert.equal(JSON.parse(await readFile(`${f.dir}/threads.json`, 'utf8'))[agentThreadId].codexThreadId, 'cold-old');
   } finally { release(); }
 });
+
+test('session tool updates change Codex fingerprints; omitted tools still resume', async t => {
+  const { f, host, log, emit, active } = await setup(t);
+  const tool = { name: 'routine_lookup', description: 'Look up an item', inputSchema: { type: 'object' } };
+  const first = await active({ ...message('hold'), tools: [{ ...tool, name: 'send_message' }, tool] });
+  const specs = async () => (await log()).filter(m => m.method === 'thread/start').map(m => m.params.dynamicTools);
+  assert.deepEqual(await specs(), [dynamicToolSpecs([...contract.tools, tool], 'openai')]);
+  const call = async (ids, name, id) => {
+    await emit({ id, method: 'item/tool/call', params: { ...ids, tool: name, callId: id, arguments: { id: 1 } } });
+    return (await waitResponse(log, id)).result.success;
+  };
+  assert.equal(await call(first, tool.name, 'scoped-call'), true);
+  assert.deepEqual(f.rpcs.find(r => r.params.name === tool.name).params, { sessionId, toolCallId: 'scoped-call', name: tool.name, arguments: { id: 1 } });
+  const idle = n => until(() => f.rpcs.filter(r => r.params.state === 'idle').length === n);
+  await emit(complete(first)); await idle(1);
+  const second = await active();
+  assert.equal(second.threadId, first.threadId);
+  const revised = { ...tool, inputSchema: { type: 'object', required: ['id'] } };
+  const updated = { ...message('finish automatically'), tools: [revised] };
+  await host.message(updated);
+  assert.equal((await log()).filter(r => r.method === 'turn/steer').length, 0);
+  await emit(complete(second)); await idle(3);
+  assert.deepEqual(await specs(), [dynamicToolSpecs([...contract.tools, tool], 'openai'), dynamicToolSpecs([...contract.tools, revised], 'openai')]);
+  const retained = await active();
+  assert.notEqual(retained.threadId, first.threadId);
+  await host.cancel({ ...message(), type: 'thread.cancel', reason: 'user_aborted' });
+  const afterCancel = await active();
+  assert.notEqual(afterCancel.threadId, retained.threadId);
+  assert.deepEqual((await specs()).at(-1), dynamicToolSpecs(contract.tools, 'openai'));
+  assert.equal(await call(afterCancel, tool.name, 'removed-call'), false);
+});

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import fs, { writeFile, readFile } from 'node:fs/promises';
-import { SessionHost, RuntimeInvalidResumeError, RuntimeMissingResultError, consumeSdkQuery, BridgeClient, resolveThreadPrompt, formatThreadMessage } from '../dist/index.js';
-import { agentThreadId, fixture, message, until, contract } from './helpers.mjs';
+import { SessionHost, RuntimeInvalidResumeError, RuntimeMissingResultError, consumeSdkQuery, BridgeClient, stableExternalAgentThreadId, mergeTools, resolveThreadPrompt, formatThreadMessage } from '../dist/index.js';
+import { agentThreadId, teamId, fixture, message, until, contract } from './helpers.mjs';
 
 test('activity transport failures cannot turn a successful SDK result into a failed turn', async t => {
   const f = await fixture(t), errors = [], calls = [];
@@ -450,6 +450,36 @@ test('AskUserQuestion consumes the human reply without including it in the next 
   assert.deepEqual(prompts, ['Ask', 'Queued one\n\nQueued two']);
 });
 
+test('a non-answer tool update survives a pending question even if its prompt is not admitted', async t => {
+  const f = await fixture(t), bridge = new BridgeClient(f.credentials), turns = [];
+  const tool = { name: 'routine_lookup', description: 'Look up an item', inputSchema: { type: 'object' } };
+  let answer;
+  const host = new SessionHost(bridge, async ctx => {
+    turns.push({ prompt: ctx.prompt, tools: ctx.tools });
+    if (turns.length === 1) answer = await ctx.permission('AskUserQuestion', { questions: [{ question: 'Continue?' }] });
+  }, { configDir: f.dir, runtime: 'Test', approvalTool: 'test', maxQueuedMessages: 1 });
+  t.after(async () => { await host.close(); bridge.close(); });
+  await host.start(); await bridge.start();
+  host.message({ ...message(), prompt: 'Ask' });
+  await until(() => f.rpcs.some(r => r.params.state === 'waiting'));
+  host.message({ ...message(), messages: [], prompt: 'Queued' });
+  assert.throws(() => host.message({ ...message(), messages: [], prompt: 'Not admitted', tools: [tool] }), /queue is full/);
+  host.message(message('yes'));
+  await until(() => f.rpcs.filter(r => r.params.state === 'idle').length === 2);
+  assert.equal(answer.updatedInput.answers['Continue?'], 'yes');
+  assert.deepEqual(turns, [
+    { prompt: 'Ask', tools: contract.tools },
+    { prompt: 'Queued', tools: [...contract.tools, tool] },
+  ]);
+});
+
+test('mergeTools keeps the first session definition and gives connection tools priority', () => {
+  const first = { name: 'routine_lookup', description: 'First', inputSchema: { type: 'object' } };
+  const duplicate = { ...first, description: 'Duplicate', inputSchema: { type: 'object', required: ['id'] } };
+  const builtInCollision = { ...first, name: 'send_message' };
+  assert.deepEqual(mergeTools(contract.tools, [builtInCollision, first, duplicate]), [...contract.tools, first]);
+});
+
 for (const mode of ['cold', 'warm', 'tool', 'steer', 'fresh', 'retry-fails', 'auth']) test(`SessionHost recovery: ${mode}`, async t => {
   const f = await fixture(t), bridge = new BridgeClient(f.credentials), calls = [], errors = [];
   const seed = message('seed'), request = message('run'), steer = message('steer');
@@ -481,4 +511,42 @@ for (const mode of ['cold', 'warm', 'tool', 'steer', 'fresh', 'retry-fails', 'au
   assert.deepEqual(calls, success || mode === 'retry-fails' ? ['old', undefined] : [mode === 'fresh' ? undefined : 'old']);
   assert.equal(errors.length, success ? 0 : 1);
   if (mode !== 'fresh') assert.equal((await mapping())?.sessionId, success ? 'replacement' : mode === 'retry-fails' ? undefined : 'old');
+});
+
+test('session tools merge, invoke and persist only within their thread until cleared', async t => {
+  const f = await fixture(t), contexts = [], errors = [];
+  const bridge = new BridgeClient(f.credentials);
+  const tool = { name: 'routine_lookup', description: 'Look up an item', inputSchema: { type: 'object' }, deferLoading: true };
+  const host = new SessionHost(bridge, async context => {
+    contexts.push(context.tools);
+    if (context.tools.some(t => t.name === tool.name)) await context.callTool(tool.name, { id: 1 }, context.deliveryId);
+    else await assert.rejects(context.callTool(tool.name, {}), /Unknown collaboration tool/);
+  }, { configDir: f.dir, runtime: 'Test', approvalTool: 'test', onError: e => errors.push(e) });
+  t.after(async () => { await host.close(); bridge.close(); });
+  await host.start(); await bridge.start();
+  const send = async (frame, expected) => {
+    f.send(frame);
+    await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle' && r.params.deliveryId === frame.deliveryId));
+    assert.deepEqual(contexts.at(-1), expected);
+  };
+  const first = { ...message(), tools: [{ ...tool, name: 'send_message' }, tool, { ...tool, description: 'duplicate' }] };
+  const expected = [...contract.tools, tool];
+  await send(first, expected);
+  const groupChatId = 'abcdef123456abcdef123456';
+  await send({ ...message(), groupChatId, agentThreadId: stableExternalAgentThreadId(groupChatId, teamId), sessionId: 'abcdefabcdefabcdefabcdef' }, contract.tools);
+  const retained = message();
+  await send(retained, expected);
+  await send({ ...message(), tools: [] }, contract.tools);
+  const reintroduced = { ...message(), tools: [tool] };
+  await send(reintroduced, expected);
+  const cancel = { ...message(), type: 'thread.cancel', reason: 'user_aborted' };
+  f.send(cancel);
+  await until(() => f.frames.some(frame => frame.type === 'ack' && frame.deliveryId === cancel.deliveryId));
+  await send(message(), contract.tools);
+  const reintroducedAfterCancel = { ...message(), tools: [tool] };
+  await send(reintroducedAfterCancel, expected);
+  await send({ ...message(), sessionId: '333333333333333333333333' }, contract.tools);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'tool.call').map(r => r.params),
+    [first, retained, reintroduced, reintroducedAfterCancel].map(({ sessionId, deliveryId }) => ({ sessionId, toolCallId: deliveryId, name: tool.name, arguments: { id: 1 } })));
 });

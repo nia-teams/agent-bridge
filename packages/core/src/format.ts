@@ -21,3 +21,16 @@ export function findTool(tools: BridgeToolDefinition[], name: string): BridgeToo
   if (!tool) throw new Error(`Missing bridge tool: ${name}`);
   return tool;
 }
+
+/** Keep connection-wide definitions authoritative when session tools collide. */
+export function mergeTools(tools: BridgeToolDefinition[], sessionTools?: BridgeToolDefinition[]): BridgeToolDefinition[] {
+  if (!sessionTools?.length) return tools;
+  const names = new Set(tools.map(tool => tool.name));
+  const merged = [...tools];
+  for (const tool of sessionTools) {
+    if (names.has(tool.name)) continue;
+    names.add(tool.name);
+    merged.push(tool);
+  }
+  return merged;
+}

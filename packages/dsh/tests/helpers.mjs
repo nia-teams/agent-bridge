@@ -138,17 +138,38 @@ export async function fixture(t) {
 
 export function hostContext({ resume = false, resumeError } = {}) {
   const listeners = new Map(); const registry = new Map(); const parents = new Map();
-  const tools = new Map(); const options = new Map(); const calls = { create: [], resume: [], followup: [], steer: [], cancelled: [], disposed: [], warnings: [] };
+  const tools = new Map(), scopedTools = new Map(); const options = new Map(); const calls = { create: [], resume: [], followup: [], steer: [], cancelled: [], disposed: [], warnings: [] };
   const makeHandle = id => {
     const agent = { id, session: { id }, followup: message => calls.followup.push({ id, message }), steer: message => calls.steer.push({ id, message }), cancel: () => calls.cancelled.push(id) };
     registry.set(id, agent);
     return { agent, dispose: async () => { registry.delete(id); calls.disposed.push(id); } };
   };
+  const setupHandle = async (id, setup) => {
+    const handle = makeHandle(id), effects = [], localTools = new Map();
+    scopedTools.set(id, localTools);
+    const agentCtx = {
+      inject: (_names, callback) => callback(agentCtx),
+      effect: body => effects.push(body()),
+      tools: {
+        register(definition, config) {
+          assert.ok(!localTools.has(definition.name));
+          localTools.set(definition.name, { definition, config });
+          return () => localTools.delete(definition.name);
+        },
+      },
+    };
+    await setup?.(agentCtx, handle.agent);
+    return { agent: handle.agent, dispose: async () => {
+      for (const dispose of effects) dispose();
+      scopedTools.delete(id);
+      await handle.dispose();
+    } };
+  };
   const ctx = {
     calls, tools, listeners, registry, parents, options,
     agents: {
-      resume: async options => { calls.resume.push(options); if (resumeError) throw resumeError; if (!resume) throw new Error(`session "${options.resumeSessionId}" not found`); return makeHandle(options.resumeSessionId); },
-      create: async options => { calls.create.push(options); return makeHandle(options.sessionId); },
+      resume: async options => { calls.resume.push(options); if (resumeError) throw resumeError; if (!resume) throw new Error(`session "${options.resumeSessionId}" not found`); return setupHandle(options.resumeSessionId, options.setup); },
+      create: async options => { calls.create.push(options); return setupHandle(options.sessionId, options.setup); },
       get: id => registry.get(id), list: () => [...registry.values()], isOwnedBy: (id, owner) => parents.get(id) === owner,
     },
     on: (event, handler, config) => {
@@ -163,6 +184,7 @@ export function hostContext({ resume = false, resumeError } = {}) {
   };
   ctx.tools = { register: (definition, config) => { tools.set(definition.name, { definition, config }); return () => tools.delete(definition.name); } };
   ctx.toolDefinitions = tools;
+  ctx.scopedTools = scopedTools;
   ctx.addChild = (id, parent) => { const handle = makeHandle(id); parents.set(id, parent); return handle.agent; };
   return ctx;
 }

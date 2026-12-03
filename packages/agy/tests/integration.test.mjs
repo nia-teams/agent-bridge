@@ -381,3 +381,37 @@ test('a signed approval issued before steering still authorizes its original ACP
   assert.equal(idles(f)[0].params.deliveryId, final.deliveryId);
   assert.deepEqual(errors, []);
 });
+
+test('Agy updates discovery and execution in the same ACP scope between turns', { timeout: 10000 }, async t => {
+  const { f, events, errors } = await setup(t);
+  const future = { name: 'future_tool', description: 'First schema', inputSchema: { type: 'object' } };
+  const revised = { ...future, description: 'Revised schema', inputSchema: { type: 'object', required: ['value'] } };
+  const first = { ...message('future tools'), tools: [{ ...future, name: 'send_message' }, future] };
+  const run = async frame => {
+    f.send(frame);
+    await until(() => idles(f).some(r => r.params.deliveryId === frame.deliveryId));
+  };
+  await run(first);
+  await run(message('future tools'));
+  const config = assertHttpMcp((await events()).find(e => e.method === 'session/new'));
+  const stream = await mcpHttp(config, { method: 'GET' });
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+  t.after(() => reader.cancel());
+  await run({ ...message('future tools'), tools: [revised] });
+  assert.match(Buffer.from((await reader.read()).value).toString(), /notifications\/tools\/list_changed/);
+  await reader.cancel();
+  await run({ ...message('use tools'), tools: [] });
+  const stale = await mcpHttp(config, { body: { id: 'stale', method: 'tools/call', params: { name: future.name } } });
+  assert.equal((await stale.json()).error.code, -32602);
+  const records = await events();
+  assert.deepEqual(records.filter(e => e.kind === 'tools').map(e => e.result.tools), [
+    [...contract.tools, future], [...contract.tools, future], [...contract.tools, revised], contract.tools,
+  ]);
+  assert.equal(records.filter(e => e.method === 'session/new').length, 1);
+  assert.equal(new Set(records.filter(e => e.method === 'session/prompt').map(e => e.params.sessionId)).size, 1);
+  const rpcCalls = f.rpcs.filter(r => r.method === 'tool.call' && r.params.name === future.name);
+  assert.equal(rpcCalls.length, 3);
+  for (const { params } of rpcCalls) assert.deepEqual(params, { sessionId: first.sessionId, toolCallId: params.toolCallId, name: future.name, arguments: { value: 'new' } });
+  assert.deepEqual(errors, []);
+});

@@ -41,7 +41,7 @@ test('MCP Streamable HTTP supports initialization, notifications, discovery and 
   assert.equal(initialize.headers.get('content-type'), 'application/json; charset=utf-8');
   assert.equal(initialize.headers.has('mcp-session-id'), false);
   assert.deepEqual(await initialize.json(), { jsonrpc: '2.0', id: 'init', result: {
-    protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'nia-teams', version: '0.3.9' },
+    protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'nia-teams', version: '0.3.9' },
   } });
   assert.equal((await (await post({ id: 1, method: 'initialize' })).json()).result.protocolVersion, '2025-03-26');
   for (const method of ['notifications/initialized', 'notifications/cancelled']) {
@@ -62,9 +62,9 @@ test('MCP Streamable HTTP supports initialization, notifications, discovery and 
   assert.equal((await (await post({ id: 1 })).json()).error.code, -32600);
   const parseError = await mcpHttp(mcpServer, { rawBody: '{' });
   assert.deepEqual(await parseError.json(), { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-  const get = await mcpHttp(mcpServer, { method: 'GET' });
-  assert.equal(get.status, 405);
-  assert.equal(get.headers.get('allow'), 'POST, DELETE');
+  const unsupported = await mcpHttp(mcpServer, { method: 'PUT' });
+  assert.equal(unsupported.status, 405);
+  assert.equal(unsupported.headers.get('allow'), 'GET, POST, DELETE');
   assert.equal((await mcpHttp(mcpServer, { method: 'DELETE' })).status, 200);
   assert.equal((await post({ id: 1, method: 'ping' })).status, 200, 'DELETE does not revoke the scope');
   assert.equal((await mcpHttp(mcpServer, { url: new URL('/wrong', url) })).status, 404);

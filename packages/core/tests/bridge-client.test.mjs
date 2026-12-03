@@ -244,3 +244,47 @@ for (const ready of [false, true]) test(`RPC signal timeout differs from caller 
   await assert.rejects(pending, e => e.message === 'Agent Bridge RPC aborted' && e.cause === reason);
   await assert.rejects(b.rpc('thread.activity', params, stop.signal), e => e.message === 'Agent Bridge RPC aborted' && e.cause === reason);
 });
+
+test('thread.message preserves optional tool definitions and rejects malformed entries', async t => {
+  const f = await fixture(t), messages = [];
+  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 30_000 });
+  t.after(() => bridge.close());
+  bridge.onThreadMessage(frame => { messages.push(frame); });
+  await bridge.start();
+  const tool = { name: 'routine_lookup', description: 'Look up an item', inputSchema: { type: 'object' }, deferLoading: true };
+  const frames = [{ ...message(), tools: [tool] }, message(), { ...message(), tools: [] }];
+  for (const frame of frames) f.send(frame);
+  await until(() => f.frames.filter(frame => frame.type === 'ack').length === 3);
+  assert.deepEqual(messages, frames);
+  let closed;
+  f.socket.once('close', (code, reason) => { closed = [code, reason.toString()]; });
+  const malformed = { ...message(), tools: [{ ...tool, inputSchema: [] }] };
+  f.send(malformed);
+  await until(() => closed);
+  assert.deepEqual(closed, [4400, 'invalid push']);
+  assert.equal(messages.length, 3);
+  assert.ok(!f.frames.some(frame => frame.type === 'ack' && frame.deliveryId === malformed.deliveryId));
+});
+
+for (const source of ['ready', 'thread.message']) test(`${source} rejects whitespace-only tool names`, async t => {
+  const f = await fixture(t), messages = [];
+  const tool = { name: ' \t\n ', description: 'Tool', inputSchema: { type: 'object' } };
+  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 30_000 });
+  t.after(() => bridge.close());
+  bridge.onThreadMessage(frame => { messages.push(frame); });
+  if (source === 'ready') {
+    f.readyOverrides = { tools: [tool] };
+    await assert.rejects(bridge.start(), /4401, reason=invalid ready/);
+    assert.equal(bridge.getContract(), undefined);
+    return;
+  }
+  await bridge.start();
+  const frame = { ...message(), tools: [tool] };
+  let closed;
+  f.socket.once('close', (code, reason) => { closed = [code, reason.toString()]; });
+  f.send(frame);
+  await until(() => closed);
+  assert.deepEqual(closed, [4400, 'invalid push']);
+  assert.deepEqual(messages, []);
+  assert.ok(!f.frames.some(ack => ack.type === 'ack' && ack.deliveryId === frame.deliveryId));
+});

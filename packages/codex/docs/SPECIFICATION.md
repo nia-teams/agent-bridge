@@ -1,6 +1,6 @@
 # Codex app-server protocol contract
 
-The adapter loads `ready.systemPrompt` and dynamic tool definitions from `ready.tools`. Replies require explicit `send_message`; terminal and turn-end text remain private. Persisted thread mappings carry `protocolVersion: 3`; only mappings with the current canonical dynamic-tool SHA-256 fingerprint resume. A missing or changed fingerprint starts a fresh thread; `thread/resume` cannot update tools. Turn completion reports `thread.activity` with `state: 'idle'` and the processed `deliveryId`. Silent-turn reminders arrive as server `thread.message` prompts.
+The adapter loads `ready.systemPrompt` and dynamic tool definitions from `ready.tools` and the thread’s retained `thread.message.tools`. Replies require explicit `send_message`; terminal and turn-end text remain private. Persisted thread mappings carry `protocolVersion: 3`; only mappings with the current canonical dynamic-tool SHA-256 fingerprint resume. A missing or changed fingerprint starts a fresh thread; `thread/resume` cannot update tools. Turn completion reports `thread.activity` with `state: 'idle'` and the processed `deliveryId`. Silent-turn reminders arrive as server `thread.message` prompts.
 
 ## Source and reproduction
 

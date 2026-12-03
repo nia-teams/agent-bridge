@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import type { BridgeToolDefinition, ToolCallResult } from '@nia-teams/agent-bridge-core';
@@ -16,6 +17,7 @@ type RequestId = string | number;
 interface RegisteredScope {
   scope: Scope;
   inFlight: Map<RequestId, AbortController>;
+  listeners: Set<ServerResponse>;
 }
 const isRequestId = (id: unknown): id is RequestId =>
   typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
@@ -50,10 +52,18 @@ export class McpRelay {
     const url = this.url;
     if (!url) throw new Error('MCP relay is not started');
     const token = randomBytes(32).toString('base64url');
-    this.scopes.set(token, { scope, inFlight: new Map() });
+    const listeners = new Set<ServerResponse>();
+    this.scopes.set(token, { scope, inFlight: new Map(), listeners });
     return {
       url, token,
       mcpServer: { type: 'http' as const, name: serverInfo.name, url, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] },
+      updateTools: (tools: BridgeToolDefinition[]) => {
+        if (isDeepStrictEqual(scope.tools, tools)) return;
+        scope.tools = tools;
+        for (const listener of listeners) {
+          if (!listener.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n')) listener.destroy();
+        }
+      },
       revoke: () => this.revoke(token),
     };
   }
@@ -63,15 +73,25 @@ export class McpRelay {
     this.scopes.delete(token);
     for (const call of registered.inFlight.values()) call.abort(new Error('MCP scope revoked'));
     registered.inFlight.clear();
+    for (const listener of registered.listeners) listener.end();
+    registered.listeners.clear();
   }
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.url !== '/mcp') { reply(res, 404, { error: 'Not found' }); return; }
     const token = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization ?? '')?.[1];
     const registered = token && this.scopes.get(token);
     if (!registered) { reply(res, 403, { error: 'Invalid MCP scope' }); return; }
+    if (req.method === 'GET') {
+      if (!req.headers.accept?.includes('text/event-stream')) { reply(res, 406, { error: 'Expected text/event-stream' }); return; }
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      res.flushHeaders();
+      registered.listeners.add(res);
+      res.once('close', () => registered.listeners.delete(res));
+      return;
+    }
     if (req.method === 'DELETE') { reply(res, 200, {}); return; }
     if (req.method !== 'POST') {
-      res.setHeader('allow', 'POST, DELETE');
+      res.setHeader('allow', 'GET, POST, DELETE');
       reply(res, 405, { error: 'Method not allowed' });
       return;
     }
@@ -112,7 +132,7 @@ export class McpRelay {
     const respond = (result: unknown) => reply(res, 200, { jsonrpc: '2.0', id, result });
     switch (method) {
       case 'initialize':
-        respond({ protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26', capabilities: { tools: {} }, serverInfo });
+        respond({ protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26', capabilities: { tools: { listChanged: true } }, serverInfo });
         return;
       case 'ping': respond({}); return;
       case 'tools/list':

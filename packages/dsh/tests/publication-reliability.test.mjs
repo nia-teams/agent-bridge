@@ -30,9 +30,12 @@ test('silent turn queues only idle through an outage, never buffered assistant t
   const { f, ctx } = await setup(t);
   await prepareTurn(ctx, 1, 'PRIVATE ASSISTANT TEXT');
   await disconnectAndHoldReady(f);
-  await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const ending = event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+  await new Promise(setImmediate);
   assert.equal(messages(f).length, 0);
+  assert.equal(idle(f).length, 0);
   releaseReady(f);
+  await ending;
   await until(() => idle(f).length === 1);
   assert.equal(messages(f).length, 0);
   assert.equal(idle(f)[0].params.deliveryId, f.frames.find(frame => frame.type === 'ack').deliveryId);
@@ -145,7 +148,7 @@ test('queue enforces aggregate byte and frame bounds before admission without dr
 
 test('a question answered after server acceptance but before its send acknowledgment is not re-posted', async t => {
   const { f, ctx, bridge, agent } = await setup(t);
-  f.holdRpc.add('group_chat.send_message');
+  f.holdRpc.add('tool.call');
   const answer = ctx.emit('user-questions/request', { agent, wait: { callId: 'early-answer' },
     questions: [{ id: 'q', question: 'Continue?', options: [{ label: 'Yes' }] }] });
   await until(() => messages(f).length === 1);

@@ -15,6 +15,8 @@ The shared transport contract is [core Agent Bridge v3](../packages/core/docs/SP
 
 Agent Bridge 0.3.0 uses WebSocket `protocolVersion: 3`. Nia Teams supplies collaboration instructions in `ready.systemPrompt` and tool definitions (`name`, `description`, `inputSchema`, `deferLoading?: boolean`) in `ready.tools`. All model-facing tools invoke `tool.call` with host-bound session context. Turn completion reports idle with `deliveryId`; silent-turn reminders arrive as server `thread.message` prompts.
 
+A `thread.message` may include `tools?: BridgeToolDefinition[]`, using the same definition shape as `ready.tools`. The list replaces that thread’s session tools; `[]` clears them, while omission retains the previous list (empty if none). `thread.cancel`, session replacement, and thread cleanup clear the list. Each turn exposes `ready.tools` first, followed by session tools with new names. Calls use the unchanged `tool.call` RPC.
+
 ## Client-owned branding: pairing and authenticated lease
 
 The canonical [core protocol](../packages/core/docs/SPECIFICATION.md#12-start--browser-approval)

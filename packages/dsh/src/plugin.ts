@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { ExpectedHumanActionContext } from '@nia-teams/mcp-sdk/auth';
 import type { Credentials, ThreadMessage, CardAction, ThreadCancel, RpcMethod } from './types.js';
-import type { Agent, AgentHandle, AgentOptions, HostContext, ApprovalRequest, ApprovalOutcome, QuestionRequest, QuestionAnswer, SessionEvent, UserMessage, QuestionIntent } from './dsh-types.js';
+import type { Agent, AgentHandle, AgentOptions, HostContext, ApprovalRequest, ApprovalOutcome, QuestionRequest, QuestionAnswer, SessionEvent, UserMessage, QuestionIntent, ToolContext, ToolDefinition } from './dsh-types.js';
 import { PublicationQueue } from './publications.js';
-import { formatError, ActivityLease, FileChannel, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeContract } from '@nia-teams/agent-bridge-core';
+import { formatError, ActivityLease, FileChannel, mergeTools, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeContract, type BridgeToolDefinition } from '@nia-teams/agent-bridge-core';
 import { defaultConfigDir } from './credentials.js';
 import { UserQuestionError, formatQuestions, parseQuestionReply } from './questions.js';
 
@@ -27,6 +28,7 @@ export interface PluginBridge {
 }
 interface Thread {
   frame: ThreadMessage; handle?: AgentHandle; opening?: Promise<AgentHandle>;
+  sessionTools?: BridgeToolDefinition[]; syncSessionTools?: () => void;
   stop: AbortController; allow: Set<string>;
   activityRevision: number;
   activity: { state: 'executing' | 'waiting' | 'idle'; label?: string; errorMessage?: string };
@@ -34,6 +36,8 @@ interface Thread {
 interface CardWait { thread: Thread; sessionId: string; cardId: string; resolve(action: CardAction | undefined): void }
 interface QuestionWait { thread: Thread; request: QuestionRequest; resolve(answer: QuestionAnswer): void; reject(error: Error): void }
 interface Output { turn: number; toolSent: boolean }
+
+const fallbackTools = ['send_message', 'chat_history'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
 
 function missingSession(error: unknown, id: string): boolean {
   if (!(error instanceof Error)) return false;
@@ -74,38 +78,14 @@ export class NiaTeamsHost {
     );
     ctx.inject(['tools'], toolCtx => {
       if (this.lifetime.signal.aborted) return;
-      const host = this;
       const registered = new Map<string, () => void>();
       const sync = () => {
-        const tools = this.bridge.getContract()?.tools ?? ['send_message', 'chat_history'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+        const tools = this.bridge.getContract()?.tools ?? fallbackTools;
         for (const [name, remove] of registered) if (!tools.some(tool => tool.name === name)) { remove(); registered.delete(name); }
         for (const tool of tools) {
-          if (registered.has(tool.name)) continue;
-          const kind = tool.name;
-          const remove = toolCtx.tools.register({
-            name: kind,
-            get description() { return host.bridge.getContract()?.tools.find(t => t.name === kind)?.description ?? kind; },
-            get parameters() { return host.bridge.getContract()?.tools.find(t => t.name === kind)?.inputSchema ?? { type: 'object' }; },
-            output: { schema: {}, render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] },
-            execute: async (args, exec) => {
-              const thread = exec.agent && this.threadForAgent(exec.agent);
-              if (!thread) throw new Error('This Agent does not own a Nia Teams GroupChat');
-              if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object');
-              if (!(this.bridge.getContract()?.tools ?? tools).some(t => t.name === kind)) throw new Error('Unknown collaboration tool');
-              const input = args as Record<string, unknown>;
-              if (kind === 'send_message') {
-                await this.sendMessage(thread, input, exec.callId, exec.signal);
-                const output = this.outputs.get(exec.agent!.id);
-                if (output) output.toolSent = true;
-                return '消息已发布到聊天';
-              }
-              const result = await this.files.callTool(thread.frame.sessionId, exec.callId ?? randomUUID(), kind, input, this.signal(thread, exec.signal));
-              if (result.isError) throw new Error(String(result.content ?? 'Collaboration tool failed'));
-              return typeof result.content === 'string' ? result.content : JSON.stringify(result);
-            },
-          }, { when: ({ agent }) => this.ownsAgent(agent) });
-          registered.set(kind, remove);
+          if (!registered.has(tool.name)) registered.set(tool.name, this.registerTool(toolCtx, tool.name, () => (this.bridge.getContract()?.tools ?? fallbackTools).find(t => t.name === tool.name)));
         }
+        for (const thread of this.threads.values()) thread.syncSessionTools?.();
       };
       sync();
       const unregister = bridge.onReady(sync);
@@ -113,6 +93,55 @@ export class NiaTeamsHost {
       const dispose = () => { if (disposed) return; disposed = true; unregister(); for (const remove of registered.values()) remove(); registered.clear(); };
       this.disposers.push(dispose); toolCtx.effect(() => dispose);
     });
+  }
+  private registerTool(ctx: ToolContext, name: string, definition: () => BridgeToolDefinition | undefined, owner?: Thread): () => void {
+    const registration: ToolDefinition = {
+      name,
+      get description() { return definition()?.description ?? name; },
+      get parameters() { return definition()?.inputSchema ?? { type: 'object' }; },
+      output: { schema: {}, render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] },
+      execute: async (args, exec) => {
+        const thread = exec.agent && this.threadForAgent(exec.agent);
+        if (!thread || (owner && owner !== thread)) throw new Error('This Agent does not own a Nia Teams GroupChat');
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object');
+        if (!definition()) throw new Error('Unknown collaboration tool');
+        const input = args as Record<string, unknown>;
+        if (name === 'send_message') {
+          await this.sendMessage(thread, input, exec.callId, exec.signal);
+          const output = this.outputs.get(exec.agent!.id);
+          if (output) output.toolSent = true;
+          return '消息已发布到聊天';
+        }
+        const result = await this.files.callTool(thread.frame.sessionId, exec.callId ?? randomUUID(), name, input, this.signal(thread, exec.signal));
+        if (result.isError) throw new Error(String(result.content ?? 'Collaboration tool failed'));
+        return typeof result.content === 'string' ? result.content : JSON.stringify(result);
+      },
+    };
+    return ctx.tools.register(registration, { when: ({ agent }) => owner ? this.threadForAgent(agent) === owner && !!definition() : this.ownsAgent(agent) });
+  }
+  private scopedTools(ctx: ToolContext, thread: Thread): void {
+    const registered = new Map<string, { tool: BridgeToolDefinition; remove(): void }>();
+    const find = (name: string) => {
+      const core = this.bridge.getContract()?.tools ?? fallbackTools;
+      return core.some(t => t.name === name) ? undefined : thread.sessionTools?.find(t => t.name === name);
+    };
+    const sync = () => {
+      const core = this.bridge.getContract()?.tools ?? fallbackTools;
+      const scoped = mergeTools(core, thread.sessionTools).slice(core.length);
+      for (const [name, { tool, remove }] of registered) {
+        if (!isDeepStrictEqual(tool, find(name))) { remove(); registered.delete(name); }
+      }
+      for (const tool of scoped) {
+        if (!registered.has(tool.name)) registered.set(tool.name, { tool, remove: this.registerTool(ctx, tool.name, () => isDeepStrictEqual(find(tool.name), tool) ? tool : undefined, thread) });
+      }
+    };
+    thread.syncSessionTools = sync;
+    ctx.effect(() => () => {
+      if (thread.syncSessionTools === sync) thread.syncSessionTools = undefined;
+      for (const { remove } of registered.values()) remove();
+      registered.clear();
+    });
+    sync();
   }
   private warn(error: unknown): void { this.ctx.logger.warn(`Nia Teams: ${formatError(error)}`); }
   private enqueue(id: string, operation: () => Promise<void>): Promise<void> {
@@ -161,7 +190,8 @@ export class NiaTeamsHost {
       const presetId = presets ? (await presets.resolve(this.config.agentPreset)).id : undefined;
       const agentOptions = this.resolveAgentOptions();
       const setup = async (agentCtx: unknown, agent: Agent) => {
-        const scopedCtx = agentCtx as { on?: (event: string, fn: (...args: never[]) => unknown) => void };
+        const scopedCtx = agentCtx as { on?: (event: string, fn: (...args: never[]) => unknown) => void; inject?: HostContext['inject'] };
+        scopedCtx.inject?.(['tools'], toolCtx => this.scopedTools(toolCtx, thread));
         if (agentOptions?.provider && agentOptions?.model) {
           agent.model?.select?.({
             provider: agentOptions.provider,
@@ -248,14 +278,18 @@ export class NiaTeamsHost {
       thread = { frame, stop: new AbortController(), allow: new Set(this.config.sessionAllowTools ?? []), activityRevision: 0, activity: { state: 'idle' } };
       this.threads.set(frame.agentThreadId, thread);
     } else {
+      if (thread.frame.groupChatId !== frame.groupChatId) throw new Error('Thread GroupChat identity changed');
       if (thread.frame.sessionId !== frame.sessionId) {
         this.lease.clear(frame.agentThreadId);
+        thread.sessionTools = undefined;
         thread.activityRevision++;
         thread.activity = { state: 'idle' };
       }
       thread.frame = frame;
       if (thread.stop.signal.aborted) thread.stop = new AbortController();
     }
+    thread.sessionTools = frame.tools ?? thread.sessionTools;
+    thread.syncSessionTools?.();
     const pending = this.questions.get(frame.agentThreadId)?.[0];
     if (pending) {
       const reply = frame.messages.find(message => message.id === frame.triggerMessageId && message.kind === 'human');
@@ -285,8 +319,9 @@ export class NiaTeamsHost {
   }
   private async cancel(frame: ThreadCancel): Promise<void> {
     const thread = this.threads.get(frame.agentThreadId);
-    if (!thread) return;
+    if (!thread || thread.frame.sessionId !== frame.sessionId || thread.frame.groupChatId !== frame.groupChatId) return;
     thread.stop.abort();
+    thread.sessionTools = undefined; thread.syncSessionTools?.();
     await thread.handle?.agent.cancel?.({ kind: 'user' });
     await this.activity(thread, { state: 'idle' }).catch(error => this.warn(error));
     if (frame.reason === 'removed_from_group') {

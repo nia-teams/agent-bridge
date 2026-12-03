@@ -7,7 +7,7 @@ import { diagnosticText } from './errors.js';
 import { fileChannelTool } from './file-channel.js';
 import { stableExternalAgentThreadId } from './crypto.js';
 import { MAX_FRAME_BYTES, rpcRequest } from './rpc-frame.js';
-import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult } from './types.js';
+import type { BridgeContract, BridgeToolDefinition, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult } from './types.js';
 import type { WorkspaceHandler } from './workspace.js';
 
 type Handler<T> = (frame: T) => void | Promise<void>;
@@ -22,12 +22,17 @@ export class BridgeRpcError extends Error {
   constructor(readonly code: string, message: string, readonly retryable: boolean) { super(message); }
 }
 function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+function validTools(value: unknown): value is BridgeToolDefinition[] {
+  return Array.isArray(value) && value.every(t => record(t) && typeof t.name === 'string' && t.name.trim().length > 0
+    && typeof t.description === 'string' && record(t.inputSchema) && (t.deferLoading === undefined || typeof t.deferLoading === 'boolean'));
+}
 function validPush(value: Record<string, unknown>, teamId: string): value is Record<string, unknown> & PushFrame {
   if (value.protocolVersion !== 3 || typeof value.deliveryId !== 'string' || !value.deliveryId || typeof value.sessionId !== 'string' || !/^[a-f\d]{24}$/i.test(value.sessionId)
     || typeof value.groupChatId !== 'string' || !/^[a-f\d]{24}$/i.test(value.groupChatId)
     || value.agentThreadId !== stableExternalAgentThreadId(value.groupChatId, teamId)) return false;
   switch (value.type) {
     case 'thread.message': return (value.prompt === undefined || typeof value.prompt === 'string') && (value.reason === 'message' || value.reason === 'joined') && typeof value.triggerMessageId === 'string'
+      && (value.tools === undefined || validTools(value.tools))
       && record(value.groupChat) && typeof value.groupChat.title === 'string' && typeof value.groupChat.url === 'string'
       && Array.isArray(value.groupChat.members) && value.groupChat.members.every(m => record(m) && typeof m.name === 'string' && typeof m.id === 'string')
       && (value.invokedBy === undefined || (record(value.invokedBy) && typeof value.invokedBy.userName === 'string' && (value.invokedBy.userId === undefined || typeof value.invokedBy.userId === 'string')))
@@ -139,8 +144,7 @@ export class BridgeClient {
         if (!established) {
           const frame = value as unknown as ReadyFrame;
           if (frame.type !== 'ready' || frame.agent?.teamId !== this.credentials.teamId || frame.issuer !== this.credentials.issuer || typeof frame.connectionGeneration !== 'string'
-            || typeof frame.systemPrompt !== 'string' || !frame.systemPrompt.trim() || !Array.isArray(frame.tools)
-            || !frame.tools.every(t => record(t) && typeof t.name === 'string' && t.name.length > 0 && typeof t.description === 'string' && record(t.inputSchema) && (t.deferLoading === undefined || typeof t.deferLoading === 'boolean'))) {
+            || typeof frame.systemPrompt !== 'string' || !frame.systemPrompt.trim() || !validTools(frame.tools)) {
             socket.close(4401, 'invalid ready'); return;
           }
           this.contract = { systemPrompt: frame.systemPrompt, tools: frame.tools.map(fileChannelTool) };

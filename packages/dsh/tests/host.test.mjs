@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BridgeClient, NiaTeamsHost } from '../dist/index.js';
+import { BridgeClient, NiaTeamsHost, stableExternalAgentThreadId } from '../dist/index.js';
 import { fixture, hostContext, message, until, agentThreadId, groupChatId, sessionId, teamId, userId, contract } from './helpers.mjs';
 import { parseQuestionReply } from '../dist/questions.js';
 
@@ -340,4 +340,44 @@ test('DSH session rotation immediately clears old activity until the next turn s
   await event(ctx, 'turn/start', { turn: 2 });
   await until(() => f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').length >= 2);
   assert.ok(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').every(r => r.params.sessionId === nextSessionId));
+});
+
+test('DSH exposes session tools and distinct schemas only to their owning Agent', async t => {
+  const { f, ctx, agent } = await setup(t);
+  const tool = { name: 'routine_lookup', description: 'First chat', inputSchema: { type: 'object' } };
+  const groupChatId = 'abcdef123456abcdef123456';
+  const otherId = stableExternalAgentThreadId(groupChatId, teamId);
+  const otherSession = 'abcdefabcdefabcdefabcdef';
+  const other = { groupChatId, agentThreadId: otherId, sessionId: otherSession };
+  let followups = 1;
+  const send = async (frame = message()) => {
+    f.send(frame);
+    followups++;
+    await until(() => ctx.calls.followup.length === followups);
+  };
+  await send({ ...message(), tools: [{ ...tool, name: 'send_message' }, tool] });
+  await send({ ...message(), ...other, tools: [{ ...tool, description: 'Second chat', inputSchema: { type: 'object', required: ['id'] } }] });
+  const scoped = ctx.scopedTools.get(agent.id), otherScoped = ctx.scopedTools.get(otherId);
+  const first = scoped.get(tool.name), second = otherScoped.get(tool.name), otherAgent = ctx.agents.get(otherId);
+  assert.deepEqual([...scoped.keys()], [tool.name]);
+  assert.equal(ctx.toolDefinitions.get('send_message').definition.description, contract.tools[0].description);
+  assert.equal(first.definition.description, 'First chat');
+  assert.equal(second.definition.description, 'Second chat');
+  assert.deepEqual(second.definition.parameters.required, ['id']);
+  assert.equal(first.config.when({ agent: otherAgent }), false);
+  await assert.rejects(first.definition.execute({}, { agent: otherAgent }), /does not own/);
+  await send();
+  assert.equal(scoped.get(tool.name), first);
+  await second.definition.execute({ id: 1 }, { agent: otherAgent, callId: 'other-call' });
+  assert.deepEqual(f.rpcs.find(r => r.params.name === tool.name).params, { sessionId: otherSession, toolCallId: 'other-call', name: tool.name, arguments: { id: 1 } });
+  await send({ ...message(), tools: [] });
+  assert.equal(scoped.size, 0);
+  await assert.rejects(first.definition.execute({}, { agent }), /Unknown collaboration tool/);
+  await send({ ...message(), tools: [tool] });
+  const cancel = { ...message(), type: 'thread.cancel', reason: 'user_aborted' };
+  f.send(cancel);
+  await until(() => f.frames.some(r => r.type === 'ack' && r.deliveryId === cancel.deliveryId));
+  await send();
+  assert.equal(scoped.size, 0);
+  assert.equal(otherScoped.get(tool.name), second);
 });

@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, acpToolActivity, THINKING_ACTIVITY,
-  type BridgeClient, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
+  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, mergeTools, resolveThreadPrompt, acpToolActivity, THINKING_ACTIVITY,
+  type BridgeClient, type BridgeToolDefinition, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
 } from '@nia-teams/agent-bridge-core';
 import { AcpClient, AcpRpcError, isObject, type AcpMessage, type JsonObject } from './acp-client.js';
 import { McpRelay } from './mcp-relay.js';
@@ -14,10 +15,10 @@ export interface AgyOptions {
   configDir: string; cwd: string; agyBin?: string; model?: string; mode?: AgyMode; sandbox?: boolean; fullAuto?: boolean;
   requestTimeoutMs?: number; promptTimeoutMs?: number; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void;
 }
-interface Session { client: AcpClient; sid: string; revoke(): void }
-interface Thread { frame: ThreadMessage; lifetime: AbortController; queued: ThreadMessage[]; session?: Session; turn?: Turn; worker?: Promise<void>; removed?: boolean }
+interface Session { client: AcpClient; sid: string; revoke(): void; updateTools(tools: BridgeToolDefinition[]): void }
+interface Thread { frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; lifetime: AbortController; queued: ThreadMessage[]; session?: Session; turn?: Turn; worker?: Promise<void>; removed?: boolean }
 interface Turn {
-  id: string; frame: ThreadMessage; controller: AbortController; approvals: AbortController; permissions: Set<Promise<void>>;
+  id: string; frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; controller: AbortController; approvals: AbortController; permissions: Set<Promise<void>>;
   opening: boolean; accepting: boolean; client?: AcpClient; latest?: AbortController; prompts: Set<AbortController>;
   promptTimer?: ReturnType<typeof setTimeout>; cancelTimer?: ReturnType<typeof setTimeout>; timeout?: Error; canceledFrame?: ThreadMessage;
   complete(error?: Error): void;
@@ -144,7 +145,7 @@ export class AgyHost {
     check();
     if (resume && this.sessions.has(resume)) throw new Error('ACP session is already bound to a GroupChat');
     const registerScope = () => {
-      const registered = this.relay.register({ tools: contract.tools, current: () => {
+      const registered = this.relay.register({ tools: mergeTools(contract.tools, thread.sessionTools), current: () => {
         const active = thread.turn;
         if (!active?.accepting || thread.session?.revoke !== registered.revoke) return;
         return { signal: active.controller.signal, callTool: (name, args, signal) => this.callTool(thread, active, name, args, signal) };
@@ -180,7 +181,7 @@ export class AgyHost {
       check();
       if (!sid || (result.sessionId !== undefined && result.sessionId !== sid) || this.sessions.has(sid)) throw new Error('ACP session identity mismatch');
       // Reserve the returned ID before the async configuration requests.
-      const session = { client, sid, revoke: scope.revoke };
+      const session = { client, sid, revoke: scope.revoke, updateTools: scope.updateTools };
       this.sessions.set(sid, thread); thread.session = session;
       const mode = this.options.mode ?? (this.fullAuto ? 'auto' : undefined);
       if (mode) { await client.request('session/set_mode', { sessionId: sid, modeId: mode }); check(); }
@@ -221,13 +222,14 @@ export class AgyHost {
       thread = undefined;
     }
     if (!thread) { thread = { frame, queued: [], lifetime: new AbortController() }; this.threads.set(frame.agentThreadId, thread); }
-    if (thread.turn?.accepting && thread.session?.client.available && !thread.queued.length && !hasDownloadableAttachments(frame)) {
-      thread.frame = frame;
+    const sessionTools = frame.tools ?? thread.sessionTools;
+    if (thread.turn?.accepting && (sessionTools === thread.turn.sessionTools || isDeepStrictEqual(sessionTools ?? [], thread.turn.sessionTools ?? [])) && thread.session?.client.available && !thread.queued.length && !hasDownloadableAttachments(frame)) {
+      thread.frame = frame; thread.sessionTools = sessionTools;
       this.prompt(thread, thread.turn, thread.session, frame, resolveThreadPrompt(frame));
       return;
     }
     if (thread.queued.length >= 64) throw new Error('Runtime message queue is full');
-    thread.frame = frame;
+    thread.frame = frame; thread.sessionTools = sessionTools;
     thread.queued.push(frame);
     if (!thread.worker) this.work(thread);
   }
@@ -257,6 +259,10 @@ export class AgyHost {
         if (this.ownsTurn(thread, turn) && !turn.controller.signal.aborted) {
           const batch = thread.queued.splice(0);
           turn.frame = batch.at(-1)!;
+          turn.sessionTools = thread.sessionTools;
+          const contract = this.bridge.getContract();
+          if (!contract) throw new Error('Bridge contract is missing');
+          session.updateTools(mergeTools(contract.tools, turn.sessionTools));
           const prompt = await this.files.batchPrompt(batch, turn.controller.signal);
           turn.controller.signal.throwIfAborted();
           this.prompt(thread, turn, session, turn.frame, prompt);
@@ -349,8 +355,9 @@ export class AgyHost {
       return;
     }
     if (thread.frame.sessionId !== frame.sessionId || thread.frame.groupChatId !== frame.groupChatId) return;
-    thread.queued.length = 0;
+    thread.queued.length = 0; thread.sessionTools = undefined;
     this.interrupt(thread);
+    thread.session?.updateTools(this.bridge.getContract()?.tools ?? []);
     if (frame.reason === 'removed_from_group') {
       thread.removed = true; this.dropSession(thread);
       await this.store.delete(frame.agentThreadId);

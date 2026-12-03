@@ -22,6 +22,7 @@ export interface ThreadAttachment { name: string; mimeType: string; size: number
 export interface ThreadMessage extends PushBase {
   type: 'thread.message';
   prompt?: string;
+  tools?: BridgeToolDefinition[];
   reason: 'message' | 'joined';
   groupChat: { title: string; url: string; members: Array<{ kind: 'human' | 'agent'; id: string; name: string; orgName?: string }> };
   invokedBy?: { userId?: string; userName: string };

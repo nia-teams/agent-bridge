@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, resolveThreadPrompt, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeClient, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
+import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, mergeTools, resolveThreadPrompt, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeClient, type BridgeToolDefinition, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
 import { AppServer, type JsonObject, type ServerMessage } from './app-server.js';
 import { ThreadStore } from './threads.js';
 
@@ -11,7 +12,7 @@ export function canonicalJson(value: unknown): string {
 const NIA_TOOL_NAMESPACE = 'nia';
 const NIA_TOOL_NAMESPACE_DESCRIPTION = 'Nia Teams GroupChat collaboration tools for reading or searching conversations, looking up organization members, creating chats or inviting members, canceling pending cards, reading share links, and invoking routines.';
 
-export function dynamicToolSpecs(tools: import('@nia-teams/agent-bridge-core').BridgeToolDefinition[], provider: string) {
+export function dynamicToolSpecs(tools: BridgeToolDefinition[], provider: string) {
   if (provider !== 'openai') {
     return tools.map(({ name, description, inputSchema }) => ({ type: 'function' as const, name, description, inputSchema }));
   }
@@ -23,8 +24,8 @@ export function toolsFingerprint(tools: unknown): string { return createHash('sh
 
 export type CodexBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onCardAction' | 'onThreadCancel' | 'verifyCardApproval'> & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface CodexOptions { configDir: string; cwd: string; model?: string; sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'; fullAuto?: boolean; codexBin?: string; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void }
-interface Turn { frame: ThreadMessage; batch: ThreadMessage[]; resumed: boolean; finishing?: boolean; id?: string; controller: AbortController; usedTool?: boolean; admitted?: boolean }
-interface Thread { frame: ThreadMessage; codexId?: string; turn?: Turn; queued: ThreadMessage[]; items: Map<string, JsonObject> }
+interface Turn { tools: BridgeToolDefinition[]; frame: ThreadMessage; batch: ThreadMessage[]; resumed: boolean; finishing?: boolean; id?: string; controller: AbortController; usedTool?: boolean; admitted?: boolean }
+interface Thread { sessionTools?: BridgeToolDefinition[]; frame: ThreadMessage; codexId?: string; turn?: Turn; queued: ThreadMessage[]; items: Map<string, JsonObject> }
 interface Approval { id: string | number; method: string; thread: Thread; turn: Turn; args: JsonObject; timer: ReturnType<typeof setTimeout> }
 
 // Only known dialogue/bookkeeping items are safe to replay. New item types
@@ -104,12 +105,19 @@ export class CodexHost {
     return this.serialize(frame.agentThreadId, async () => {
       if (this.closed) throw new Error('Codex host is closed');
       let thread = this.threads.get(frame.agentThreadId);
-      if (thread && thread.frame.sessionId !== frame.sessionId) await this.stopTurn(thread);
+      if (thread && thread.frame.groupChatId !== frame.groupChatId) throw new Error('Thread GroupChat identity changed');
+      if (thread && thread.frame.sessionId !== frame.sessionId) {
+        await this.stopTurn(thread);
+        thread.sessionTools = undefined;
+      }
       if (!thread) { thread = { frame, queued: [], items: new Map() }; this.threads.set(frame.agentThreadId, thread); }
       thread.frame = frame;
+      thread.sessionTools = frame.tools ?? thread.sessionTools;
       if (thread.turn) {
         try {
           if (!thread.turn.id || thread.turn.finishing || thread.queued.length || hasDownloadableAttachments(frame)) throw new Error('Turn cannot accept steering');
+          const contract = this.bridge.getContract();
+          if (contract && !isDeepStrictEqual(thread.turn.tools, mergeTools(contract.tools, thread.sessionTools))) throw new Error('Turn tool definitions changed');
           // An interrupted request may have reached Codex before its reply was lost.
           thread.turn.admitted = true;
           await this.app.request('turn/steer', { threadId: thread.codexId, expectedTurnId: thread.turn.id, input: this.input(resolveThreadPrompt(frame)) });
@@ -132,13 +140,14 @@ export class CodexHost {
     // understand deferred dynamic tools (Codex #44984).
     const config = await this.app.request('config/read', { includeLayers: false, cwd: this.options.cwd });
     const provider = config.config?.model_provider ?? 'openai';
-    const dynamicTools = dynamicToolSpecs(contract.tools, provider);
+    const tools = recovering?.tools ?? mergeTools(contract.tools, thread.sessionTools);
+    const dynamicTools = dynamicToolSpecs(tools, provider);
     const fingerprint = toolsFingerprint(dynamicTools);
     const common = { cwd: this.options.cwd, model: this.options.model, sandbox: this.options.sandbox ?? (this.fullAuto ? 'workspace-write' : 'read-only'), approvalPolicy: this.fullAuto ? 'never' : 'on-request', approvalsReviewer: 'user', developerInstructions: contract.systemPrompt };
     const saved = recovering ? undefined : this.store.get(frame.agentThreadId);
     if (saved && saved.groupChatId !== frame.groupChatId) throw new Error('Thread mapping belongs to a different GroupChat');
     // Register before resume so cancel/rotation can abort an in-flight open.
-    const turn: Turn = { frame, batch, resumed: false, controller };
+    const turn: Turn = { frame, tools, batch, resumed: false, controller };
     thread.turn = turn; thread.codexId = undefined; thread.items.clear(); this.sleepGuard();
     let codexId: string | undefined;
     try {
@@ -261,8 +270,8 @@ export class CodexHost {
       const args = p.arguments;
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected object arguments');
       if (p.namespace !== null && p.namespace !== undefined && p.namespace !== NIA_TOOL_NAMESPACE) throw new Error('Unknown GroupChat tool namespace');
-      const contract = this.bridge.getContract();
-      if (!contract?.tools.some(tool => tool.name === p.tool)) throw new Error('Unknown GroupChat tool');
+      turn.controller.signal.throwIfAborted();
+      if (!turn.tools.some(tool => tool.name === p.tool)) throw new Error('Unknown GroupChat tool');
       let content: string; let isError = false;
       const toolCallId = String(p.callId ?? randomUUID());
       if (p.tool === 'send_message') {
@@ -330,9 +339,14 @@ export class CodexHost {
   cancel(frame: ThreadCancel): Promise<void> {
     // Abort before taking the per-thread lock: a publication retry must not block cancellation.
     const thread = this.threads.get(frame.agentThreadId);
-    if (!thread || thread.frame.sessionId !== frame.sessionId) return Promise.resolve();
-    thread.turn?.controller.abort();
-    return this.serialize(frame.agentThreadId, () => this.stopTurn(thread));
+    const matches = (candidate?: Thread): candidate is Thread => candidate?.frame.sessionId === frame.sessionId && candidate.frame.groupChatId === frame.groupChatId;
+    if (matches(thread)) thread.turn?.controller.abort();
+    return this.serialize(frame.agentThreadId, async () => {
+      const current = this.threads.get(frame.agentThreadId);
+      if (!matches(current)) return;
+      current.sessionTools = undefined;
+      await this.stopTurn(current);
+    });
   }
   private async failTurns(error: Error): Promise<void> {
     for (const thread of this.threads.values()) {
@@ -349,6 +363,6 @@ export class CodexHost {
     this.lease.close();
     this.publications.close(); this.files.close();
     await Promise.all([...this.threads.values()].map(t => this.stopTurn(t).catch(e => this.report(e))));
-    this.app.close(); this.sleep.close();
+    this.threads.clear(); this.app.close(); this.sleep.close();
   }
 }

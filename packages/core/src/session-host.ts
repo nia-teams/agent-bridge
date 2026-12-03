@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { THINKING_ACTIVITY } from './tool-activity.js';
 import { ActivityLease } from './activity.js';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +10,7 @@ import { PublicationQueue } from './publications.js';
 import { ThreadMapStore } from './state.js';
 import { IdleSleepGuard } from './process.js';
 import { FileChannel, hasDownloadableAttachments } from './file-channel.js';
-import { resolveThreadPrompt } from './format.js';
+import { mergeTools, resolveThreadPrompt } from './format.js';
 export type SessionBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean } & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface PermissionDecision { behavior: 'allow' | 'deny'; updatedInput?: Record<string, unknown>; message?: string }
 export interface ToolCallResult { content: string; isError?: boolean }
@@ -30,8 +31,8 @@ export interface TurnContext {
 export type TurnResult = void;
 export type TurnRunner = ((context: TurnContext) => Promise<TurnResult>) & { close?(): Promise<void> };
 export interface SessionHostOptions { clientName?: string; avatar?: string; configDir: string; cwd?: string; runtime: string; approvalTool: string; fullAuto?: boolean; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void; maxQueuedMessages?: number }
-interface Active { frame: ThreadMessage; sessionSignal: AbortSignal; finishing?: boolean; admitted?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
-interface Thread { frame: ThreadMessage; lifetime: AbortController; reset?: Promise<void>; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
+interface Active { frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; sessionSignal: AbortSignal; finishing?: boolean; admitted?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
+interface Thread { frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; lifetime: AbortController; reset?: Promise<void>; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
 interface PendingCard { thread: Thread; active: Active; args: Record<string, unknown>; resolve(value: boolean): void }
 
 function comparableCwd(cwd: string): string {
@@ -82,11 +83,12 @@ export class SessionHost {
     if (thread.frame.groupChatId !== frame.groupChatId) throw new Error('Thread GroupChat identity changed');
     if (thread.frame.sessionId !== frame.sessionId || thread.lifetime.signal.aborted) {
       this.lease.clear(frame.agentThreadId); thread.active?.controller.abort(); thread.lifetime.abort();
-      thread.queue.length = 0; thread.question = undefined; thread.lifetime = new AbortController();
+      thread.sessionTools = undefined; thread.queue.length = 0; thread.question = undefined; thread.lifetime = new AbortController();
       const saved = this.store.get(frame.agentThreadId);
       if (saved?.groupChatId === frame.groupChatId) void this.forget(frame.agentThreadId, thread).catch(error => this.report(error));
     }
     thread.frame = frame;
+    if (frame.tools !== undefined) thread.sessionTools = frame.tools;
     const question = thread.question;
     if (question) {
       const reply = frame.messages.find(m => m.id === frame.triggerMessageId && m.kind === 'human' && (!question.userId || question.userId === m.authorId));
@@ -101,7 +103,9 @@ export class SessionHost {
       }
     }
     const active = thread.active;
-    if (!thread.queue.length && active && !active.finishing && !active.controller.signal.aborted && !hasDownloadableAttachments(frame) && active.steer?.(resolveThreadPrompt(frame))) {
+    // A live turn cannot replace its runtime tool definitions; queue changed tools for the next turn.
+    const sessionTools = thread.sessionTools;
+    if (!thread.queue.length && active && (sessionTools === active.sessionTools || isDeepStrictEqual(sessionTools ?? [], active.sessionTools ?? [])) && !active.finishing && !active.controller.signal.aborted && !hasDownloadableAttachments(frame) && active.steer?.(resolveThreadPrompt(frame))) {
       active.admitted = true;
       active.frame = frame;
       return;
@@ -130,7 +134,7 @@ export class SessionHost {
       const boundary = thread.queue.findIndex(frame => frame.sessionId !== sessionId);
       const batch = thread.queue.splice(0, boundary === -1 ? thread.queue.length : boundary);
       const frame = batch.at(-1)!;
-      const active: Active = { frame, sessionSignal: thread.lifetime.signal, controller: new AbortController(), id: randomUUID() };
+      const active: Active = { frame, sessionTools: thread.sessionTools, sessionSignal: thread.lifetime.signal, controller: new AbortController(), id: randomUUID() };
       thread.active = active; this.guard();
       const signal = active.controller.signal;
       let idleSynced = false;
@@ -145,10 +149,11 @@ export class SessionHost {
         signal.throwIfAborted();
         const contract = this.bridge.getContract();
         if (!contract) throw new Error('Bridge contract is missing');
+        const tools = mergeTools(contract.tools, active.sessionTools);
         const callTool = async (name: string, args: Record<string, unknown>, toolCallId: string = randomUUID()): Promise<ToolCallResult> => {
           signal.throwIfAborted();
           if (active.finishing || thread.active !== active) throw new Error('Turn is completing');
-          if (!contract.tools.some(tool => tool.name === name)) throw new Error('Unknown collaboration tool');
+          if (!tools.some(tool => tool.name === name)) throw new Error('Unknown collaboration tool');
           usedTool = true;
           if (name === 'send_message') {
             const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, signal);
@@ -159,7 +164,7 @@ export class SessionHost {
           return { content: typeof result.content === 'string' ? result.content : JSON.stringify(result), ...(result.isError ? { isError: true } : {}) };
         };
         const prompt = await this.files.batchPrompt(batch, signal);
-        const context: TurnContext = { ...contract, deliveryId: frame.deliveryId, prompt, resume, signal, turnId: active.id, sessionSignal: active.sessionSignal,
+        const context: TurnContext = { systemPrompt: contract.systemPrompt, tools, deliveryId: frame.deliveryId, prompt, resume, signal, turnId: active.id, sessionSignal: active.sessionSignal,
           onSteer: accept => { signal.throwIfAborted(); active.steer = accept; },
           session: async id => {
             signal.throwIfAborted(); active.sessionSignal.throwIfAborted();
@@ -282,7 +287,7 @@ export class SessionHost {
   cancel(frame: ThreadCancel): void | Promise<void> {
     const thread = this.threads.get(frame.agentThreadId);
     if (thread && (thread.frame.sessionId !== frame.sessionId || thread.frame.groupChatId !== frame.groupChatId)) return;
-    if (thread) { thread.queue.length = 0; thread.active?.controller.abort(); }
+    if (thread) { thread.sessionTools = undefined; thread.queue.length = 0; thread.active?.controller.abort(); }
     if (frame.reason !== 'removed_from_group') return;
     thread?.lifetime.abort();
     const saved = this.store.get(frame.agentThreadId);
