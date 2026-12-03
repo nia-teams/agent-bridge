@@ -114,7 +114,7 @@ export class FileChannel {
         signal?.throwIfAborted();
         const input = attachmentUrl(attachment);
         const stored = attachment.attachmentId && this.bridge.resolveStoredAttachment
-          ? await this.bridge.resolveStoredAttachment(frame.groupChatId, attachment.attachmentId, attachment.name) : undefined;
+          ? await this.bridge.resolveStoredAttachment(frame.groupChatId, attachment.attachmentId, attachment.name, signal) : undefined;
         signal?.throwIfAborted();
         if (!input && !stored) continue;
         for (const url of [attachment.downloadUrl, attachment.url && ticketQuery.test(attachment.url) ? attachment.url : undefined]) {

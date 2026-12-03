@@ -82,7 +82,7 @@ export class BridgeClient {
     const chatStoreDir = options.chatStoreDir ?? process.env.NIA_CHAT_STORE_DIR;
     if (options.chatStoreDir !== undefined && !options.chatStoreDir.trim()) throw new Error('--chat-store-dir requires a path');
     if (chatStoreDir?.trim()) {
-      this.chatStore = new ChatStore(chatStoreDir, credentials.serverUrl);
+      this.chatStore = new ChatStore(chatStoreDir, credentials.serverUrl, this.lifetime.signal, error => this.report(error));
       this.resolveStoredAttachment = this.chatStore.localAttachment.bind(this.chatStore);
     }
     this.closed = new Promise(resolve => { this.resolveClosed = resolve; });

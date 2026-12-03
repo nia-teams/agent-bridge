@@ -1,7 +1,8 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rmdir } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { applyPatch, jsonObject, matches, nonempty, unsigned, validPaths } from './chat-patch.js';
 import { downloadFile, inspect, safeName } from './file-transfer.js';
 import { assertAllowedTransferUrl } from './http.js';
@@ -9,6 +10,9 @@ import { MAX_FRAME_BYTES } from './rpc-frame.js';
 import type { ChatErrorCode, ChatMessage, ChatRequest, ChatResult } from './types.js';
 import { ORIGIN_DEADLINE_MS, originFailure, originLimiter, streamOriginFile, untilAbort } from './workspace.js';
 
+const DOWNLOAD_DEADLINE_MS = 90_000;
+const DOWNLOAD_ATTEMPT_MS = 25_000;
+const DOWNLOAD_RETRY_DELAYS_MS = [500, 2_000];
 const MAX_LOG_LINE_BYTES = MAX_FRAME_BYTES * 2;
 const TEMP_NAME = /^\.nia-[a-f\d-]{36}\.tmp$/iu;
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
@@ -38,9 +42,9 @@ function filename(value: unknown): string {
 function privateMode(info: { uid: number; mode: number }): boolean {
   return !process.getuid || (info.uid === process.getuid() && (info.mode & 0o077) === 0);
 }
-async function directory(path: string, create: boolean, created?: string[]): Promise<string> {
+async function directory(path: string, create: boolean, onCreate?: (path: string) => void): Promise<string> {
   if (create) {
-    try { await mkdir(path, { mode: 0o700 }); created?.push(path); }
+    try { await mkdir(path, { mode: 0o700 }); onCreate?.(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   }
   const info = await lstat(path);
@@ -109,7 +113,12 @@ function parseRequest(value: Record<string, unknown>, serverUrl: string): Prepar
 type LogRecord = { op: 'append'; seq: number; message: ChatMessage }
   | { op: 'patch'; id: string; patch: Record<string, unknown>; updatedAt: string };
 interface Index { messages: ChatMessage[]; ids: Map<string, number>; keys: Map<string, number> }
-interface Group { tail?: Promise<unknown>; index?: Index; unavailable?: boolean }
+interface Group {
+  tail?: Promise<unknown>;
+  index?: Index;
+  unavailable?: boolean;
+  downloads?: Map<string, Promise<void>>;
+}
 async function withGroup<T>(state: Group, run: () => Promise<T>): Promise<T> {
   const task = (state.tail ?? Promise.resolve()).catch(() => {}).then(() => {
     requireValue(!state.unavailable, 'unavailable');
@@ -118,24 +127,6 @@ async function withGroup<T>(state: Group, run: () => Promise<T>): Promise<T> {
   state.tail = task;
   try { return await task; }
   finally { if (state.tail === task) state.tail = undefined; }
-}
-
-class AttachmentWrites {
-  readonly files: string[] = [];
-  readonly directories: string[] = [];
-  async rollback(): Promise<void> {
-    const remove = async (paths: string[], operation: (path: string) => Promise<void>) => {
-      let failed = false;
-      for (const path of paths.reverse()) {
-        try { await operation(path); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failed = true; }
-      }
-      return failed;
-    };
-    const filesFailed = await remove(this.files, unlink);
-    const directoriesFailed = await remove(this.directories, rmdir);
-    requireValue(!filesFailed && !directoriesFailed, 'unavailable');
-  }
 }
 
 function add(index: Index, message: ChatMessage): void {
@@ -216,7 +207,7 @@ async function appendRecord(path: string, entry: LogRecord): Promise<void> {
     const { size } = await file.stat();
     try { await file.writeFile(line, 'utf8'); await file.sync(); }
     catch (error) {
-      // Restore the pre-append boundary before removing any files referenced by this record.
+      // Restore the pre-append boundary before accepting another write.
       try { await file.truncate(size); await file.sync(); }
       catch { throw new LogRollbackError(); }
       throw error;
@@ -229,7 +220,10 @@ export class ChatStore {
   private rootPath?: Promise<string>;
   private readonly groups = new Map<string, Group>();
   private readonly run = originLimiter();
-  constructor(private readonly configuredDir: string, private readonly serverUrl: string) {
+  private readonly runRead = originLimiter();
+  private readonly runDownload = originLimiter();
+  constructor(private readonly configuredDir: string, private readonly serverUrl: string,
+    private readonly shutdown: AbortSignal, private readonly report: (error: Error) => void) {
     this.configuredDir = resolve(configuredDir);
   }
   initialize(): Promise<string> {
@@ -256,38 +250,42 @@ export class ChatStore {
     if (!state) { state = {}; this.groups.set(id, state); }
     return state;
   }
-  private async attachmentDirectory(groupPath: string, attachmentId: string, created?: string[]): Promise<string> {
-    const create = created !== undefined;
-    const root = await directory(join(groupPath, 'attachments'), create, created);
-    return directory(join(root, attachmentId), create, created);
+  private async attachmentDirectory(groupPath: string, attachmentId: string, onCreate?: (path: string) => void): Promise<string> {
+    const create = onCreate !== undefined;
+    const root = await directory(join(groupPath, 'attachments'), create);
+    return directory(join(root, attachmentId), create, onCreate);
   }
-  async localAttachment(groupChatId: string, attachmentId: string, name: string): Promise<string | undefined> {
+  private async waitForAttachment(state: Group, attachmentId: string, signal: AbortSignal): Promise<void> {
+    // Observe prior appends under the group lock, then release it before waiting on network I/O.
+    const { pending } = await untilAbort(withGroup(state, async () => ({ pending: state.downloads?.get(attachmentId) })), signal);
+    if (pending) await untilAbort(pending, signal);
+    signal.throwIfAborted();
+    requireValue(!state.unavailable, 'unavailable');
+  }
+  async localAttachment(groupChatId: string, attachmentId: string, name: string, signal = this.shutdown): Promise<string | undefined> {
     try {
       pathId(groupChatId); pathId(attachmentId);
       const safe = filename(name);
-      return await withGroup(this.group(groupChatId), async () => {
-        const dir = await this.attachmentDirectory(await this.groupPath(groupChatId, false), attachmentId);
-        const path = join(dir, safe);
-        const file = await privateFile(path, constants.O_RDONLY);
-        await file.close();
-        return path;
-      });
+      await this.waitForAttachment(this.group(groupChatId), attachmentId, signal);
+      const dir = await this.attachmentDirectory(await this.groupPath(groupChatId, false), attachmentId);
+      const path = join(dir, safe);
+      const file = await privateFile(path, constants.O_RDONLY);
+      await file.close();
+      return path;
     } catch { return undefined; }
   }
   private async transferAttachment(state: Group, request: Extract<ChatRequest, { type: 'chat.read_attachment' }>, signal: AbortSignal): Promise<void> {
     let url: URL;
     try { url = assertAllowedTransferUrl(request.uploadUrl, this.serverUrl, { sameOrigin: true }); }
     catch { throw new ChatStoreError('forbidden'); }
-    const file = await withGroup(state, async () => {
-      signal.throwIfAborted();
-      const path = await this.groupPath(request.groupChatId, false);
-      const dir = await this.attachmentDirectory(path, request.attachmentId);
-      const names = (await readdir(dir)).filter(name => !TEMP_NAME.test(name));
-      requireValue(names.length > 0, 'not_found');
-      requireValue(names.length === 1 && filename(names[0]) === names[0], 'forbidden');
-      signal.throwIfAborted();
-      return privateFile(join(dir, names[0]!), constants.O_RDONLY);
-    });
+    await this.waitForAttachment(state, request.attachmentId, signal);
+    const path = await this.groupPath(request.groupChatId, false);
+    const dir = await this.attachmentDirectory(path, request.attachmentId);
+    const names = (await readdir(dir)).filter(name => !TEMP_NAME.test(name));
+    requireValue(names.length > 0, 'not_found');
+    requireValue(names.length === 1 && filename(names[0]) === names[0], 'forbidden');
+    signal.throwIfAborted();
+    const file = await privateFile(join(dir, names[0]!), constants.O_RDONLY);
     let closed: Promise<void> | undefined;
     const close = () => closed ??= file.close();
     const closeEarly = () => { void close().catch(() => {}); };
@@ -295,10 +293,10 @@ export class ChatStore {
     try { signal.throwIfAborted(); await streamOriginFile(file, url, request.maxBytes, signal, closeEarly); }
     finally { signal.removeEventListener('abort', closeEarly); await close(); }
   }
-  private async downloadAttachments(groupPath: string, plans: DownloadPlan[], writes: AttachmentWrites, signal: AbortSignal): Promise<void> {
-    for (const { attachmentId, name, url } of plans) {
-      signal.throwIfAborted();
-      const dir = await this.attachmentDirectory(groupPath, attachmentId, writes.directories);
+  private async downloadAttachment(groupChatId: string, { attachmentId, name, url }: DownloadPlan, signal: AbortSignal): Promise<void> {
+    let createdDir: string | undefined;
+    try {
+      const dir = await this.attachmentDirectory(await this.groupPath(groupChatId, false), attachmentId, path => { createdDir = path; });
       const names = (await readdir(dir)).filter(value => !TEMP_NAME.test(value));
       const path = join(dir, name);
       if (names.length) {
@@ -306,10 +304,52 @@ export class ChatStore {
         const file = await privateFile(path, constants.O_RDONLY);
         await file.close();
       } else {
-        // Track the previously absent path before downloading, including failures after rename.
-        writes.files.push(path);
+        signal.throwIfAborted();
+        // downloadFile owns its temporary file. Never roll back a published destination.
         await downloadFile(url, path, signal);
       }
+    } catch (error) {
+      if (createdDir) {
+        try { await rmdir(createdDir); }
+        catch (cleanupError) {
+          const code = (cleanupError as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw new ChatStoreError('unavailable');
+        }
+      }
+      throw error;
+    }
+  }
+  private async retryDownload(groupChatId: string, plan: DownloadPlan, signal: AbortSignal): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.runDownload(() => this.downloadAttachment(groupChatId, plan,
+          AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_ATTEMPT_MS)])), signal);
+        return;
+      } catch (error) {
+        const backoff = DOWNLOAD_RETRY_DELAYS_MS[attempt];
+        if (error instanceof ChatStoreError || signal.aborted || backoff === undefined) throw error;
+        await delay(backoff, undefined, { signal, ref: false });
+      }
+    }
+  }
+  private reportAttachmentFailure(error: unknown, action: 'download' | 'scheduling', id: string): void {
+    if (this.shutdown.aborted) return;
+    // Diagnostics omit the filename, local path and signed download URL.
+    try {
+      const code = error instanceof ChatStoreError ? error.code : originFailure(error);
+      this.report(new Error(`Chat attachment ${action} failed (${code}): ${id}`));
+    } catch { /* Diagnostics must not change an append or download outcome. */ }
+  }
+  private startDownloads(state: Group, groupChatId: string, plans: DownloadPlan[]): void {
+    for (const plan of plans) {
+      const { attachmentId } = plan;
+      const downloads = state.downloads ??= new Map();
+      if (downloads.has(attachmentId) || this.shutdown.aborted) continue;
+      const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(DOWNLOAD_DEADLINE_MS)]);
+      const task = this.retryDownload(groupChatId, plan, signal)
+        .catch(error => this.reportAttachmentFailure(error, 'download', `${groupChatId}/${attachmentId}`))
+        .finally(() => { if (downloads.get(attachmentId) === task) downloads.delete(attachmentId); });
+      downloads.set(attachmentId, task);
     }
   }
   async handle(value: Record<string, unknown>, connection: AbortSignal): Promise<ChatResult | undefined> {
@@ -318,7 +358,8 @@ export class ChatStore {
     try {
       const request = parseRequest(value, this.serverUrl);
       const signal = AbortSignal.any([connection, AbortSignal.timeout(ORIGIN_DEADLINE_MS)]);
-      const task = this.run(async () => {
+      const run = request.type === 'chat.read_attachment' ? this.runRead : this.run;
+      const task = run(async () => {
         const state = this.group(request.groupChatId);
         if (request.type === 'chat.read_attachment') return this.transferAttachment(state, request, signal).then(() => undefined);
         return this.indexRequest(state, request, signal);
@@ -388,17 +429,10 @@ export class ChatStore {
           delete message.publishKey;
           if (request.publishKey !== undefined) message.publishKey = request.publishKey;
           requireValue(messageSize(message) + 1 <= MESSAGE_BUDGET, 'limit_exceeded');
-          const writes = new AttachmentWrites();
-          try {
-            if (request.attachmentDownloads.length) await this.downloadAttachments(path, request.attachmentDownloads, writes, signal);
-            signal.throwIfAborted();
-            await persist({ op: 'append', seq, message });
-          } catch (error) {
-            try { await writes.rollback(); }
-            catch (failure) { state.unavailable = true; throw failure; }
-            throw error;
-          }
+          await persist({ op: 'append', seq, message });
           add(index, message);
+          try { this.startDownloads(state, request.groupChatId, request.attachmentDownloads); }
+          catch (error) { this.reportAttachmentFailure(error, 'scheduling', request.groupChatId); }
           return { ...base, type: 'chat.append_message.result', status: 'appended', message, seq };
         }
         case 'chat.update_message': {
@@ -414,7 +448,7 @@ export class ChatStore {
         }
       }
     };
-    // Reads can use a committed snapshot while a download is in progress. First access is serialized too.
+    // Metadata reads can use a committed snapshot. First access is serialized.
     if (state.index && (request.type === 'chat.get_message' || request.type === 'chat.list_messages')) return perform(state.index);
     return withGroup(state, perform);
   }

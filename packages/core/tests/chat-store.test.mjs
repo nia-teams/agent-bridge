@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import fs, { appendFile, link, mkdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
+import fs, { appendFile, link, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,7 @@ import { BridgeClient, FileChannel, SessionHost, connectDaemonArgs } from '../di
 import { fixture, groupChatId, message, until } from './helpers.mjs';
 
 let counter = 0;
-async function setup(t, { env = false, enabled = true, files = false, runner } = {}) {
+async function setup(t, { env = false, enabled = true, files = false, runner, onError } = {}) {
   const f = await fixture(t);
   const cwd = await realpath(f.dir);
   const dir = join(cwd, 'private-chat-store');
@@ -26,7 +26,7 @@ async function setup(t, { env = false, enabled = true, files = false, runner } =
     for (const { bridge, host, channel } of bridges) { bridge.close(); channel?.close(); await host?.close(); }
   });
   const start = async () => {
-    const bridge = new BridgeClient(f.credentials, enabled && !env ? { chatStoreDir: dir } : {});
+    const bridge = new BridgeClient(f.credentials, { ...(enabled && !env && { chatStoreDir: dir }), onError });
     const channel = files ? new FileChannel(bridge, f.dir, cwd) : undefined;
     const host = runner ? new SessionHost(bridge, runner, { configDir: f.dir, cwd, runtime: 'test', approvalTool: 'test.permission' }) : undefined;
     bridges.push({ bridge, host, channel });
@@ -161,7 +161,7 @@ test('pagination resolves exclusive before and inclusive through message IDs and
   assert.deepEqual(await req('list_messages', { limit: 0 }), failure('invalid_request'));
 });
 
-test('stores downloads before append, maps local-only inbound attachments, and streams workspace-format uploads', async t => {
+test('maps background downloads to local-only inbound attachments and streams workspace-format uploads', async t => {
   let prompt;
   const { f, req, dir, send, result } = await setup(t, { runner: async context => { prompt = context.prompt; } });
   const bytes = Buffer.alloc(256 * 1024 + 1, 0xb9);
@@ -170,7 +170,6 @@ test('stores downloads before append, maps local-only inbound attachments, and s
   f.handleHttp = async (request, response, url) => {
     if (url.pathname.startsWith('/download')) {
       downloads.push(url.pathname);
-      if (url.pathname === '/download-missing') { response.writeHead(404).end(); return true; }
       response.end(bytes); return true;
     }
     if (url.pathname === '/upload') {
@@ -187,17 +186,12 @@ test('stores downloads before append, maps local-only inbound attachments, and s
   frame.messages[0].attachments = [attachment];
   const descriptor = { attachmentId: attachment.attachmentId, filename: attachment.name, downloadUrl: '/download?ticket=private' };
   const path = join(dir, groupChatId, 'attachments', attachment.attachmentId, attachment.name);
-  const fields = { message: frame.messages[0], publishKey: 'upload-delivery', attachmentDownloads: [descriptor,
-    { attachmentId: 'second', filename: 'audio.ogg', downloadUrl: '/download-missing' }] };
-  assert.deepEqual(await req('append_message', fields), failure('unavailable'));
-  assert.equal((await req('list_messages')).latestSeq, 0);
-  await assert.rejects(stat(dirname(path)), { code: 'ENOENT' });
-  assert.equal((await req('append_message', { ...fields, attachmentDownloads: [descriptor] })).seq, 1);
-  assert.equal((await req('append_message', { ...fields, attachmentDownloads: [] })).status, 'replay');
-  assert.deepEqual(await readFile(path), bytes);
+  const fields = { message: frame.messages[0], publishKey: 'upload-delivery', attachmentDownloads: [descriptor] };
+  assert.equal((await req('append_message', fields)).seq, 1);
   f.send(frame);
   await until(() => prompt, 'session prompt');
   assert.ok(prompt.includes(`Local path: ${path}`));
+  assert.deepEqual(await readFile(path), bytes);
   const ticketed = message();
   ticketed.messages[0].attachments = [{ ...attachment, downloadUrl: '/download?ticket=inbound-secret' }];
   ticketed.prompt = 'Read /download?ticket=inbound-secret';
@@ -224,7 +218,7 @@ test('stores downloads before append, maps local-only inbound attachments, and s
   }
   assert.equal(result(id), undefined);
   assert.equal(posts.length, 1);
-  assert.deepEqual(downloads, ['/download', '/download-missing', '/download']);
+  assert.deepEqual(downloads, ['/download']);
 });
 
 test('rejects traversal and refuses chat, log, and attachment links outside the store', { skip: process.platform === 'win32' }, async t => {
@@ -280,12 +274,15 @@ test('validates every attachment descriptor before starting any append I/O', asy
     const second = { ...first, attachmentId: 'later', ...changes };
     assert.deepEqual(await req('append_message', { message: { id: 'test' }, attachmentDownloads: [first, second] }), failure(code));
   }
-  assert.deepEqual(downloads, []);
   await assert.rejects(stat(join(dir, groupChatId)), { code: 'ENOENT' });
+  assert.deepEqual(await req('append_message', { message: { id: 'test', content: 'x'.repeat(522_000) },
+    attachmentDownloads: [first] }), failure('limit_exceeded'));
+  assert.equal((await req('list_messages')).latestSeq, 0);
+  assert.deepEqual(downloads, []);
 });
 
-test('a JSONL write failure restores the previous log and cleans up only newly downloaded files', async t => {
-  const { f, req, dir, log } = await setup(t);
+test('a JSONL write failure restores the previous log without scheduling downloads', async t => {
+  const { f, req, bridge, dir, log } = await setup(t);
   const downloads = [];
   f.handleHttp = (request, response) => { downloads.push(request.url); response.end(request.url); return true; };
   const existing = { attachmentId: 'existing', filename: 'existing.txt', downloadUrl: '/existing' };
@@ -293,6 +290,8 @@ test('a JSONL write failure restores the previous log and cleans up only newly d
   const root = join(dir, groupChatId, 'attachments');
   const fields = { message: { id: 'second' }, publishKey: 'second', attachmentDownloads: [existing, fresh] };
   assert.equal((await req('append_message', { message: { id: 'first' }, attachmentDownloads: [existing] })).seq, 1);
+  assert.equal(await bridge.resolveStoredAttachment(groupChatId, existing.attachmentId, existing.filename),
+    join(root, existing.attachmentId, existing.filename));
   const before = await readFile(log, 'utf8');
   const originalOpen = fs.open;
   let injected = false;
@@ -316,33 +315,29 @@ test('a JSONL write failure restores the previous log and cleans up only newly d
   assert.equal(await readFile(join(root, existing.attachmentId, existing.filename), 'utf8'), '/existing');
   await assert.rejects(stat(join(root, fresh.attachmentId)), { code: 'ENOENT' });
   assert.deepEqual(await req('get_message', { publishKey: 'second' }), { ok: true, message: null });
+  assert.deepEqual(downloads, ['/existing']);
   const retry = { ...fields, attachmentDownloads: [existing, { ...fresh, filename: 'retry-name.txt' }] };
   assert.equal((await req('append_message', retry)).seq, 2);
-  assert.equal(await readFile(join(root, fresh.attachmentId, 'retry-name.txt'), 'utf8'), '/fresh');
-  assert.deepEqual(downloads, ['/existing', '/fresh', '/fresh']);
+  const freshPath = await bridge.resolveStoredAttachment(groupChatId, fresh.attachmentId, 'retry-name.txt');
+  assert.equal(freshPath, join(root, fresh.attachmentId, 'retry-name.txt'));
+  assert.equal(await readFile(freshPath, 'utf8'), '/fresh');
+  assert.deepEqual(downloads, ['/existing', '/fresh']);
 });
 
-test('attachment reads wait for a pending append and cannot stream files from a rolled-back append', async t => {
-  const { f, req, send, result, dir } = await setup(t);
-  const opened = [];
-  const file = join(dir, groupChatId, 'attachments', 'first', 'first.txt');
-  const originalOpen = fs.open;
-  const openHook = t.mock.method(fs, 'open', async (path, ...args) => {
-    if (path === file) opened.push(path);
-    return originalOpen(path, ...args);
-  });
-  syncBuiltinESMExports();
-  const barriers = new Map();
+test('append commits before a slow download, while reads wait only for the requested attachment', async t => {
+  const { f, req, send, result, bridge, dir, log } = await setup(t);
+  const path = join(dir, groupChatId, 'attachments', 'slow', 'slow.txt');
   const uploads = [];
-  const readFields = { attachmentId: 'first', uploadUrl: '/upload', maxBytes: 50 };
+  let slowResponse;
+  let downloadCount = 0;
   f.handleHttp = async (request, response, url) => {
-    if (url.pathname === '/first') { response.end('first'); return true; }
-    if (url.pathname === '/later') {
-      barriers.set(url.searchParams.get('step'), success => {
-        if (!response.writableEnded) response.writeHead(success ? 200 : 404).end('later');
-      });
+    if (url.pathname === '/slow') {
+      downloadCount++;
+      slowResponse = response;
+      response.write('first ');
       return true;
     }
+    if (url.pathname === '/fast') { response.end('fast'); return true; }
     if (url.pathname === '/upload') {
       const body = [];
       for await (const chunk of request) body.push(chunk);
@@ -351,40 +346,206 @@ test('attachment reads wait for a pending append and cannot stream files from a 
     }
     return false;
   };
-  const append = step => send('chat.append_message', { message: { id: 'test' }, attachmentDownloads: [
-    { attachmentId: 'first', filename: 'first.txt', downloadUrl: '/first' },
-    { attachmentId: 'later', filename: 'later.txt', downloadUrl: `/later?step=${step}` },
-  ] });
+  const fields = { message: { id: 'test' }, publishKey: 'test-key', attachmentDownloads: [
+    { attachmentId: 'slow', filename: 'slow.txt', downloadUrl: '/slow' },
+    { attachmentId: 'fast', filename: 'fast.txt', downloadUrl: '/fast' },
+  ] };
+  const upload = attachmentId => send('chat.read_attachment', { attachmentId, uploadUrl: '/upload', maxBytes: 50 });
   try {
-    for (const [step, success] of [['failure', false], ['success', true]]) {
-      const appendId = append(step);
-      await until(() => barriers.has(step), 'second download pending');
-      assert.equal(await readFile(file, 'utf8'), 'first');
-      const readId = send('chat.read_attachment', readFields);
-      // A metadata read uses the committed index while both requests are outstanding.
-      assert.equal((await req('list_messages')).latestSeq, 0);
-      assert.equal(result(readId), undefined);
-      assert.deepEqual(opened, []);
-      assert.deepEqual(uploads, []);
-      barriers.get(step)(success);
-      await until(() => result(appendId));
-      if (success) {
-        assert.equal(result(appendId).ok, true);
-        await until(() => uploads.length === 1, 'post after append commit');
-        assert.deepEqual(uploads, ['first']);
-        assert.equal(result(readId), undefined); // HTTP success has no origin result
-      } else {
-        assert.equal(result(appendId).errorCode, 'unavailable');
-        await until(() => result(readId));
-        assert.equal(result(readId).errorCode, 'not_found');
-        await assert.rejects(stat(dirname(file)), { code: 'ENOENT' });
-        assert.deepEqual(opened, []);
-        assert.deepEqual(uploads, []);
-      }
+    const appendId = send('chat.append_message', fields);
+    await until(() => slowResponse, 'slow attachment transfer starts');
+    await until(() => result(appendId), 'append responds before releasing the attachment');
+    const appended = result(appendId);
+    assert.equal(appended.status, 'appended');
+    assert.equal(appended.seq, 1);
+    assert.deepEqual(JSON.parse(await readFile(log, 'utf8')), { op: 'append', seq: 1, message: appended.message });
+    await assert.rejects(stat(path), { code: 'ENOENT' });
+
+    const slowRead = upload('slow');
+    const fastRead = upload('fast');
+    const local = bridge.resolveStoredAttachment(groupChatId, 'slow', 'slow.txt');
+    const replay = await req('append_message', fields);
+    assert.deepEqual(replay, { ok: true, status: 'replay', message: appended.message, seq: 1 });
+    assert.equal((await req('append_message', { message: { id: 'same-attachment' }, attachmentDownloads: [fields.attachmentDownloads[0]] })).seq, 2);
+    assert.equal((await req('list_messages')).latestSeq, 2);
+    await until(() => uploads.length === 1, 'fast read completes while slow download is still pending');
+    assert.deepEqual(uploads, ['fast']);
+    assert.equal(result(slowRead), undefined);
+
+    slowResponse.end('second');
+    assert.equal(await local, path);
+    await until(() => uploads.length === 2, 'slow read completes after download');
+    assert.deepEqual(uploads, ['fast', 'first second']);
+    assert.equal(result(slowRead), undefined); // HTTP success has no origin result
+    assert.equal(result(fastRead), undefined);
+    assert.equal(await readFile(path, 'utf8'), 'first second');
+    assert.deepEqual(await readdir(dirname(path)), ['slow.txt']);
+    if (process.getuid) {
+      assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
     }
-  } finally {
-    openHook.mock.restore(); syncBuiltinESMExports();
-    // Unblock fixture HTTP cleanup if an assertion failed before releasing a download.
-    for (const release of barriers.values()) release(false);
-  }
+    assert.equal(downloadCount, 1);
+  } finally { slowResponse?.end(); }
+});
+
+test('retries an interrupted download and keeps the committed message when another attachment is missing', async t => {
+  const errors = [];
+  const { f, req, dir, log, bridge } = await setup(t, { onError: error => errors.push(error.message) });
+  const downloads = { retry: 0, missing: 0 };
+  f.handleHttp = (request, response, url) => {
+    if (url.pathname === '/retry') {
+      if (++downloads.retry === 1) {
+        // A truncated body makes the streaming attempt fail after receiving bytes.
+        response.writeHead(200, { 'Content-Length': 100, Connection: 'close' }).end('partial');
+      } else response.end('complete');
+      return true;
+    }
+    if (url.pathname === '/missing') { downloads.missing++; response.writeHead(404).end(); return true; }
+    return false;
+  };
+  const descriptor = (attachmentId, downloadUrl) => ({ attachmentId, filename: 'asset.txt', downloadUrl });
+  const fields = { message: { id: 'test' }, publishKey: 'test-key', attachmentDownloads: [
+    descriptor('retry', '/retry'), descriptor('missing', '/missing?ticket=secret'),
+  ] };
+  const appended = await req('append_message', fields);
+  assert.equal(appended.status, 'appended');
+  const root = join(dir, groupChatId, 'attachments');
+  const retryPath = await bridge.resolveStoredAttachment(groupChatId, 'retry', 'asset.txt');
+  assert.equal(retryPath, join(root, 'retry', 'asset.txt'));
+  assert.equal(await readFile(retryPath, 'utf8'), 'complete');
+  assert.deepEqual(await readdir(dirname(retryPath)), ['asset.txt']);
+  assert.deepEqual(await req('read_attachment', { attachmentId: 'missing', uploadUrl: '/must-not-upload', maxBytes: 50 }), failure('not_found'));
+  assert.equal(await bridge.resolveStoredAttachment(groupChatId, 'missing', 'asset.txt'), undefined);
+  assert.deepEqual(await readdir(root), ['retry']);
+  assert.deepEqual(downloads, { retry: 2, missing: 3 });
+  assert.deepEqual(errors, [`Chat attachment download failed (unavailable): ${groupChatId}/missing`]);
+  assert.deepEqual(await req('append_message', fields), { ...appended, status: 'replay' });
+  const later = await req('append_message', { message: { id: 'later' } });
+  assert.equal(later.seq, 2);
+  assert.deepEqual((await readFile(log, 'utf8')).trimEnd().split('\n').map(JSON.parse), [appended, later]
+    .map(({ seq, message }) => ({ op: 'append', seq, message })));
+});
+
+test('conflicting filenames preserve existing files and leave the group writable', async t => {
+  const errors = [];
+  const { f, req, bridge, dir, log } = await setup(t, { onError: error => errors.push(error.message) });
+  const root = join(dir, groupChatId, 'attachments');
+  const existing = join(root, 'existing');
+  const populatedAfterMkdir = join(root, 'populated-after-mkdir');
+  await mkdir(existing, { recursive: true, mode: 0o700 });
+  await writeFile(join(existing, 'original.txt'), 'existing bytes', { mode: 0o600 });
+
+  const originalMkdir = fs.mkdir;
+  const mkdirHook = t.mock.method(fs, 'mkdir', async (path, ...args) => {
+    const result = await originalMkdir(path, ...args);
+    // Simulate a file appearing after this attempt creates its attachment directory.
+    if (path === populatedAfterMkdir) await writeFile(join(path, 'original.txt'), 'added bytes', { mode: 0o600 });
+    return result;
+  });
+  syncBuiltinESMExports();
+  const downloads = [];
+  f.handleHttp = (request, response) => { downloads.push(request.url); response.end('unexpected'); return true; };
+  try {
+    const ids = ['existing', 'populated-after-mkdir'];
+    const appended = await req('append_message', { message: { id: 'conflicts' }, attachmentDownloads: ids.map(attachmentId => ({
+      attachmentId, filename: 'different.txt', downloadUrl: '/must-not-download',
+    })) });
+    assert.equal(appended.status, 'appended');
+    for (const id of ids) {
+      const path = join(root, id, 'original.txt');
+      assert.equal(await bridge.resolveStoredAttachment(groupChatId, id, 'original.txt'), path);
+      assert.deepEqual(await readdir(dirname(path)), ['original.txt']);
+      assert.equal(await readFile(path, 'utf8'), id === 'existing' ? 'existing bytes' : 'added bytes');
+    }
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(errors.sort(), ids.map(id => `Chat attachment download failed (conflict): ${groupChatId}/${id}`));
+    const later = await req('append_message', { message: { id: 'later' } });
+    assert.equal(later.seq, 2);
+    assert.deepEqual((await readFile(log, 'utf8')).trimEnd().split('\n').map(JSON.parse), [appended, later]
+      .map(({ seq, message }) => ({ op: 'append', seq, message })));
+  } finally { mkdirHook.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('an error cleaning up after rename does not remove or redownload a published file', async t => {
+  const errors = [];
+  const { f, req, bridge, dir } = await setup(t, { onError: error => errors.push(error.message) });
+  const attachmentDir = join(dir, groupChatId, 'attachments', 'asset');
+  const published = join(attachmentDir, 'asset.txt');
+  const originalRm = fs.rm;
+  let injected = false;
+  const rmHook = t.mock.method(fs, 'rm', async (path, ...args) => {
+    if (!injected && dirname(path) === attachmentDir && path.endsWith('.tmp')) {
+      assert.equal(await readFile(published, 'utf8'), 'complete');
+      injected = true;
+      throw Object.assign(new Error('injected post-rename cleanup failure'), { code: 'EIO' });
+    }
+    return originalRm(path, ...args);
+  });
+  syncBuiltinESMExports();
+  let downloads = 0;
+  f.handleHttp = (request, response) => { downloads++; response.end('complete'); return true; };
+  try {
+    assert.equal((await req('append_message', { message: { id: 'test' }, attachmentDownloads: [
+      { attachmentId: 'asset', filename: 'asset.txt', downloadUrl: '/download' },
+    ] })).status, 'appended');
+    assert.equal(await bridge.resolveStoredAttachment(groupChatId, 'asset', 'asset.txt'), published);
+    assert.ok(injected);
+    assert.deepEqual(await readdir(attachmentDir), ['asset.txt']);
+    assert.equal(await readFile(published, 'utf8'), 'complete');
+    assert.equal(downloads, 1);
+    assert.deepEqual(errors, []);
+  } finally { rmHook.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('a synchronous download scheduling failure cannot fail a committed append', async t => {
+  const errors = [];
+  const { f, req, log } = await setup(t, { onError: error => errors.push(error.message) });
+  const originalTimeout = AbortSignal.timeout;
+  const timeoutHook = t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms === 90_000) throw new Error('injected failure with private details');
+    return originalTimeout(ms);
+  });
+  const downloads = [];
+  f.handleHttp = (request, response) => { downloads.push(request.url); response.end('unexpected'); return true; };
+  const fields = { message: { id: 'test' }, publishKey: 'test-key', attachmentDownloads: [
+    { attachmentId: 'asset', filename: 'asset.txt', downloadUrl: '/download?ticket=secret' },
+  ] };
+  let appended;
+  try { appended = await req('append_message', fields); }
+  finally { timeoutHook.mock.restore(); }
+  assert.equal(appended.status, 'appended');
+  assert.deepEqual(JSON.parse(await readFile(log, 'utf8')), { op: 'append', seq: 1, message: appended.message });
+  assert.deepEqual(await req('append_message', fields), { ...appended, status: 'replay' });
+  assert.deepEqual(errors, [`Chat attachment scheduling failed (unavailable): ${groupChatId}`]);
+  assert.deepEqual(downloads, []);
+});
+
+test('closing the bridge cancels a committed attachment transfer and cleans up the partial file', async t => {
+  const errors = [];
+  const { f, req, bridge, dir, log } = await setup(t, { onError: error => errors.push(error.message) });
+  let response;
+  let closed = false;
+  f.handleHttp = (request, res, url) => {
+    if (url.pathname !== '/slow') return false;
+    response = res;
+    res.on('close', () => { closed = true; });
+    res.write('partial');
+    return true;
+  };
+  const root = join(dir, groupChatId, 'attachments');
+  const partial = join(root, 'slow');
+  const appended = await req('append_message', { message: { id: 'test' }, attachmentDownloads: [
+    { attachmentId: 'slow', filename: 'asset.txt', downloadUrl: '/slow' },
+  ] });
+  assert.equal(appended.status, 'appended');
+  try {
+    await until(() => response, 'attachment request');
+    const waiting = bridge.resolveStoredAttachment(groupChatId, 'slow', 'asset.txt', new AbortController().signal);
+    bridge.close();
+    assert.equal(await waiting, undefined);
+    await until(() => closed, 'terminal shutdown closes the response');
+    await assert.rejects(stat(partial), { code: 'ENOENT' });
+    assert.equal(JSON.parse(await readFile(log, 'utf8')).message.id, 'test');
+    assert.deepEqual(errors, []);
+  } finally { response?.end(); }
 });
