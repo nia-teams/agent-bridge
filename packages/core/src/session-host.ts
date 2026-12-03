@@ -9,7 +9,7 @@ import type { CardAction, ThreadMessage, ThreadCancel, ActivityState, BridgeTool
 import { PublicationQueue } from './publications.js';
 import { ThreadMapStore } from './state.js';
 import { IdleSleepGuard } from './process.js';
-import { FileChannel, hasDownloadableAttachments } from './file-channel.js';
+import { FileChannel } from './file-channel.js';
 import { mergeTools, resolveThreadPrompt } from './format.js';
 export type SessionBridge = Pick<BridgeClient, 'getContract' | 'credentials' | 'rpc' | 'onReady' | 'onThreadMessage' | 'onThreadCancel' | 'onCardAction' | 'verifyCardApproval'> & { isReady?: () => boolean } & Partial<Pick<BridgeClient, 'registerWorkspaceHandler'>>;
 export interface PermissionDecision { behavior: 'allow' | 'deny'; updatedInput?: Record<string, unknown>; message?: string }
@@ -30,7 +30,7 @@ export interface TurnContext {
 }
 export type TurnResult = void;
 export type TurnRunner = ((context: TurnContext) => Promise<TurnResult>) & { close?(): Promise<void> };
-export interface SessionHostOptions { clientName?: string; avatar?: string; configDir: string; cwd?: string; runtime: string; approvalTool: string; fullAuto?: boolean; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void; maxQueuedMessages?: number }
+export interface SessionHostOptions { clientName?: string; avatar?: string; chatStoreDir?: string; configDir: string; cwd?: string; runtime: string; approvalTool: string; fullAuto?: boolean; approvalTimeoutMs?: number; activityRefreshMs?: number; onError?: (error: Error) => void; maxQueuedMessages?: number }
 interface Active { frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; sessionSignal: AbortSignal; finishing?: boolean; admitted?: boolean; controller: AbortController; id: string; steer?: (prompt: string) => boolean }
 interface Thread { frame: ThreadMessage; sessionTools?: BridgeToolDefinition[]; lifetime: AbortController; reset?: Promise<void>; active?: Active; queue: ThreadMessage[]; worker?: Promise<void>; question?: { userId?: string; questions: Array<{ question: string }>; resolve(input: Record<string, unknown>): void } }
 interface PendingCard { thread: Thread; active: Active; args: Record<string, unknown>; resolve(value: boolean): void }
@@ -105,7 +105,7 @@ export class SessionHost {
     const active = thread.active;
     // A live turn cannot replace its runtime tool definitions; queue changed tools for the next turn.
     const sessionTools = thread.sessionTools;
-    if (!thread.queue.length && active && (sessionTools === active.sessionTools || isDeepStrictEqual(sessionTools ?? [], active.sessionTools ?? [])) && !active.finishing && !active.controller.signal.aborted && !hasDownloadableAttachments(frame) && active.steer?.(resolveThreadPrompt(frame))) {
+    if (!thread.queue.length && active && (sessionTools === active.sessionTools || isDeepStrictEqual(sessionTools ?? [], active.sessionTools ?? [])) && !active.finishing && !active.controller.signal.aborted && !this.files.hasAttachments(frame) && active.steer?.(resolveThreadPrompt(frame))) {
       active.admitted = true;
       active.frame = frame;
       return;

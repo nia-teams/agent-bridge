@@ -18,7 +18,7 @@ export interface PushBase {
   sessionId: string;
   agentThreadId: string;
 }
-export interface ThreadAttachment { name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string }
+export interface ThreadAttachment { attachmentId?: string; name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string }
 export interface ThreadMessage extends PushBase {
   type: 'thread.message';
   prompt?: string;
@@ -67,4 +67,26 @@ export type WorkspaceResult = WorkspaceBase & (
   | { type: 'workspace.stat.result'; ok: true; isFile: boolean; size: number; modifiedAt: number }
   | { type: 'workspace.stat.result'; ok: false; errorCode: WorkspaceErrorCode; message?: string }
   | { type: 'workspace.read.result'; ok: false; errorCode: WorkspaceErrorCode | 'limit_exceeded'; message?: string }
+);
+
+/** A stored message is otherwise opaque to the bridge. */
+export interface ChatMessage extends Record<string, unknown> { id: string; seq: number; publishKey?: string }
+export interface ChatAttachmentDownload { attachmentId: string; filename: string; downloadUrl: string }
+interface ChatRequestBase { protocolVersion: 3; requestId: string; groupChatId: string }
+export type ChatRequest = ChatRequestBase & (
+  | { type: 'chat.list_messages'; before?: string; through?: string; limit?: number }
+  | { type: 'chat.get_message'; messageId: string; publishKey?: string }
+  | { type: 'chat.get_message'; messageId?: string; publishKey: string }
+  | { type: 'chat.append_message'; message: Record<string, unknown> & { id: string }; publishKey?: string; attachmentDownloads?: ChatAttachmentDownload[] }
+  | { type: 'chat.update_message'; messageId: string; if?: Record<string, unknown>; patch: Record<string, unknown> }
+  | { type: 'chat.read_attachment'; attachmentId: string; uploadUrl: string; maxBytes: number }
+);
+interface ChatResultBase { protocolVersion: 3; requestId: string }
+export type ChatErrorCode = WorkspaceErrorCode | 'invalid_request' | 'conflict' | 'limit_exceeded';
+export type ChatResult = ChatResultBase & (
+  | { type: `${ChatRequest['type']}.result`; ok: false; errorCode: ChatErrorCode }
+  | { type: 'chat.list_messages.result'; ok: true; messages: ChatMessage[]; hasMoreMessages: boolean; latestSeq: number }
+  | { type: 'chat.get_message.result'; ok: true; message: ChatMessage | null }
+  | { type: 'chat.append_message.result'; ok: true; status: 'appended' | 'replay'; message: ChatMessage; seq: number }
+  | { type: 'chat.update_message.result'; ok: true; message: ChatMessage }
 );

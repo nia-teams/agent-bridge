@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, hasDownloadableAttachments, mergeTools, resolveThreadPrompt, acpToolActivity, THINKING_ACTIVITY,
+  ActivityLease, IdleSleepGuard, PublicationQueue, ThreadMapStore, findExecutable, FileChannel, mergeTools, resolveThreadPrompt, acpToolActivity, THINKING_ACTIVITY,
   type BridgeClient, type BridgeToolDefinition, type CardAction, type ThreadCancel, type ThreadMessage, type ToolCallResult,
 } from '@nia-teams/agent-bridge-core';
 import { AcpClient, AcpRpcError, isObject, type AcpMessage, type JsonObject } from './acp-client.js';
@@ -223,7 +223,7 @@ export class AgyHost {
     }
     if (!thread) { thread = { frame, queued: [], lifetime: new AbortController() }; this.threads.set(frame.agentThreadId, thread); }
     const sessionTools = frame.tools ?? thread.sessionTools;
-    if (thread.turn?.accepting && (sessionTools === thread.turn.sessionTools || isDeepStrictEqual(sessionTools ?? [], thread.turn.sessionTools ?? [])) && thread.session?.client.available && !thread.queued.length && !hasDownloadableAttachments(frame)) {
+    if (thread.turn?.accepting && (sessionTools === thread.turn.sessionTools || isDeepStrictEqual(sessionTools ?? [], thread.turn.sessionTools ?? [])) && thread.session?.client.available && !thread.queued.length && !this.files.hasAttachments(frame)) {
       thread.frame = frame; thread.sessionTools = sessionTools;
       this.prompt(thread, thread.turn, thread.session, frame, resolveThreadPrompt(frame));
       return;

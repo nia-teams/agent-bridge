@@ -1,5 +1,5 @@
 import { runConnectCli, connectDaemonArgs, findExecutable, formatError } from '@nia-teams/agent-bridge-core';
-import { maybeRespawnDaemon } from '@nia-teams/agent-bridge-core';
+import { chatStoreCliOptions, maybeRespawnDaemon } from '@nia-teams/agent-bridge-core';
 import { clientBranding } from './branding.js';
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
@@ -7,6 +7,7 @@ import { BridgeClient, defaultConfigDir, loadCredentials, runPairingCli } from '
 import { CodexHost } from './host.js';
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    ...chatStoreCliOptions,
     'group-link': { type: 'string' }, 'agent-name': { type: 'string' }, 'no-browser': { type: 'boolean' }, 'no-start': { type: 'boolean' },
     daemon: { type: 'boolean' }, 'log-file': { type: 'string' },
     'server-url': { type: 'string' }, 'config-dir': { type: 'string' }, name: { type: 'string' }, label: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, sandbox: { type: 'string' }, 'require-approval': { type: 'boolean' }, 'full-auto': { type: 'boolean' }, 'bypass-approvals': { type: 'boolean' }, 'codex-bin': { type: 'string' }, help: { type: 'boolean', short: 'h' },
@@ -14,7 +15,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (values['require-approval'] && (values['full-auto'] || values['bypass-approvals'])) throw new Error('--require-approval cannot be combined with --full-auto or --bypass-approvals');
   const fullAuto = !values['require-approval'];
   if (values.help || positionals.length === 0) {
-    console.log('nia-codex connect [--group-link <url-or-token>] [--agent-name <name>] [--server-url <origin>] [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start] [--cwd <dir>] [--require-approval] [--daemon] [--log-file <path>]\nnia-codex pair [--server-url <url>] [--config-dir <dir>] [--name <label>]\nnia-codex start [--daemon] [--log-file <path>] [--config-dir <dir>] [--cwd <dir>] [--model <model>] [--sandbox <read-only|workspace-write|danger-full-access>] [--require-approval] [--codex-bin <path>]\nnia-codex status [--config-dir <dir>]\nFull-auto is the default; --full-auto and --bypass-approvals are accepted for compatibility.'); return;
+    console.log('nia-codex connect [--group-link <url-or-token>] [--agent-name <name>] [--server-url <origin>] [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start] [--cwd <dir>] [--require-approval] [--daemon] [--log-file <path>]\nnia-codex pair [--server-url <url>] [--config-dir <dir>] [--name <label>]\nnia-codex start [--chat-store-dir <dir>] [--daemon] [--log-file <path>] [--config-dir <dir>] [--cwd <dir>] [--model <model>] [--sandbox <read-only|workspace-write|danger-full-access>] [--require-approval] [--codex-bin <path>]\nnia-codex status [--config-dir <dir>]\nFull-auto is the default; --full-auto and --bypass-approvals are accepted for compatibility.'); return;
   }
   if (positionals.length !== 1) throw new Error('Expected one command');
   const configDir = resolve(values['config-dir'] ?? defaultConfigDir('nia-teams-codex', 'NIA_CODEX_CONFIG_DIR'));
@@ -41,7 +42,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (await maybeRespawnDaemon(args, resolve(configDir, 'daemon.log'))) return;
   if (values.sandbox && !['read-only', 'workspace-write', 'danger-full-access'].includes(values.sandbox)) throw new Error('Invalid sandbox mode');
   const onError = (error: unknown) => console.error(formatError(error));
-  const bridge = new BridgeClient(await loadCredentials(configDir), { ...clientBranding, onError });
+  const bridge = new BridgeClient(await loadCredentials(configDir), { ...clientBranding, onError, chatStoreDir: values['chat-store-dir'] });
   const host = new CodexHost(bridge, { configDir, cwd: resolve(values.cwd ?? process.cwd()), model: values.model, sandbox: values.sandbox as 'read-only' | 'workspace-write' | 'danger-full-access' | undefined, fullAuto, codexBin: values['codex-bin'], onError });
   const stop = async () => { bridge.close(); await host.close(); };
   process.once('SIGINT', () => { void stop().catch(onError); }); process.once('SIGTERM', () => { void stop().catch(onError); });

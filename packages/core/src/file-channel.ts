@@ -1,26 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, createWriteStream } from 'node:fs';
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, open } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { Readable, Transform } from 'node:stream';
-import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
-import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
 import mime from 'mime';
 import { configDirectory } from './credentials.js';
 import { resolveThreadPrompt } from './format.js';
+import { ATTACHMENT_TIMEOUT_MS, downloadFile, inspect, privateDirectory, safeName, transferSignal } from './file-transfer.js';
 import { assertAllowedTransferUrl } from './http.js';
 import { liveOriginSupported, workspaceHandler } from './workspace.js';
 import type { BridgeClient } from './bridge-client.js';
 import type { BridgeToolDefinition, RpcMethod, ThreadAttachment, ThreadMessage } from './types.js';
 
-const MAX_ATTACHMENT_BYTES = 1024 ** 3;
-const MAX_FETCH_BYTES = 128 * 1024 ** 2;
-const HTTP_TIMEOUT_MS = 60_000;
-const ATTACHMENT_TIMEOUT_MS = 600_000;
 interface FileBridge {
   registerWorkspaceHandler?: BridgeClient['registerWorkspaceHandler'];
+  resolveStoredAttachment?: BridgeClient['resolveStoredAttachment'];
+  workspaceExcludes?: BridgeClient['workspaceExcludes'];
   credentials: { serverUrl: string };
   rpc(method: RpcMethod, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
@@ -32,35 +29,9 @@ function record(value: unknown): value is Record<string, unknown> {
 function byteCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
-function safeName(name: string): string {
-  if (!name || name === '.' || name === '..' || /[/\\\x00-\x1f\x7f]/u.test(name)) throw new Error('Unsafe file name');
-  const sanitized = name.replace(/[<>:"|?*]/gu, '_').replace(/[. ]+$/u, '');
-  if (!sanitized || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(sanitized) || Buffer.byteLength(sanitized) > 240) throw new Error('Unsafe file name');
-  return sanitized;
-}
 function identifier(value: string): string {
   if (!/^[a-z\d_-]{1,128}$/iu.test(value)) throw new Error('Invalid file staging identifier');
   return value;
-}
-async function inspect(path: string) {
-  try { return await lstat(path); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-}
-async function privateDirectory(base: string, ...parts: string[]): Promise<string> {
-  for (const part of parts) {
-    base = join(base, part);
-    try { await mkdir(base, { mode: 0o700 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-    const info = await lstat(base);
-    if (!info.isDirectory() || (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
-      throw new Error('File staging directory must be private and cannot be a symbolic link');
-    }
-  }
-  return base;
-}
-function transferSignal(timeout: number, signal?: AbortSignal): AbortSignal {
-  const deadline = AbortSignal.timeout(timeout);
-  return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 const ticketQuery = /[?&]ticket=[^&#]+/u;
 function attachmentUrl(attachment: ThreadAttachment): string | undefined {
@@ -109,7 +80,7 @@ export class FileChannel {
   constructor(private readonly bridge: FileBridge, private readonly configDir: string, private readonly cwd = process.cwd()) {
     if (liveOriginSupported && bridge.registerWorkspaceHandler) {
       const workspace = resolve(cwd);
-      this.unregisterWorkspace = bridge.registerWorkspaceHandler(workspaceHandler(workspace, bridge.credentials.serverUrl));
+      this.unregisterWorkspace = bridge.registerWorkspaceHandler(workspaceHandler(workspace, bridge.credentials.serverUrl, bridge.resolveStoredAttachment && bridge.workspaceExcludes?.bind(bridge)));
       console.error(`Live-origin file serving enabled (read-only) for ${JSON.stringify(workspace)}`);
     }
   }
@@ -123,44 +94,14 @@ export class FileChannel {
     return assertAllowedTransferUrl(input, this.bridge.credentials.serverUrl);
   }
 
-  private async download(url: URL, path: string, signal?: AbortSignal, expectedSize?: number): Promise<number> {
-    const maxBytes = expectedSize === undefined ? MAX_ATTACHMENT_BYTES : MAX_FETCH_BYTES;
-    const active = transferSignal(expectedSize === undefined ? ATTACHMENT_TIMEOUT_MS : HTTP_TIMEOUT_MS, signal);
-    if (expectedSize !== undefined && expectedSize > maxBytes) throw new Error('Download exceeds size limit');
-    const current = await inspect(path);
-    if (current && !current.isFile()) throw new Error('Download destination must be a regular file');
-    let response: Response;
-    try { response = await fetch(url, { redirect: 'error', signal: active }); }
-    catch { throw new Error('HTTP file download failed'); }
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new Error(`HTTP file download failed (${response.status})`);
-    }
-    const length = response.headers.get('content-length');
-    if (length !== null && Number(length) > maxBytes) {
-      await response.body.cancel();
-      throw new Error('Download exceeds size limit');
-    }
-    const temporary = join(dirname(path), `.nia-${randomUUID()}.tmp`);
-    let size = 0;
-    const limit = new Transform({ transform(chunk: Buffer, _encoding, done) {
-      size += chunk.length;
-      if (size > maxBytes) return done(new Error('Download exceeds size limit'));
-      if (expectedSize !== undefined && size > expectedSize) return done(new Error('Downloaded file size does not match the ticket'));
-      done(null, chunk);
-    } });
-    try {
-      await pipeline(Readable.fromWeb(response.body as NodeReadableStream), limit, createWriteStream(temporary, { mode: 0o600, flags: 'wx' }), { signal: active });
-      if (expectedSize !== undefined && size !== expectedSize) throw new Error('Downloaded file size does not match the ticket');
-      active.throwIfAborted();
-      await rename(temporary, path);
-      return size;
-    } finally { await rm(temporary, { force: true }); }
+  hasAttachments(frame: ThreadMessage): boolean {
+    return hasDownloadableAttachments(frame) || (this.bridge.resolveStoredAttachment !== undefined
+      && frame.messages.some(message => message.attachments?.some(attachment => attachment.attachmentId)));
   }
 
   async batchPrompt(frames: readonly ThreadMessage[], signal?: AbortSignal): Promise<string> {
     const prompts: string[] = [];
-    for (const frame of frames) prompts.push(hasDownloadableAttachments(frame) ? await this.prompt(frame, signal) : resolveThreadPrompt(frame));
+    for (const frame of frames) prompts.push(this.hasAttachments(frame) ? await this.prompt(frame, signal) : resolveThreadPrompt(frame));
     signal?.throwIfAborted();
     return prompts.join('\n\n');
   }
@@ -172,19 +113,26 @@ export class FileChannel {
       for (const attachment of message.attachments ?? []) {
         signal?.throwIfAborted();
         const input = attachmentUrl(attachment);
-        if (!input) continue;
+        const stored = attachment.attachmentId && this.bridge.resolveStoredAttachment
+          ? await this.bridge.resolveStoredAttachment(frame.groupChatId, attachment.attachmentId, attachment.name) : undefined;
+        signal?.throwIfAborted();
+        if (!input && !stored) continue;
         for (const url of [attachment.downloadUrl, attachment.url && ticketQuery.test(attachment.url) ? attachment.url : undefined]) {
           if (url && prompt.includes(url)) prompt = prompt.replaceAll(url, '[attachment link]');
         }
         const label = `Attachment ${JSON.stringify(attachment.name)} [message ${JSON.stringify(message.id)}] (${attachment.mimeType}, ${attachment.size} bytes)`;
+        if (stored) {
+          details.push(`${label}\nLocal path: ${stored}`);
+          continue;
+        }
         try {
           const name = safeName(attachment.name);
-          const url = this.url(input);
+          const url = this.url(input!);
           const key = createHash('sha256').update(JSON.stringify([url.href, attachment.name])).digest('hex');
           const path = join(await this.sessionDirectory(frame.sessionId, 'attachments', key), name);
           const existing = await inspect(path);
           if (!existing || !existing.isFile() || (process.getuid && (existing.uid !== process.getuid() || (existing.mode & 0o077) !== 0))) {
-            await this.download(url, path, signal);
+            await downloadFile(url, path, signal);
           }
           details.push(`${label}\nLocal path: ${path}`);
         } catch {
@@ -288,7 +236,7 @@ export class FileChannel {
         if (!parts.length || /[/\\]$/u.test(explicit)) throw new Error('Invalid file destination');
         path = join(await this.sessionDirectory(sessionId, ...parts.slice(0, -1)), parts.at(-1)!);
       }
-      const size = await this.download(this.url(payload.downloadUrl), path, signal, payload.size);
+      const size = await downloadFile(this.url(payload.downloadUrl), path, signal, payload.size);
       return { content: `Fetched ${payload.sourcePath} from team ${team} to ${path} (${size} bytes). Use your local read tool on this path.` };
     } catch (error) {
       signal?.throwIfAborted();

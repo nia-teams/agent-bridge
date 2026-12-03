@@ -1,16 +1,17 @@
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { defaultConfigDir, connectDaemonArgs, loadCredentials, maybeRespawnDaemon, runConnectCli, runPairingCli, runSessionDaemon } from '@nia-teams/agent-bridge-core';
+import { chatStoreCliOptions, defaultConfigDir, connectDaemonArgs, loadCredentials, maybeRespawnDaemon, runConnectCli, runPairingCli, runSessionDaemon } from '@nia-teams/agent-bridge-core';
 import { PI_BRANDING } from './branding.js';
 import { createPiRunner, resolvePiBinary, validatePiOptions } from './runner.js';
 
 const usage = `nia-pi status [--config-dir <dir>]
 nia-pi pair [--name <label>] [--server-url <url>] [--config-dir <dir>]
 nia-pi connect [--group-link <url-or-token>] [--agent-name <name>] [--server-url <origin>] [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start] [start options]
-nia-pi start [--cwd <dir>] [--daemon] [--log-file <path>] [--config-dir <dir>] [--model <model>] [--provider <provider>] [--thinking <level>] [--pi-bin <path>]`;
+nia-pi start [--chat-store-dir <dir>] [--cwd <dir>] [--daemon] [--log-file <path>] [--config-dir <dir>] [--model <model>] [--provider <provider>] [--thinking <level>] [--pi-bin <path>]`;
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    ...chatStoreCliOptions,
     help: { type: 'boolean', short: 'h' }, 'config-dir': { type: 'string' }, 'server-url': { type: 'string' }, name: { type: 'string' },
     'group-link': { type: 'string' }, label: { type: 'string' }, 'agent-name': { type: 'string' }, 'no-browser': { type: 'boolean' }, 'no-start': { type: 'boolean' },
     cwd: { type: 'string' }, daemon: { type: 'boolean' }, 'log-file': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, thinking: { type: 'string' }, 'pi-bin': { type: 'string' },
@@ -39,7 +40,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     case 'start':
       runtime.piBin = await resolvePiBinary(runtime.piBin);
       if (await maybeRespawnDaemon(args, log)) return;
-      await runSessionDaemon(createPiRunner(runtime), { ...PI_BRANDING, configDir, cwd: runtime.cwd, runtime: 'Pi', approvalTool: 'pi.approval' });
+      await runSessionDaemon(createPiRunner(runtime), { ...PI_BRANDING, chatStoreDir: values['chat-store-dir'], configDir, cwd: runtime.cwd, runtime: 'Pi', approvalTool: 'pi.approval' });
       return;
     default: throw new Error('Unknown command: use status, pair, connect, or start');
   }

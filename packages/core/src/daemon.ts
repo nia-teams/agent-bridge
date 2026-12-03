@@ -43,11 +43,11 @@ export function runSessionDaemon(runner: TurnRunner, options: SessionHostOptions
 }
 
 export async function runBridgeDaemon(
-  options: Pick<SessionHostOptions, 'configDir' | 'onError' | 'clientName' | 'avatar'>,
+  options: Pick<SessionHostOptions, 'configDir' | 'onError' | 'clientName' | 'avatar' | 'chatStoreDir'>,
   createHost: (bridge: BridgeClient, onError: (error: Error) => void) => { start(): Promise<void>; close(): Promise<void> },
 ): Promise<void> {
   const onError = options.onError ?? ((error: Error) => console.error(`[${new Date().toISOString()}] ${formatError(error)}`));
-  const bridge = new BridgeClient(await loadCredentials(options.configDir), { onError, clientName: options.clientName, avatar: options.avatar });
+  const bridge = new BridgeClient(await loadCredentials(options.configDir), { onError, clientName: options.clientName, avatar: options.avatar, chatStoreDir: options.chatStoreDir });
   const path = join(await configDirectory(options.configDir, false), pidFilename);
   const identity = await processIdentity(process.pid);
   if (!identity) throw new Error('Cannot register daemon process identity');

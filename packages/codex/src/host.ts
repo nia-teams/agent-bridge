@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, hasDownloadableAttachments, mergeTools, resolveThreadPrompt, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeClient, type BridgeToolDefinition, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
+import { ActivityLease, IdleSleepGuard, PublicationQueue, FileChannel, mergeTools, resolveThreadPrompt, formatCurrentToolActivity, THINKING_ACTIVITY, type BridgeClient, type BridgeToolDefinition, type ThreadMessage, type CardAction, type ThreadCancel, type ActivityState } from '@nia-teams/agent-bridge-core';
 import { AppServer, type JsonObject, type ServerMessage } from './app-server.js';
 import { ThreadStore } from './threads.js';
 
@@ -115,7 +115,7 @@ export class CodexHost {
       thread.sessionTools = frame.tools ?? thread.sessionTools;
       if (thread.turn) {
         try {
-          if (!thread.turn.id || thread.turn.finishing || thread.queued.length || hasDownloadableAttachments(frame)) throw new Error('Turn cannot accept steering');
+          if (!thread.turn.id || thread.turn.finishing || thread.queued.length || this.files.hasAttachments(frame)) throw new Error('Turn cannot accept steering');
           const contract = this.bridge.getContract();
           if (contract && !isDeepStrictEqual(thread.turn.tools, mergeTools(contract.tools, thread.sessionTools))) throw new Error('Turn tool definitions changed');
           // An interrupted request may have reached Codex before its reply was lost.

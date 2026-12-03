@@ -2,19 +2,20 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { createWorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import type { ExpectedHumanActionContext, WorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
+import { ChatStore, isChatRequestType } from './chat-store.js';
 import { acquireLease } from './pairing.js';
 import { diagnosticText } from './errors.js';
 import { fileChannelTool } from './file-channel.js';
 import { stableExternalAgentThreadId } from './crypto.js';
 import { MAX_FRAME_BYTES, rpcRequest } from './rpc-frame.js';
-import type { BridgeContract, BridgeToolDefinition, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult } from './types.js';
+import type { BridgeContract, BridgeToolDefinition, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult, ChatRequest, ChatResult } from './types.js';
 import type { WorkspaceHandler } from './workspace.js';
 
 type Handler<T> = (frame: T) => void | Promise<void>;
 interface WorkspaceRegistration { handler: WorkspaceHandler; controller: AbortController }
 interface PendingRpc { resolve: (result: Record<string, unknown>) => void; reject: (error: Error) => void }
 export interface BridgeClientOptions {
-  clientName?: string; avatar?: string;
+  clientName?: string; avatar?: string; chatStoreDir?: string;
   heartbeatMs?: number; idleTimeoutMs?: number; reconnectBaseMs?: number; reconnectMaxMs?: number;
   rpcTimeoutMs?: number; dedupLimit?: number; onError?: (error: Error) => void;
 }
@@ -26,7 +27,7 @@ function validTools(value: unknown): value is BridgeToolDefinition[] {
   return Array.isArray(value) && value.every(t => record(t) && typeof t.name === 'string' && t.name.trim().length > 0
     && typeof t.description === 'string' && record(t.inputSchema) && (t.deferLoading === undefined || typeof t.deferLoading === 'boolean'));
 }
-function validPush(value: Record<string, unknown>, teamId: string): value is Record<string, unknown> & PushFrame {
+function validPush(value: Record<string, unknown>, teamId: string, localAttachments: boolean): value is Record<string, unknown> & PushFrame {
   if (value.protocolVersion !== 3 || typeof value.deliveryId !== 'string' || !value.deliveryId || typeof value.sessionId !== 'string' || !/^[a-f\d]{24}$/i.test(value.sessionId)
     || typeof value.groupChatId !== 'string' || !/^[a-f\d]{24}$/i.test(value.groupChatId)
     || value.agentThreadId !== stableExternalAgentThreadId(value.groupChatId, teamId)) return false;
@@ -37,7 +38,7 @@ function validPush(value: Record<string, unknown>, teamId: string): value is Rec
       && Array.isArray(value.groupChat.members) && value.groupChat.members.every(m => record(m) && typeof m.name === 'string' && typeof m.id === 'string')
       && (value.invokedBy === undefined || (record(value.invokedBy) && typeof value.invokedBy.userName === 'string' && (value.invokedBy.userId === undefined || typeof value.invokedBy.userId === 'string')))
       && Array.isArray(value.messages) && value.messages.every(m => record(m) && typeof m.id === 'string' && typeof m.content === 'string' && typeof m.authorName === 'string' && typeof m.createdAt === 'string'
-        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string') && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
+        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string' || (localAttachments && typeof a.attachmentId === 'string')) && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
     case 'card.action': return typeof value.cardId === 'string' && value.cardId.startsWith(`agent_bridge:${teamId}:`)
       && ['approved', 'canceled'].includes(String(value.decision)) && record(value.clickedBy) && typeof value.clickedBy.userId === 'string' && typeof value.clickedBy.name === 'string'
       && (value._meta === undefined || record(value._meta));
@@ -58,6 +59,8 @@ export class BridgeClient {
   isReady(): boolean { return this.ready && this.socket?.readyState === WebSocket.OPEN; }
   private socket?: WebSocket;
   private workspace?: WorkspaceRegistration;
+  private readonly chatStore?: ChatStore;
+  readonly resolveStoredAttachment?: ChatStore['localAttachment'];
   private verifier?: WorkloadOidcVerifier;
   private readonly lifetime = new AbortController();
   private connecting?: Promise<void>;
@@ -76,6 +79,12 @@ export class BridgeClient {
   private readonly closed: Promise<Error | undefined>;
   private resolveClosed!: (error?: Error) => void;
   constructor(readonly credentials: Credentials, private readonly options: BridgeClientOptions = {}) {
+    const chatStoreDir = options.chatStoreDir ?? process.env.NIA_CHAT_STORE_DIR;
+    if (options.chatStoreDir !== undefined && !options.chatStoreDir.trim()) throw new Error('--chat-store-dir requires a path');
+    if (chatStoreDir?.trim()) {
+      this.chatStore = new ChatStore(chatStoreDir, credentials.serverUrl);
+      this.resolveStoredAttachment = this.chatStore.localAttachment.bind(this.chatStore);
+    }
     this.closed = new Promise(resolve => { this.resolveClosed = resolve; });
   }
   /** Resolves only on terminal shutdown, never on a reconnectable disconnect. */
@@ -93,6 +102,9 @@ export class BridgeClient {
       workspace.controller.abort();
       if (this.workspace === workspace) this.workspace = undefined;
     };
+  }
+  workspaceExcludes(target: string): Promise<boolean> {
+    return this.chatStore?.excludesWorkspaceTarget(target) ?? Promise.resolve(false);
   }
   private report(error: unknown): void {
     try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); } catch { /* Diagnostics must not break delivery. */ }
@@ -117,6 +129,7 @@ export class BridgeClient {
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; void this.start().catch(() => {}); }, base * (0.75 + Math.random() * 0.5));
   }
   private async connect(): Promise<void> {
+    if (this.chatStore) { await this.chatStore.initialize(); this.lifetime.signal.throwIfAborted(); }
     const lease = await acquireLease(this.credentials, this.lifetime.signal, this.options);
     this.lifetime.signal.throwIfAborted();
     const socket = new WebSocket(lease.gatewayUrl, { maxPayload: MAX_FRAME_BYTES, handshakeTimeout: 15_000, followRedirects: false });
@@ -131,8 +144,9 @@ export class BridgeClient {
       this.lifetime.signal.addEventListener('abort', stop, { once: true });
       socket.on('open', () => {
         workspace = this.workspace;
+        const capabilities = [...(workspace ? ['live-origin'] : []), ...(this.chatStore ? ['external-chat-storage'] : [])];
         try { this.send({ type: 'hello', protocolVersion: 3, teamId: this.credentials.teamId, lease: lease.lease, hostLabel: this.credentials.hostLabel,
-          ...(workspace ? { capabilities: ['live-origin'] } : {}) }); }
+          ...(capabilities.length ? { capabilities } : {}) }); }
         catch (error) { reject(error); socket.terminate(); }
       });
       socket.on('message', (data, binary) => {
@@ -168,6 +182,10 @@ export class BridgeClient {
         }
         if (value.type === 'workspace.stat' || value.type === 'workspace.read') {
           void this.receiveWorkspace(value, socket, connection.signal, workspace).catch(error => this.report(error));
+          return;
+        }
+        if (this.chatStore && isChatRequestType(value.type)) {
+          void this.receiveChat(value, socket, connection.signal, this.chatStore).catch(error => this.report(error));
           return;
         }
         void this.receive(value, socket).catch(error => this.report(error));
@@ -223,6 +241,20 @@ export class BridgeClient {
     }
     if (result && this.socket === socket && this.isReady()) this.send(result);
   }
+  private async receiveChat(value: Record<string, unknown>, socket: WebSocket, signal: AbortSignal, store: ChatStore): Promise<void> {
+    if (typeof value.requestId !== 'string' || !value.requestId || value.requestId.length > 128) {
+      socket.close(4400, 'invalid chat request'); return;
+    }
+    const result = await store.handle(value, signal);
+    if (!result || this.socket !== socket || !this.isReady()) return;
+    try { this.send(result); }
+    catch (error) {
+      if (!(error instanceof BridgeRpcError) || error.code !== 'invalid_request') throw error;
+      const type = `${value.type as ChatRequest['type']}.result` as const;
+      const failure: ChatResult = { type, protocolVersion: 3, requestId: value.requestId, ok: false, errorCode: 'limit_exceeded' };
+      this.send(failure);
+    }
+  }
   private async receive(value: Record<string, unknown>, socket: WebSocket): Promise<void> {
     if (value.type === 'heartbeat') return;
     if (value.type === 'rpc.response') {
@@ -237,7 +269,7 @@ export class BridgeClient {
       }
       return;
     }
-    if (!validPush(value, this.credentials.teamId)) { socket.close(4400, 'invalid push'); return; }
+    if (!validPush(value, this.credentials.teamId, this.chatStore !== undefined)) { socket.close(4400, 'invalid push'); return; }
     const frame = value;
     const key = `${frame.sessionId}:${frame.deliveryId}`;
     if (!this.delivered.has(key)) {

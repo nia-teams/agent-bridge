@@ -7,7 +7,7 @@ import type { WorkspaceErrorCode, WorkspaceRequest, WorkspaceResult } from './ty
 
 export type WorkspaceHandler = (request: WorkspaceRequest, signal: AbortSignal) => Promise<WorkspaceResult | undefined>;
 export const liveOriginSupported = process.platform === 'linux' || process.platform === 'darwin';
-const DEADLINE_MS = 28_000;
+export const ORIGIN_DEADLINE_MS = 28_000;
 const MAX_ACTIVE = 8;
 const MAX_WAITING = 32;
 // Darwin opens the canonical path without following symlinks in any component.
@@ -20,9 +20,9 @@ export function openWorkspaceFlags(platform: NodeJS.Platform = process.platform)
     | (platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : constants.O_NOFOLLOW);
 }
 type ErrorCode = WorkspaceErrorCode | 'limit_exceeded';
-class WorkspaceError extends Error { constructor(readonly code: ErrorCode) { super(code); } }
+export class WorkspaceError extends Error { constructor(readonly code: ErrorCode) { super(code); } }
 
-function failure(error: unknown): ErrorCode {
+export function originFailure(error: unknown): ErrorCode {
   if (error instanceof WorkspaceError) return error.code;
   switch ((error as NodeJS.ErrnoException | undefined)?.code) {
     case 'ENOTDIR': case 'ENOENT': return 'not_found';
@@ -151,7 +151,7 @@ async function upload(file: FileHandle, url: URL, size: number, mtimeMs: number,
 }
 
 /** Let the wire reply on time even if a native filesystem operation is still draining. */
-async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
   let abort!: () => void;
   const aborted = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason);
@@ -162,7 +162,7 @@ async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> 
 }
 
 /** Bound the active jobs and backlog; do not release an active job until its cleanup completes. */
-function limiter() {
+export function originLimiter() {
   type Waiter = (acquire: boolean) => boolean;
   let active = 0;
   const pending = new Set<Waiter>();
@@ -194,8 +194,15 @@ function limiter() {
   };
 }
 
-export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandler {
-  const stat = limiter(), read = limiter();
+export async function streamOriginFile(file: FileHandle, url: URL, maxBytes: number, signal: AbortSignal, closeEarly: () => void): Promise<void> {
+  const info = await file.stat();
+  if (!info.isFile()) throw new WorkspaceError('forbidden');
+  if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > maxBytes) throw new WorkspaceError('limit_exceeded');
+  await upload(file, url, info.size, info.mtimeMs, signal, closeEarly);
+}
+
+export function workspaceHandler(cwd: string, serverUrl: string, exclude?: (target: string) => Promise<boolean>): WorkspaceHandler {
+  const stat = originLimiter(), read = originLimiter();
   // Pin the canonical root at registration; replacing cwd with a symlink cannot move the boundary.
   const rootPath = workspaceRoot(cwd).catch(() => undefined);
   return async (request, connectionSignal) => {
@@ -203,7 +210,7 @@ export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandl
     const base = { protocolVersion: 3 as const, requestId };
     try {
       const parts = validatePath(request.path);
-      const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(DEADLINE_MS)]);
+      const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(ORIGIN_DEADLINE_MS)]);
       const task = (type === 'workspace.stat' ? stat : read)<WorkspaceResult | undefined>(async () => {
         let url: URL | undefined;
         if (type === 'workspace.read') {
@@ -213,6 +220,7 @@ export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandl
         const root = await rootPath;
         if (root === undefined || await workspaceRoot(root) !== root) throw new WorkspaceError('unavailable');
         const target = await workspaceTarget(root, cwd, parts, signal);
+        if (await exclude?.(target)) throw new WorkspaceError('forbidden');
         // Avoid opening an observed device, socket or pipe. Recheck the opened descriptor below.
         const candidate = await lstat(target);
         if (!candidate.isFile() && !candidate.isDirectory()) throw new WorkspaceError('forbidden');
@@ -224,16 +232,14 @@ export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandl
         signal.addEventListener('abort', closeEarly, { once: true });
         try {
           signal.throwIfAborted();
-          const info = await file.stat();
-          const isFile = info.isFile();
-          if (!isFile && !info.isDirectory()) throw new WorkspaceError('forbidden');
-          signal.throwIfAborted();
           if (type === 'workspace.stat') {
+            const info = await file.stat();
+            const isFile = info.isFile();
+            if (!isFile && !info.isDirectory()) throw new WorkspaceError('forbidden');
+            signal.throwIfAborted();
             return { ...base, type: 'workspace.stat.result', ok: true, isFile, size: isFile ? info.size : 0, modifiedAt: Math.trunc(info.mtimeMs) };
           }
-          if (!isFile) throw new WorkspaceError('forbidden');
-          if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > request.maxBytes) throw new WorkspaceError('limit_exceeded');
-          await upload(file, url!, info.size, info.mtimeMs, signal, closeEarly);
+          await streamOriginFile(file, url!, request.maxBytes, signal, closeEarly);
         } finally {
           signal.removeEventListener('abort', closeEarly);
           await close();
@@ -241,7 +247,7 @@ export function workspaceHandler(cwd: string, serverUrl: string): WorkspaceHandl
       }, signal);
       return await untilAbort(task, signal);
     } catch (error) {
-      const errorCode = failure(error);
+      const errorCode = originFailure(error);
       return type === 'workspace.stat'
         ? { ...base, type: 'workspace.stat.result', ok: false, errorCode: errorCode === 'limit_exceeded' ? 'unavailable' : errorCode }
         : { ...base, type: 'workspace.read.result', ok: false, errorCode };
