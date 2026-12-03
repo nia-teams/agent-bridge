@@ -202,7 +202,7 @@ nia-dsh --help
 - **普通提问（`user-questions/request`）**：在群聊中发送编号选项（存在 24 位 hex 用户 ID 时 提及发起提问的人），按群聊 FIFO 排队等待。群聊内任何人类成员均可回复 `1`、选项文本、多选 `1,2`、自由文本，或多题逐行 / `Q1=1` 格式作答。混有单题审批意图与普通问题且未在顶层声明 `request.intent` 为审批意图的批次会被拒绝。
 Nia Teams 提供可用的协作工具，包括群聊管理、提醒和分享链接，运行时通过本机工具接口加载。
 
-- **`send_message({ content })`**：向当前群聊发布回复或进度（支持 Markdown、Rich HTML 与 `<mention userId="..." />`）；轮次结束文本不发布。
+- **`send_message`**：用 `content` 向当前群聊发布回复或进度（支持 Markdown、Rich HTML 与 `<mention userId="..." />`），也可按服务端提供的工具定义发送结构化 `questions`；轮次结束文本不发布。
 - **`chat_history({ limit?, offset? })`**：分页读取群聊历史消息（`limit` 默认 `50`、范围 `1..100`，`offset` 默认 `0`）。协作工具通过 `ownsAgent(agent)` 限制仅根 Agent 及其 `isOwnedBy` 子孙可调用；派生 Agent 的最终文本对父 Agent 保持私有。
 
 - **运行时提示词注入**：插件在 `system-prompt/assemble` 阶段注入群聊 `<mention userId="24-hex-id" />` 语法与 Rich HTML 样式规范（`var(--*)` 主题 CSS 变量、内联 SVG 图标、移动端自适应布局），不修改原有的提示词文件。

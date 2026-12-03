@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PublicationQueue } from '../dist/publications.js';
+import { BridgeRpcError } from '../dist/bridge-client.js';
 import { ActivityLease } from '../dist/activity.js';
 import { sessionId, until } from './helpers.mjs';
 function stubBridge() {
@@ -12,8 +13,73 @@ function stubBridge() {
   };
 }
 function publication(toolCallId, extra = {}) {
-  return { niaSessionId: sessionId, toolCallId, content: toolCallId, activityAfter: { state: 'idle' }, shouldSyncActivity: () => true, ...extra };
+  return { niaSessionId: sessionId, toolCallId, arguments: { content: toolCallId }, activityAfter: { state: 'idle' }, shouldSyncActivity: () => true, ...extra };
 }
+
+test('queue snapshots complete send arguments for retries and compares the serialized payload for key reuse', async t => {
+  const bridge = stubBridge();
+  const queue = new PublicationQueue(bridge, { retryMs: 60_000 });
+  t.after(() => queue.close());
+  const args = { content: 'Choose a color', questions: [{ question: 'Which?', options: ['Blue'] }], extension: { flag: true } };
+  const expected = structuredClone(args);
+  const first = queue.enqueue(publication('combined', { arguments: args }));
+  await queue.flush();
+  args.questions[0].options.push('Red');
+  args.extension.flag = false;
+  assert.equal(queue.enqueue(publication('combined', { arguments: structuredClone(expected) })), first);
+  assert.throws(() => queue.enqueue(publication('combined', { arguments: { ...expected, questions: args.questions } })), /key reused with different arguments/);
+  assert.throws(() => queue.enqueue(publication('combined', { arguments: { ...expected, extension: args.extension } })), /key reused with different arguments/);
+  bridge.ready(); await first;
+  const only = { questions: [{ question: 'One more?' }] };
+  const second = queue.enqueue(publication('question', { arguments: only }));
+  const idle = queue.enqueue(publication('idle', { arguments: undefined, activityAfter: { state: 'idle', deliveryId: 'done' } }));
+  await Promise.all([second, idle]);
+  assert.deepEqual(bridge.calls.filter(call => call.method === 'tool.call').map(call => call.params.arguments), [expected, expected, only]);
+  assert.deepEqual(bridge.calls.at(-1), { method: 'thread.activity', params: { sessionId, state: 'idle', deliveryId: 'done' } });
+});
+
+const isInvalidRequest = error => error instanceof BridgeRpcError && error.code === 'invalid_request' && error.retryable === false;
+
+test('queue rejects invalid and non-serializable arguments before admission or activity sync', async t => {
+  const bridge = stubBridge(); bridge.online = true;
+  const queue = new PublicationQueue(bridge, { maxItems: 1 });
+  t.after(() => queue.close());
+  const cycle = {}; cycle.self = cycle;
+  for (const args of [null, [], 'text', new Date(0), cycle, { value: 1n }, { toJSON: () => undefined }, { toJSON: () => [] }]) {
+    assert.throws(() => queue.enqueue(publication('guard', { arguments: args })), isInvalidRequest);
+  }
+  assert.deepEqual(bridge.calls, []);
+  await queue.enqueue(publication('guard', { arguments: Object.assign(Object.create(null), { content: 'valid' }) }));
+  assert.deepEqual(bridge.calls.map(call => call.method), ['tool.call', 'thread.activity']);
+  assert.deepEqual(bridge.calls[0].params.arguments, { content: 'valid' });
+});
+
+test('legacy content normalizes to the same payload as arguments and cannot be combined with it', async t => {
+  const bridge = stubBridge();
+  const queue = new PublicationQueue(bridge, { retryMs: 60_000 });
+  t.after(() => queue.close());
+  const content = 'From an existing adapter';
+  assert.throws(() => queue.enqueue(publication('legacy', { content })), isInvalidRequest);
+  const legacy = queue.enqueue(publication('legacy', { arguments: undefined, content }));
+  assert.equal(queue.enqueue(publication('legacy', { arguments: { content } })), legacy);
+  bridge.ready(); await legacy;
+  await queue.enqueue(publication('legacy-idle', { arguments: undefined, content: '' }));
+  assert.deepEqual(bridge.calls.filter(call => call.method === 'tool.call').map(call => call.params.arguments), [{ content }, { content }]);
+  assert.equal(bridge.calls.at(-1).method, 'thread.activity');
+});
+
+test('the full UTF-8 send_message frame can reach exactly 512 KiB', async t => {
+  const bridge = stubBridge(); bridge.online = true;
+  const queue = new PublicationQueue(bridge);
+  t.after(() => queue.close());
+  const args = { questions: [{ question: '选'.repeat(170_000) }] };
+  const frame = { type: 'rpc.request', protocolVersion: 3, requestId: '00000000-0000-0000-0000-000000000000', method: 'tool.call',
+    params: { sessionId, toolCallId: 'boundary', name: 'send_message', arguments: args } };
+  args.questions[0].question += 'x'.repeat(512 * 1024 - Buffer.byteLength(JSON.stringify(frame)));
+  await queue.enqueue(publication('boundary', { arguments: args }));
+  args.questions[0].question += 'x';
+  assert.throws(() => queue.enqueue(publication('boundary', { arguments: args })), error => error.retryable === false);
+});
 
 test('bounded queue rejects overflow without evicting accepted items and disposal releases entries/listeners', async () => {
   const bridge = stubBridge(); const queue = new PublicationQueue(bridge, { maxItems: 1, retryMs: 60_000 });
@@ -72,8 +138,8 @@ test('queue enforces aggregate byte and frame bounds before admission without dr
   const bridge = stubBridge(); const queue = new PublicationQueue(bridge, { maxBytes: 512, retryMs: 60_000 });
   try {
     const pending = queue.enqueue(publication('kept'));
-    assert.throws(() => queue.enqueue(publication('too-many-bytes', { content: 'x'.repeat(512) })), /queue is full/);
-    assert.throws(() => queue.enqueue(publication('oversize', { content: 'x'.repeat(512 * 1024) })), error => error.retryable === false);
+    assert.throws(() => queue.enqueue(publication('too-many-bytes', { arguments: { questions: [{ question: '选'.repeat(170) }] } })), /queue is full/);
+    assert.throws(() => queue.enqueue(publication('oversize', { arguments: { extension: '选'.repeat(180_000) } })), error => error.retryable === false);
     bridge.ready(); await pending;
     assert.equal(bridge.calls.filter(call => (call.method === 'tool.call' && call.params.name === 'send_message') && call.params.toolCallId !== 'kept').length, 0);
   } finally { queue.close(); }

@@ -6,6 +6,7 @@ import { acquireLease } from './pairing.js';
 import { diagnosticText } from './errors.js';
 import { fileChannelTool } from './file-channel.js';
 import { stableExternalAgentThreadId } from './crypto.js';
+import { MAX_FRAME_BYTES, rpcRequest } from './rpc-frame.js';
 import type { BridgeContract, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult } from './types.js';
 import type { WorkspaceHandler } from './workspace.js';
 
@@ -113,7 +114,7 @@ export class BridgeClient {
   private async connect(): Promise<void> {
     const lease = await acquireLease(this.credentials, this.lifetime.signal, this.options);
     this.lifetime.signal.throwIfAborted();
-    const socket = new WebSocket(lease.gatewayUrl, { maxPayload: 512 * 1024, handshakeTimeout: 15_000, followRedirects: false });
+    const socket = new WebSocket(lease.gatewayUrl, { maxPayload: MAX_FRAME_BYTES, handshakeTimeout: 15_000, followRedirects: false });
     this.socket = socket;
     await new Promise<void>((resolve, reject) => {
       let established = false, idleTimeout = false;
@@ -200,7 +201,7 @@ export class BridgeClient {
   private send(frame: unknown): void {
     if (this.socket?.readyState !== WebSocket.OPEN) throw new Error('Agent Bridge is not connected');
     const text = JSON.stringify(frame);
-    if (Buffer.byteLength(text) > 512 * 1024) throw new BridgeRpcError('invalid_request', 'Agent Bridge frame exceeds 512 KB', false);
+    if (Buffer.byteLength(text) > MAX_FRAME_BYTES) throw new BridgeRpcError('invalid_request', 'Agent Bridge frame exceeds 512 KB', false);
     this.socket.send(text);
   }
   private async receiveWorkspace(value: Record<string, unknown>, socket: WebSocket, signal: AbortSignal, workspace?: WorkspaceRegistration): Promise<void> {
@@ -288,7 +289,7 @@ export class BridgeClient {
       const timer = setTimeout(() => finish(new Error('Agent Bridge RPC timeout')), this.options.rpcTimeoutMs ?? 30_000);
       this.pending.set(requestId, { resolve: result => finish(undefined, result), reject: error => finish(error) });
       signal?.addEventListener('abort', aborted, { once: true });
-      try { this.send({ type: 'rpc.request', protocolVersion: 3, requestId, method, params }); }
+      try { this.send(rpcRequest(requestId, method, params)); }
       catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
     });
   }

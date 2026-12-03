@@ -94,8 +94,7 @@ export class NiaTeamsHost {
               if (!(this.bridge.getContract()?.tools ?? tools).some(t => t.name === kind)) throw new Error('Unknown collaboration tool');
               const input = args as Record<string, unknown>;
               if (kind === 'send_message') {
-                if (typeof input.content !== 'string' || !input.content.trim()) throw new Error('content must not be empty');
-                await this.sendMessage(thread, input.content, exec.callId, exec.signal);
+                await this.sendMessage(thread, input, exec.callId, exec.signal);
                 const output = this.outputs.get(exec.agent!.id);
                 if (output) output.toolSent = true;
                 return '消息已发布到聊天';
@@ -263,7 +262,7 @@ export class NiaTeamsHost {
       if (reply) {
         const parsed = parseQuestionReply(pending.request.questions, reply.content);
         if (parsed) { pending.resolve(parsed); return; }
-        await this.sendMessage(thread, 'Please answer each question on a separate line (for example Q1=1).', `question-retry:${frame.deliveryId}`);
+        await this.sendMessage(thread, { content: 'Please answer each question on a separate line (for example Q1=1).' }, `question-retry:${frame.deliveryId}`);
         return;
       }
       // Non-human pushes cannot answer the human question or enqueue a duplicate followup.
@@ -306,13 +305,13 @@ export class NiaTeamsHost {
     if (value.state !== 'idle') return this.lease.report(thread.frame.agentThreadId, thread.frame.sessionId, value.state, { label: value.label, signal: this.signal(thread) });
     return this.bridge.rpc('thread.activity', { sessionId: thread.frame.sessionId, ...value });
   }
-  private async sendMessage(thread: Thread, content: string, toolCallId: string, signal?: AbortSignal) {
+  private async sendMessage(thread: Thread, args: Record<string, unknown>, toolCallId: string, signal?: AbortSignal) {
     const niaSessionId = thread.frame.sessionId;
     const publicationSignal = this.signal(thread, signal);
     const fallback = { state: 'executing' as const, label: THINKING_ACTIVITY };
     if (thread.activity.state === 'idle') this.setActivity(thread, fallback);
     const activityAfter = this.lease.afterPublication(thread.frame.agentThreadId, niaSessionId, fallback, this.signal(thread));
-    await this.publications.enqueue({ niaSessionId, toolCallId, content, activityAfter,
+    await this.publications.enqueue({ niaSessionId, toolCallId, arguments: args, activityAfter,
       shouldSyncActivity: () => !publicationSignal.aborted && thread.frame.sessionId === niaSessionId && thread.activity.state !== 'idle',
       signal: publicationSignal,
     });
@@ -345,7 +344,7 @@ export class NiaTeamsHost {
         };
         const revision = this.setActivity(thread, activityAfter);
         const completion = this.publications.enqueue({ niaSessionId, toolCallId: `turn:${sessionId}:${data.turn}`,
-          content: undefined, activityAfter,
+          activityAfter,
           shouldSyncActivity: () => thread.frame.sessionId !== niaSessionId || thread.activityRevision === revision,
         });
         void completion.catch(error => { if (!this.lifetime.signal.aborted) this.warn(error); });
@@ -453,7 +452,7 @@ export class NiaTeamsHost {
     try {
       const publication = this.publications.enqueue({ niaSessionId,
         toolCallId: request.wait?.callId ?? `question:${randomUUID()}`,
-        content: formatQuestions(request.questions, thread.frame.invokedBy?.userId), activityAfter,
+        arguments: { content: formatQuestions(request.questions, thread.frame.invokedBy?.userId) }, activityAfter,
         shouldSyncActivity: () => isCurrent() && (this.questions.get(id)?.includes(wait) ?? false),
         signal: AbortSignal.any([signal, publicationStop.signal]),
       });

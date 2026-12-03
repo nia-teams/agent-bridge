@@ -39,7 +39,7 @@ Server request `item/tool/call`: `{ threadId, turnId, callId, namespace, tool, a
 
 Every advertised tool is callable by name through `tool.call`. Returned `content` is passed to `inputText` verbatim; `success` is false when `isError` is true. `send_message` retains publication queuing and idempotency.
 
-`send_message` accepts `{ content: string }`; `chat_history` accepts `{ limit?: 1..100, offset?: integer >= 0 }`. The host supplies the active Nia session ID; models cannot choose another chat/session.
+The schema in `ready.tools` defines `send_message` arguments. Codex forwards the full object, including `questions` without `content`. `chat_history` accepts `{ limit?: 1..100, offset?: integer >= 0 }`. The host supplies the active Nia session ID; models cannot choose another chat/session.
 
 ## Approvals
 

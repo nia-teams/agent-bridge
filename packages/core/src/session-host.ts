@@ -151,9 +151,8 @@ export class SessionHost {
           if (!contract.tools.some(tool => tool.name === name)) throw new Error('Unknown collaboration tool');
           usedTool = true;
           if (name === 'send_message') {
-            if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
             const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, signal);
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, content: args.content, activityAfter, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId, signal });
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `tool:${active.id}:${toolCallId}`, arguments: args, activityAfter, shouldSyncActivity: () => !signal.aborted && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId, signal });
             return { content: '消息已发布到聊天' };
           }
           const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);
@@ -187,7 +186,7 @@ export class SessionHost {
         signal.throwIfAborted();
         active.finishing = true;
         this.lease.clear(frame.agentThreadId);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
         idleSynced = true;
       } catch (error) {
         active.finishing = true;
@@ -195,7 +194,7 @@ export class SessionHost {
           this.report(error); this.lease.clear(frame.agentThreadId);
           const errorMessage = error instanceof Error ? error.message : String(error);
           try {
-            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId, errorMessage }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
+            await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${frame.agentThreadId}:${active.id}`, activityAfter: { state: 'idle', deliveryId: active.frame.deliveryId, errorMessage }, shouldSyncActivity: () => thread.active === active && !active.sessionSignal.aborted, signal });
             idleSynced = true;
           } catch (queueError) {
             if (!signal.aborted) { idleSynced = true; this.report(queueError); await this.activity(thread, active.frame, active, 'idle', undefined, errorMessage).catch(e => this.report(e)); }
@@ -250,7 +249,7 @@ export class SessionHost {
     const timer = setTimeout(cancel, this.options.approvalTimeoutMs ?? 300_000);
     try {
       const revision = this.lease.record(frame.agentThreadId, frame.sessionId, { state: 'waiting', label: '等待回答' }, signal);
-      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `question:${active.id}:${randomUUID()}`, content: questions.map(q => `${q.question}\n${(q.options ?? []).map(o => `- ${o.label}${o.description ? ': ' + o.description : ''}`).join('\n')}`).join('\n\n') + (questions.length > 1 ? '\nReply with a JSON object keyed by question text.' : '\nReply in this GroupChat to answer.'), activityAfter: { state: 'waiting', label: '等待回答' }, shouldSyncActivity: () => !signal.aborted && thread.question === question && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
+      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `question:${active.id}:${randomUUID()}`, arguments: { content: questions.map(q => `${q.question}\n${(q.options ?? []).map(o => `- ${o.label}${o.description ? ': ' + o.description : ''}`).join('\n')}`).join('\n\n') + (questions.length > 1 ? '\nReply with a JSON object keyed by question text.' : '\nReply in this GroupChat to answer.') }, activityAfter: { state: 'waiting', label: '等待回答' }, shouldSyncActivity: () => !signal.aborted && thread.question === question && thread.active === active && !active.finishing && thread.frame.sessionId === frame.sessionId && this.lease.isCurrent(frame.agentThreadId, revision), signal });
       const answers = await wait;
       return answers && !signal.aborted ? { behavior: 'allow', updatedInput: { ...input, answers } } : { behavior: 'deny', message: 'Question canceled or timed out' };
     } finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); if (thread.question === question) thread.question = undefined; }

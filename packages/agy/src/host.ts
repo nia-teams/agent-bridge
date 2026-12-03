@@ -363,9 +363,8 @@ export class AgyHost {
     const frame = turn.frame;
     const toolCallId = `agy:${turn.id}:${randomUUID()}`;
     if (name === 'send_message') {
-      if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Message must be nonempty');
       const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, turn.controller.signal);
-      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting, signal });
+      await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, arguments: args, activityAfter, shouldSyncActivity: () => this.ownsTurn(thread, turn) && turn.accepting, signal });
       return { content: '消息已发布到聊天' };
     }
     const result = await this.files.callTool(frame.sessionId, toolCallId, name, args, signal);

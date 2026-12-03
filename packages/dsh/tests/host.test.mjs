@@ -43,6 +43,17 @@ test('resume success never creates a new session; permission errors never fall b
   assert.equal(deniedCtx.calls.create.length, 0); assert.equal(deniedCtx.calls.followup.length, 0);
   assert.equal(f.frames.filter(frame => frame.type === 'ack').length, 0);
 });
+test('DSH forwards send_message questions with omitted or empty content', async t => {
+  const { f, ctx, agent } = await setup(t);
+  const tool = ctx.toolDefinitions.get('send_message');
+  const questions = [{ question: 'Which color?', options: ['Blue'] }];
+  const payloads = [{ questions }, { content: '', questions }];
+  for (const [index, args] of payloads.entries()) {
+    assert.equal(await tool.definition.execute(args, { agent, callId: `question-${index}` }), '消息已发布到聊天');
+  }
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'tool.call').map(r => r.params.arguments), payloads);
+});
+
 test('explicit send_message publishes while final assistant recap, aborted turns and child output stay private', async t => {
   const { f, ctx, agent } = await setup(t);
   await event(ctx, 'turn/start', { turn: 2 });

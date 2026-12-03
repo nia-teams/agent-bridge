@@ -191,6 +191,22 @@ test('abort while initialize is pending respects the two-second cancellation bou
   assert.ok(Date.now()-start<3500, 'host cleanup must not wait for the ten-second control timeout');assert.equal(sends(f).length,0);
 });
 
+test('Agy forwards send_message questions with omitted or empty content over MCP', async t => {
+  const { f, host, events } = await setup(t);
+  host.message(message('hold for MCP'));
+  await waitEvent(events, e => e.method === 'session/prompt');
+  const config = assertHttpMcp((await events()).find(e => e.method === 'session/new'));
+  const questions = [{ question: 'Which color?', options: ['Blue'] }];
+  const payloads = [{ questions }, { content: '', questions }];
+  for (const [index, args] of payloads.entries()) {
+    const response = await mcpHttp(config, { body: { id: index, method: 'tools/call', params: { name: 'send_message', arguments: args } } });
+    const { result } = await response.json();
+    assert.equal(result.isError, undefined);
+    assert.equal(result.content[0].text, '消息已发布到聊天');
+  }
+  assert.deepEqual(sends(f).map(r => r.params.arguments), payloads);
+});
+
 test('Streamable HTTP MCP routes send/history and suppresses duplicate final text across turns', async t => {
   const { f, host, events, errors } = await setup(t);
   host.message(message('use tools')); await until(() => sends(f).length === 1, 'MCP send', 10000);

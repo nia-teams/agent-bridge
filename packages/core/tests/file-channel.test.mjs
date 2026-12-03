@@ -188,7 +188,7 @@ test('SessionHost uploads local paths through the ticket RPC and rewrites only t
   }
   const tools = f.rpcs.filter(r => r.method === 'tool.call').map(({ params }) => [params.name, params.arguments]);
   assert.deepEqual(tools, [
-    ['send_message', { content: 'See files' }],
+    ['send_message', { content: 'See files', attachments: [path, { path, name: 'Readable.txt' }] }],
     ['update_agent_avatar', { path: canonicalUrl }],
     ['image', { action: 'edit', url: canonicalUrl, urls: [canonicalUrl, remote, canonicalUrl], prompt: path }],
     ['video', { materials: [{ id: 'a', role: 'first_frame', file: canonicalUrl }, { id: 'b', role: 'last_frame', file: remote }] }],

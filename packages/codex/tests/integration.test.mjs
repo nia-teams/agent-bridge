@@ -56,11 +56,16 @@ test('dynamic tool request results use contentItems/inputText; history is sessio
   const history = await waitResponse(log, 'history');
   assert.equal(history.result.success, true); assert.equal(history.result.contentItems[0].type, 'inputText');
   assert.deepEqual(f.rpcs.find(r => (r.method === 'tool.call' && r.params.name === 'chat_history')).params, { sessionId, toolCallId: 'h1', name: 'chat_history', arguments: { limit: 10, offset: 2 } });
-  await emit({ id: 'send', method: 'item/tool/call', params: { ...ids, callId: 's1', namespace: null, tool: 'send_message', arguments: { content: 'Progress update' } } });
-  assert.equal((await waitResponse(log, 'send')).result.success, true);
+  const questions = [{ question: 'Which color?', options: ['Blue'] }];
+  const payloads = [{ content: 'Progress update', questions }, { questions }, { content: '', questions }];
+  for (const [index, args] of payloads.entries()) {
+    const id = `send-${index}`;
+    await emit({ id, method: 'item/tool/call', params: { ...ids, callId: id, namespace: null, tool: 'send_message', arguments: args } });
+    assert.equal((await waitResponse(log, id)).result.success, true);
+  }
   await emit(complete(ids, [{ type: 'agentMessage', id: 'a', text: 'Internal status note' }]));
   await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle'));
-  assert.deepEqual(f.rpcs.filter(r => (r.method === 'tool.call' && r.params.name === 'send_message')).map(r => r.params.arguments.content), ['Progress update']);
+  assert.deepEqual(f.rpcs.filter(r => (r.method === 'tool.call' && r.params.name === 'send_message')).map(r => r.params.arguments), payloads);
   await emit({ id: 'stale', method: 'item/tool/call', params: { ...ids, callId: 'stale', tool: 'send_message', arguments: { content: 'No' } } });
   assert.equal((await waitResponse(log, 'stale')).result.success, false);
 });

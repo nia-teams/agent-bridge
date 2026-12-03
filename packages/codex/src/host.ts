@@ -235,7 +235,7 @@ export class CodexHost {
         }
         try {
           this.lease.clear(frame.agentThreadId);
-          await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${codexId}:${turn.id}`, content: undefined, activityAfter: { state: 'idle', deliveryId: frame.deliveryId, ...(failure !== undefined ? { errorMessage: failure } : {}) }, shouldSyncActivity: () => thread.turn === turn && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
+          await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId: `turn:${codexId}:${turn.id}`, activityAfter: { state: 'idle', deliveryId: frame.deliveryId, ...(failure !== undefined ? { errorMessage: failure } : {}) }, shouldSyncActivity: () => thread.turn === turn && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
         } catch (error) {
           if (turn.controller.signal.aborted) return;
           this.report(error);
@@ -266,10 +266,9 @@ export class CodexHost {
       let content: string; let isError = false;
       const toolCallId = String(p.callId ?? randomUUID());
       if (p.tool === 'send_message') {
-        if (typeof args.content !== 'string' || !args.content.trim()) throw new Error('Expected nonempty content');
         const frame = thread.frame;
         const activityAfter = this.lease.afterPublication(frame.agentThreadId, frame.sessionId, { state: 'executing', label: THINKING_ACTIVITY }, turn.controller.signal);
-        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, content: args.content, activityAfter, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
+        await this.publications.enqueue({ niaSessionId: frame.sessionId, toolCallId, arguments: args, activityAfter, shouldSyncActivity: () => !turn.controller.signal.aborted && thread.turn === turn && !turn.finishing && thread.frame.sessionId === frame.sessionId, signal: turn.controller.signal });
         content = '消息已发布到聊天';
       } else {
         const result = await this.files.callTool(thread.frame.sessionId, toolCallId, p.tool, args, turn.controller.signal);

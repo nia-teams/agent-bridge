@@ -1,5 +1,6 @@
 import { BridgeRpcError } from './bridge-client.js';
 import type { RpcMethod } from './types.js';
+import { MAX_FRAME_BYTES, rpcRequest } from './rpc-frame.js';
 
 interface PublicationBridge {
   onReady(handler: () => void): () => void;
@@ -10,20 +11,43 @@ type LiveActivityAfter = ActivityAfter & { signal?: AbortSignal };
 export interface Publication {
   niaSessionId: string;
   toolCallId: string;
+  /** Omit for activity-only entries. The server validates send_message arguments. */
+  arguments?: Record<string, unknown>;
+  /** @deprecated Use `arguments: { content }`. Retained in 0.3.x for legacy adapters. */
   content?: string;
   /** Resolve fresh activity on each attempt. A missing or aborted lease has ended. */
   activityAfter: ActivityAfter | (() => LiveActivityAfter | undefined);
   shouldSyncActivity: () => boolean;
   signal?: AbortSignal;
 }
-interface PendingPublication extends Publication {
-  bytes: number;
+interface PendingPublication extends Omit<Publication, 'arguments' | 'content'> {
+  payload?: string;
   published: boolean;
   controller: AbortController;
   completion: Promise<void>;
   finish(error?: unknown): void;
 }
 export interface PublicationQueueOptions { maxItems?: number; maxBytes?: number; retryMs?: number }
+
+// Request IDs are always UUIDs, so the envelope size is fixed for each method.
+const sampleRequestId = '00000000-0000-0000-0000-000000000000';
+const rpcOverhead = (method: RpcMethod) => Buffer.byteLength(JSON.stringify(rpcRequest(sampleRequestId, method, {}))) - 2; // exclude {}
+const messageOverhead = rpcOverhead('tool.call');
+const activityOverhead = rpcOverhead('thread.activity');
+
+function serializeArguments(args: Record<string, unknown>): string {
+  try {
+    if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+      const prototype = Object.getPrototypeOf(args);
+      if (prototype === Object.prototype || prototype === null) {
+        const json = JSON.stringify(args);
+        // A custom toJSON can omit the arguments or replace the object with another JSON type.
+        if (typeof json === 'string' && json.startsWith('{')) return json;
+      }
+    }
+  } catch { /* Treat serialization errors as invalid input, not transient publication errors. */ }
+  throw new BridgeRpcError('invalid_request', 'Publication arguments must be a JSON-serializable plain object', false);
+}
 
 /** Process-local, FIFO, idempotent publication retries. Never evicts an accepted publication. */
 export class PublicationQueue {
@@ -43,20 +67,25 @@ export class PublicationQueue {
     publication.signal?.throwIfAborted();
     // Session identity is part of the key because Nia sessions can rotate independently of the host thread.
     const key = JSON.stringify([publication.niaSessionId, publication.toolCallId]);
-    const args = { content: publication.content };
+    // Snapshot the wire payload so retries, admission and the key reuse check agree.
+    const { arguments: args, content, ...metadata } = publication;
+    if (args !== undefined && content !== undefined) throw new BridgeRpcError('invalid_request', 'Specify publication arguments or legacy content, not both', false);
+    const input = args === undefined && content ? { content } : args;
+    const { signal } = metadata;
+    const payload = input === undefined ? undefined : JSON.stringify({
+      sessionId: publication.niaSessionId, toolCallId: publication.toolCallId, name: 'send_message', arguments: JSON.parse(serializeArguments(input)),
+    });
     const previous = this.pendingPublications.get(key);
     if (previous) {
-      if (previous.content !== publication.content) throw new Error('Publication idempotency key reused with different content');
+      if (previous.payload !== payload) throw new Error('Publication idempotency key reused with different arguments');
       return previous.completion;
     }
-    const params = { sessionId: publication.niaSessionId, toolCallId: publication.toolCallId, name: 'send_message', arguments: args };
-    const messageBytes = Buffer.byteLength(JSON.stringify(params));
+    const messageBytes = payload === undefined ? 0 : messageOverhead + Buffer.byteLength(payload);
     // A live activity value isn't retained in the queue. Its RPC still has the bridge frame limit.
     const activityBytes = typeof publication.activityAfter === 'function' ? 0
-      : Buffer.byteLength(JSON.stringify({ sessionId: publication.niaSessionId, ...publication.activityAfter }));
+      : activityOverhead + Buffer.byteLength(JSON.stringify({ sessionId: publication.niaSessionId, ...publication.activityAfter }));
     const bytes = messageBytes + activityBytes;
-    // Include the RPC envelope and UUID overhead in the protocol frame bound.
-    if (Math.max(messageBytes, activityBytes) + 256 > 512 * 1024) throw new BridgeRpcError('invalid_request', 'Publication exceeds the Agent Bridge frame limit', false);
+    if (Math.max(messageBytes, activityBytes) > MAX_FRAME_BYTES) throw new BridgeRpcError('invalid_request', 'Publication exceeds the Agent Bridge frame limit', false);
     if (this.pendingPublications.size >= (this.options.maxItems ?? 256) || this.bytes + bytes > (this.options.maxBytes ?? 16 * 1024 * 1024)) {
       throw new Error('Publication queue is full; no accepted publications were discarded');
     }
@@ -65,18 +94,18 @@ export class PublicationQueue {
     // Detached final publications are still observed by their owner, but cancellation may happen before it attaches.
     void completion.catch(() => {});
     const controller = new AbortController();
-    const abort = (): void => entry.finish(publication.signal?.reason ?? new Error('Publication aborted'));
-    const entry: PendingPublication = { ...publication, bytes, published: !publication.content, controller, completion,
+    const abort = (): void => entry.finish(signal?.reason ?? new Error('Publication aborted'));
+    const entry: PendingPublication = { ...metadata, payload, published: false, controller, completion,
       finish: error => {
         if (this.pendingPublications.get(key) !== entry) return;
         this.pendingPublications.delete(key); this.bytes -= bytes;
-        publication.signal?.removeEventListener('abort', abort);
+        signal?.removeEventListener('abort', abort);
         controller.abort();
         if (error === undefined) resolve(); else reject(error);
       },
     };
     this.pendingPublications.set(key, entry); this.bytes += bytes;
-    publication.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     this.flushRequested = true;
     void this.flush();
     return completion;
@@ -100,8 +129,8 @@ export class PublicationQueue {
       this.flushRequested = false;
       const entry = this.pendingPublications.values().next().value!;
       try {
-        if (!entry.published) {
-          const result = await this.bridge.rpc('tool.call', { sessionId: entry.niaSessionId, toolCallId: entry.toolCallId, name: 'send_message', arguments: { content: entry.content } }, entry.controller.signal);
+        if (entry.payload !== undefined && !entry.published) {
+          const result = await this.bridge.rpc('tool.call', JSON.parse(entry.payload), entry.controller.signal);
           if (result.isError) throw new BridgeRpcError('publication_failed', String(result.content ?? result.message ?? 'Message publication failed'), false);
           entry.published = true;
         }

@@ -33,8 +33,8 @@ Connect local DeepSeek Harness (DSH) into Nia Teams as an Agent that communicate
 
 ## GroupChat Replies & Mentions
 
-- `send_message({ content })` is the sole outbound message channel; every reply requires an explicit call, and turn-end text remains private.
-- Use `send_message({ content })` for mid-turn progress and `chat_history({ limit?, offset? })` (limit `1..100`, offset `>= 0`) for earlier context.
+- `send_message` is the sole outbound message channel; every reply requires an explicit call, and turn-end text remains private.
+- Use `send_message` with `content` for mid-turn progress or `questions` for structured questions when advertised by the tool, and `chat_history({ limit?, offset? })` (limit `1..100`, offset `>= 0`) for earlier context.
 - Read sender/member IDs from incoming headers (`messages[].authorId` in raw payloads) and format mentions as `<mention userId="<24-hex-id>" />` instead of plain `@Name`.
 
 ## Trust & Approvals

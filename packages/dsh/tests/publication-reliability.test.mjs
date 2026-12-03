@@ -76,7 +76,7 @@ function stubBridge() {
   };
 }
 function publication(toolCallId, extra = {}) {
-  return { niaSessionId: sessionId, toolCallId, content: toolCallId, activityAfter: { state: 'idle' }, shouldSyncActivity: () => true, ...extra };
+  return { niaSessionId: sessionId, toolCallId, arguments: { content: toolCallId }, activityAfter: { state: 'idle' }, shouldSyncActivity: () => true, ...extra };
 }
 
 test('bounded queue rejects overflow without evicting accepted items and disposal releases entries/listeners', async () => {
@@ -136,8 +136,8 @@ test('queue enforces aggregate byte and frame bounds before admission without dr
   const bridge = stubBridge(); const queue = new PublicationQueue(bridge, { maxBytes: 512, retryMs: 60_000 });
   try {
     const pending = queue.enqueue(publication('kept'));
-    assert.throws(() => queue.enqueue(publication('too-many-bytes', { content: 'x'.repeat(512) })), /queue is full/);
-    assert.throws(() => queue.enqueue(publication('oversize', { content: 'x'.repeat(512 * 1024) })), error => error.retryable === false);
+    assert.throws(() => queue.enqueue(publication('too-many-bytes', { arguments: { questions: [{ question: '选'.repeat(170) }] } })), /queue is full/);
+    assert.throws(() => queue.enqueue(publication('oversize', { arguments: { extension: '选'.repeat(180_000) } })), error => error.retryable === false);
     bridge.ready(); await pending;
     assert.equal(bridge.calls.filter(call => (call.method === 'tool.call' && call.params.name === 'send_message') && call.params.toolCallId !== 'kept').length, 0);
   } finally { queue.close(); }

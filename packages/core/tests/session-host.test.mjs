@@ -133,7 +133,6 @@ test('arbitrary handshake tools use tool.call and preserve JSON-string content a
   const host = new SessionHost(bridge, async ctx => {
     results.push(await ctx.callTool('future_tool', { value: 7 }, 'future-call'));
     await assert.rejects(ctx.callTool('unknown', {}), /Unknown/);
-    await assert.rejects(ctx.callTool('send_message', { content: ' ' }), /nonempty/);
     results.push(await ctx.callTool('send_message', { content: 'Visible' }, 'send-call'));
   }, { configDir: f.dir, runtime: 'test', approvalTool: 'test', onError: e => errors.push(e) });
   t.after(async () => { await host.close(); bridge.close(); }); await host.start(); await bridge.start(); f.send(message());
@@ -141,6 +140,21 @@ test('arbitrary handshake tools use tool.call and preserve JSON-string content a
   assert.deepEqual(results, [{ content: '{"card":"value"}', isError: true }, { content: '消息已发布到聊天' }]);
   assert.deepEqual(f.rpcs.find(r => r.params.name === 'future_tool').params.arguments, { value: 7 });
   assert.ok(f.rpcs.findIndex(r => r.params.name === 'send_message') < f.rpcs.findIndex(r => r.params.state === 'idle'));
+  assert.deepEqual(errors, []);
+});
+
+test('SessionHost forwards send_message questions with omitted, empty, and nonempty content', async t => {
+  const f = await fixture(t), errors = [];
+  const questions = [{ question: 'Which color?', options: ['Blue'] }];
+  const payloads = [{ questions }, { content: '', questions }, { content: 'Pick a color', questions, extension: { color: true } }];
+  const bridge = new BridgeClient(f.credentials);
+  const host = new SessionHost(bridge, async ctx => {
+    for (const args of payloads) assert.equal((await ctx.callTool('send_message', args)).isError, undefined);
+  }, { configDir: f.dir, runtime: 'test', approvalTool: 'test', onError: e => errors.push(e) });
+  t.after(async () => { await host.close(); bridge.close(); });
+  await host.start(); await bridge.start(); f.send(message());
+  await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle'));
+  assert.deepEqual(f.rpcs.filter(r => r.method === 'tool.call').map(r => r.params.arguments), payloads);
   assert.deepEqual(errors, []);
 });
 

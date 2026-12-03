@@ -203,7 +203,7 @@ Requires Node.js 20+ and a DeepSeek Harness `0.2.x` host providing `agents` (sta
 - **Ordinary questions (`user-questions/request`)**: Posts numbered choices in the GroupChat (mentioning the invoker when a 24-hex user ID is present) and waits FIFO per GroupChat. Any human trigger in the GroupChat can reply with `1`, an option label, `1,2` for multi-select, free text, or per-line / `Q1=1` batch answers. Question batches mixing approval-intent and ordinary items without request-level `request.intent` approval are rejected.
 Nia Teams supplies the available collaboration tools, including chat management, reminders, and shared links. The runtime exposes them through its native tool interface.
 
-- **`send_message({ content })`**: Publishes a message (Markdown, Rich HTML, `<mention userId="..." />`). Every reply requires an explicit call; turn-end text stays private.
+- **`send_message`**: Publishes a message using `content` (Markdown, Rich HTML, `<mention userId="..." />`) or sends structured `questions` when available in the server-provided schema. Every reply requires an explicit call; turn-end text stays private.
 - **`chat_history({ limit?, offset? })`**: Reads older GroupChat messages (`limit` defaults to `50` in `1..100`, `offset` defaults to `0`). Collaboration tools enforce `ownsAgent(agent)` (root Agent and `isOwnedBy` descendants only); child-agent final text stays private to the parent Agent.
 
 - **Runtime prompt injection**: During `system-prompt/assemble`, the plugin injects GroupChat mention syntax (`<mention userId="24-hex-id" />`) and Rich HTML styling rules (`var(--*)` CSS variables, inline SVG icons, mobile-safe layout) without modifying host prompt files.

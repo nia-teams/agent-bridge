@@ -366,7 +366,7 @@ Turn completion sends `thread.activity` with `state: 'idle'` and the processed `
 
 ### 4.3 Publication Queue (`PublicationQueue`)
 
-`PublicationQueue` buffers turn-end idle telemetry (without message content) and ordinary question prompts across transient disconnects (FIFO, up to 256 entries / 16 MiB). The queue flushes on `ready` and retries transient RPC failures every 2s until acknowledged or rejected with `retryable: false`.
+`PublicationQueue` buffers turn-end idle telemetry (without `arguments`) and ordinary question prompts across transient disconnects (FIFO, up to 256 entries / 16 MiB). The queue flushes on `ready` and retries transient RPC failures every 2s until acknowledged or rejected with `retryable: false`.
 
 ## 5. TaskBar Confirmation Token (`_meta["nia/confirmationToken"]`)
 
@@ -411,4 +411,4 @@ To notify a member with a native Nia Teams highlight, emit `<mention userId="<us
 
 ## Dynamic harness registration
 
-On tool-service injection and each `onReady`, the host synchronizes registrations with `getContract().tools`, adding new tools and disposing removed ones. Until first ready, send/history placeholders supply the initial names. Native DSH has no ToolSearch, so loading hints are ignored. Every advertised collaboration tool bypasses the local approval hook; Nia Teams performs ACL checks and confirmation. `send_message` uses the publication queue and marks `toolSent`; other tools use `tool.call` with the owning session, call ID and combined cancellation signal. String output is rendered once.
+On tool-service injection and each `onReady`, the host synchronizes registrations with `getContract().tools`, adding new tools and disposing removed ones. Until first ready, send/history placeholders supply the initial names. Native DSH has no ToolSearch, so loading hints are ignored. Every advertised collaboration tool bypasses the local approval hook; Nia Teams performs ACL checks and confirmation. `send_message` queues the full arguments object, including `questions` without requiring `content`, and marks `toolSent`; other tools use `tool.call` with the owning session, call ID and combined cancellation signal. String output is rendered once.
