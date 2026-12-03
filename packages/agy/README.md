@@ -167,6 +167,7 @@ nia-agy --help
 - `--name` / `--label`: Pairing host label; defaults to `agy@<hostname>`. When both are present, `--name` wins. The browser can choose a different Agent display name.
 - `--timeout-ms`: Pairing wait limit; defaults to 600000 milliseconds with two-second polling. Must be positive.
 - `--cwd`: Project directory; defaults to the current directory and resolves to an absolute path. GroupChats share this workspace.
+- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
 - `--model`: Select an Antigravity-available model through `session/set_model`; no account model list is hardcoded.
 - `--mode`: Configure `session/set_mode` with `default`, `accept-edits`, `auto`, or `plan`; agy interprets execution policy.
 - `--sandbox`: Boolean flag passed to `agy acp`, not the string-valued Codex sandbox option.

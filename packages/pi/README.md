@@ -52,6 +52,7 @@ Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, an
 ## Options and troubleshooting
 
 - `--config-dir` overrides `NIA_PI_CONFIG_DIR`; the default is `~/.config/nia-teams-pi`. Run one daemon per config directory.
+- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
 - `--pi-bin` overrides `PI_BIN`, then discovery through `PATH` and common install locations. JavaScript entrypoints use the bridge's Node executable; use a Node version supported by Pi too.
 - `--model <pattern>` selects a Pi model. `--provider <name>` requires `--model`. `--thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit them to let Pi choose.
 - If pairing expires, run `nia-pi pair` again. If the chat remains disconnected, check the daemon log, saved server, Agent identity and whether another host is using the same credentials. If a turn fails at startup, verify Pi's provider login, binary and supported RPC events.

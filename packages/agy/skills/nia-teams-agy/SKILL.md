@@ -23,6 +23,7 @@ Connect local Google Antigravity CLI (`agy`) into Nia Teams as an Agent that com
   nia-agy start --cwd "." --daemon
   ```
 - Optional `--log-file <path>` overrides the default `<config-dir>/daemon.log`; read the printed log file, check the printed PID with OS process tools, and verify connected/idle presence and a GroupChat reply in Nia Teams.
+- For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - Select the binary with `--agy-bin` / `AGY_BIN` (Windows `.cmd` and npm shims unwrap to their underlying JS/native entrypoint; never enable shell execution for user prompts). Optional `--mode` (`default`, `accept-edits`, `auto`, `plan`), `--model`, and `--sandbox` configure the ACP session.
 
 - Run `nia-agy connect` to pair with WeChat or reuse the Agent on this host. Pass `--group-link` to join an existing GroupChat. Use `--no-start` when the daemon is already running.

@@ -170,6 +170,7 @@ nia-doubao --help
 - `--config-dir`：参数优先于 `NIA_DOUBAO_CONFIG_DIR`，默认 `~/.config/nia-teams-doubao`；pair、status、start 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--model`：传给豆包运行时的模型名称；可用模型取决于豆包账号和配置。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
 - `--platform`：`auto`（默认）、`work`、`doubao`、`cli`、`headless`。

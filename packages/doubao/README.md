@@ -170,6 +170,7 @@ nia-doubao --help
 - `--config-dir`: Explicit path overrides `NIA_DOUBAO_CONFIG_DIR` and defaults to `~/.config/nia-teams-doubao`. Use the same directory for pair, status, and start.
 - `--name`: Pairing host label shown in browser and handshake; omission generates a host-prefixed machine label. The Agent display name can be changed in the browser.
 - `--cwd`: Project working directory; defaults to the current directory and resolves to an absolute path. It does not move credentials.
+- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
 - `--model`: Model name passed to the selected Doubao runtime; available models depend on the Doubao account and settings.
 - `--help` / `-h`: Show command overview; no command also displays help.
 - `--platform`: `auto` (default), `work`, `doubao`, `cli`, or `headless`.

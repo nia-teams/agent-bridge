@@ -14,6 +14,7 @@ When the trusted local user asks to connect Pi to Nia Teams, run the connection 
 - To join an existing GroupChat, pass `--group-link` with a `/join/` invite URL or its raw invite token. The printed Handoff URL is one-time and private; do not share it.
 - To bind an existing external Agent or pair without WeChat, run `nia-pi pair --name '<Name>'`, give the user the browser pairing link, and wait for `Paired:` and exit code `0`. If the daemon is not running, run `nia-pi start --cwd "." --daemon` (PowerShell, CMD, Git Bash, macOS, or Linux).
 - Check the daemon PID and `daemon.log` (or `--log-file <path>`), then verify idle presence and a test reply in Nia Teams.
+- For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - If macOS `launchd` manages `nia-pi`, upgrade in the service's existing install directory or npm prefix, then restart that service and verify readiness.
 
 ## Collaboration and trust

@@ -111,6 +111,16 @@ node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 
 Nia Teams 允许任何人读取 `public/`、已登录用户读取 `shared/`，其他路径仅对 Agent 自身的成员开放。`shared/` 链接不限群聊成员。主机只读取工作目录内的文件，符号链接的目标也必须位于该目录内。报文格式见[工作目录文件协议](./docs/SPECIFICATION.md#35-workspace-file-requests-live-origin)。
 
+## 本地群聊存储
+
+在 `BridgeClient` 或 `runSessionDaemon` 的选项中设置 `chatStoreDir`，或为宿主进程设置 `NIA_CHAT_STORE_DIR`。配置存储目录后，主机在 `hello` 中声明 `external-chat-storage` 能力。
+
+Nia Teams 只在创建绑定该外部 Agent 的私人秘书单聊时启用本地存储。普通群聊沿用原有的存储方式。主机离线时，向这类单聊发送消息会返回 HTTP `503`。
+
+桥接程序将消息写入 `<dir>/<groupChatId>/messages.jsonl`，将附件存入 `<dir>/<groupChatId>/attachments/`。本机 Agent 可用 `read` 读取消息日志，或用 `rg` 搜索。群聊记录和附件的长期副本仅保存在主机上。文件丢失后无法从 Nia Teams 恢复。请备份该目录，或通过 iCloud 或私有 Git 仓库同步。
+
+请求和响应报文见[存储协议](./docs/SPECIFICATION.md#36-external-chat-storage)。
+
 ## 三、模块导出
 
 | 子路径 | 用途 |

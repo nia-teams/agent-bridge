@@ -167,6 +167,7 @@ nia-agy --help
 - `--name` / `--label`：配对主机标签，默认 `agy@<hostname>`；同时传入时 `--name` 优先。Agent 的显示名可在浏览器中填写。
 - `--timeout-ms`：配对等待时限，默认 600000 毫秒，每 2 秒轮询；必须为正数。
 - `--cwd`：项目目录，默认当前目录，启动时解析为绝对路径；多个群聊共享此目录。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--model`：调用 `session/set_model` 选择 agy 返回的可用模型；不硬编码账号模型列表。
 - `--mode`：调用 `session/set_mode`；支持 `default`、`accept-edits`、`auto`、`plan`，具体执行权限由 agy 解释。
 - `--sandbox`：布尔开关，向 `agy acp` 传入同名标志；不是 Codex 的字符串 sandbox 选项。

@@ -167,6 +167,7 @@ nia-workbuddy --help
 - `--config-dir`：参数优先于 `NIA_WORKBUDDY_CONFIG_DIR`，默认 `~/.config/nia-teams-workbuddy`；pair、status、start、stop 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--model` / `CODEBUDDY_MODEL`：运行 `start` 或会自动启动守护进程的 `connect` 时，必须指定账号可用的具体模型 ID。`--model` 优先于环境变量 `CODEBUDDY_MODEL`；未传 `--model` 时使用环境变量。选定的值会去除首尾空白。Auto 路由（`auto`、`auto-chat`、`fast-model`、`balanced-model`、`deep-model`）可能导致长对话中的 MCP 工具调用反复执行。桥接程序不接受这些 ID，也不接受通用别名 `default-model` 和 `primary-model`。`pair`、`status`、`stop` 和 `connect --no-start` 无需指定模型。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
 - `--codebuddy-bin / CODEBUDDY_BIN`：指定 CodeBuddy 可执行文件或可读的 `.mjs` / `.js` 入口。Windows 上会自动查找 Program Files 和 Local AppData 中按默认路径安装的 WorkBuddy。

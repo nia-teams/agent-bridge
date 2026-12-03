@@ -221,11 +221,11 @@ Immediately after opening `gatewayUrl`, the client sends:
   "teamId": "65f000000000000000000002",
   "lease": "<single-use lease>",
   "hostLabel": "custom-agent@build-server",
-  "capabilities": ["live-origin"]
+  "capabilities": ["live-origin", "external-chat-storage"]
 }
 ```
 
-`capabilities` is optional. Advertise `live-origin` only with a workspace handler registered before the handshake. The bundled `FileChannel` registers one on Linux and macOS.
+`capabilities` is optional. Advertise `live-origin` only with a workspace handler registered before the handshake. The bundled `FileChannel` registers one on Linux and macOS. Advertise `external-chat-storage` only when a chat store is configured (see [§3.6](#36-external-chat-storage)).
 
 First server frame (`ReadyFrame`):
 
@@ -320,13 +320,16 @@ interface ThreadMessage extends PushBase {
     content: string;
     createdAt: string;
     attachments?: Array<{
-      name: string; mimeType: string; size: number; url: string; downloadUrl?: string; transcript?: string;
+      name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string; attachmentId?: string;
     }>;
   }>;
 }
 ```
 
 Use the nonempty server `prompt` as the base, including for resumed sessions; absent or empty prompts use `formatThreadMessage(frame)`. Before model delivery, the host stages each transferable attachment using `downloadUrl` or an eligible `url`. It adds the attachment’s `Local path:` or a download-failure note, without exposing its ticket. Staging is session-scoped under `<configDir>/files/<sessionId>/attachments/`; the host reuses private copies of the same URL and filename. A file-bearing push can wait for the next turn if the runtime only accepts synchronous steering. A silent turn may receive another `thread.message` whose prompt contains `<system-reminder>`. Reminder policy belongs to the server.
+
+
+With `external-chat-storage`, supply `attachmentId` and the original `name` to reuse a matching stored file from the same `groupChatId`. A local hit takes precedence over `downloadUrl` and `url`; the host adds its absolute path without downloading again. A local-only attachment may omit both URLs. Without the capability, an attachment must include `url` or `downloadUrl`.
 
 ### 3.2 `card.action`
 
@@ -394,6 +397,29 @@ type WorkspaceResult =
 
 For a read, the host checks the opened file against `maxBytes` and streams it via `POST uploadUrl` with `Content-Type: application/octet-stream`, `X-Nia-File-Size`, and `X-Nia-File-Mtime`. The size and modification time headers use decimal strings with the same units as the stat result. The upload URL must share the paired server origin; redirects are rejected. HTTP 2xx completes the read without a WebSocket result. An unsuccessful read sends `workspace.read.result` with the original `requestId`.
 
+
+### 3.6 External chat storage
+
+Enable the optional `external-chat-storage` capability with `--chat-store-dir <dir>` on an adapter's `start` or `connect` command, `NIA_CHAT_STORE_DIR` in the host process, or `BridgeClientOptions.chatStoreDir` for a custom host. The explicit directory takes precedence over the environment. For a host started by a plugin runtime, set the environment on that runtime. There is no default directory. Use a private directory owned by the bridge process user (mode `0700` on POSIX) and assign it to one running bridge process. The bundled workspace handler excludes the store even if it lives under the working directory.
+
+The paired server uses the same authenticated v3 origin channel as `workspace.*`. Send requests after `ready` only if the capability was advertised. Request fields are at the top level, with `type` set to the command, `protocolVersion: 3`, a nonempty `requestId` (up to 128 characters), and `groupChatId`. The host sends no delivery acknowledgments for these requests.
+
+| Command | Additional request fields | Success fields |
+| --- | --- | --- |
+| `chat.list_messages` | `before?: string`, `through?: string`, `limit?: number` | `{ messages, hasMoreMessages, latestSeq }` |
+| `chat.get_message` | `messageId?: string`, `publishKey?: string` (at least one) | `{ message }` (`null` when absent; when both are given, both must match) |
+| `chat.append_message` | `message`, `publishKey?: string`, `attachmentDownloads?: Array<{ attachmentId: string; filename: string; downloadUrl: string }>` | `{ status: 'appended' \| 'replay', message, seq }` |
+| `chat.update_message` | `messageId`, `if?: Record<string, unknown>`, `patch: Record<string, unknown>` | `{ message }` |
+| `chat.read_attachment` | `attachmentId`, `uploadUrl`, `maxBytes` | HTTP POST as for `workspace.read`; no successful WebSocket response |
+
+WebSocket results use `{ type: '<command>.result', protocolVersion: 3, requestId, ok: true, ...successFields }`. Errors use `{ type: '<command>.result', protocolVersion: 3, requestId, ok: false, errorCode }`, including for `chat.read_attachment`. Error codes are `invalid_request`, `invalid_path`, `not_found`, `conflict`, `forbidden`, `limit_exceeded`, and `unavailable`. Error frames omit URLs, local paths, and message bodies.
+
+- **Pagination:** `before` and `through` are message IDs marking exclusive and inclusive upper bounds, respectively; use both to take the stricter bound. An unknown cursor returns `not_found`. The host returns the newest eligible page in ascending sequence order. `limit` is 1–100 (default 50); the frame limit can shorten a page. Use its first returned message ID as the next `before` cursor if `hasMoreMessages` is true. `latestSeq` is the chat-wide high-water mark (`0` for an empty chat).
+- **Append:** A message is a JSON object with a nonempty string `id`; other fields are opaque. The host assigns `seq`, starting at 1, and sets `publishKey` from the request if provided. Reusing a `publishKey` returns the current stored message and original sequence without appending or downloading again. Reusing a message ID without a matching key returns `conflict`.
+- **Update:** `if` and `patch` keys are top-level fields or dot paths. Numeric segments address existing arrays by zero-based index. All predicates are checked against the current message before applying the patch; comparison uses deep JSON equality, with `null` matching a missing or null value. A failed predicate returns `conflict` without writing. A patch assigns whole values at the given paths; `null` removes a field or array element. Paths apply in object entry order, so removing an array element shifts the following indexes. Use a whole array value to create a new array. The host rejects prototype property paths and patches to `id`, `seq`, or `publishKey`.
+- **Attachments:** IDs used as directory names accept lowercase letters, digits, underscores, and hyphens (1–128 characters; reserved filenames are rejected). Filenames must be single safe path components. An attachment ID has one immutable filename within a chat. The host accepts up to 32 download descriptors per append, streams each to a temporary file, and publishes only complete files. Downloads use HTTPS or the paired HTTP origin, without redirects, and are limited to 1 GiB each. If a download or log append fails, the host rolls back files created by that request and preserves existing files. Attachment lookups wait for any in-flight append for that chat to commit or roll back. Reads enforce `maxBytes`, a same-origin `uploadUrl`, and the same no-redirect streaming POST and headers as `workspace.read`.
+
+The host stores `<chatStoreDir>/<groupChatId>/messages.jsonl` and `attachments/<attachmentId>/<safeFilename>`. The UTF-8 JSONL file is authoritative: it holds `{ "op": "append", "seq": number, "message": object }` and `{ "op": "patch", "id": string, "patch": object, "updatedAt": string }` records. The host rebuilds its indices on first access, discarding a malformed or incomplete final line from an interrupted write. Do not edit or replace the store while the bridge is running.
 
 ## 4. Host-to-Server RPC
 

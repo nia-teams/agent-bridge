@@ -155,6 +155,7 @@ nia-droid start [--cwd <dir>] [--model <model>] [--effort <level>]
 - `--config-dir` overrides `NIA_DROID_CONFIG_DIR`; default `~/.config/nia-teams-droid`.
 - `--server-url`: pairing/connect origin, otherwise `NIA_TEAMS_URL` or `https://nia-teams.com`; start uses the stored server.
 - `--name`: local host label; `--cwd` selects the shared project directory.
+- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
 - `--daemon`: detached host; logs default to `<config-dir>/daemon.log`, overridden by `--log-file`.
 - `--help` / `-h`: command summary.
 

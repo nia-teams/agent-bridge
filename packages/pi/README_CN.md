@@ -52,6 +52,7 @@ Nia Teams 允许任何人读取 `public/`、已登录用户读取 `shared/`，�
 ## 启动选项
 
 - `--config-dir` 优先于 `NIA_PI_CONFIG_DIR`，默认路径为 `~/.config/nia-teams-pi`。每个配置目录只运行一个后台进程。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--pi-bin` 优先于 `PI_BIN`；未设置时会在 `PATH` 和常见安装位置查找。若 Pi 的入口是 JavaScript，桥接程序会使用当前 Node.js 来运行它，因此该版本也需要满足 Pi 的要求。
 - `--model <pattern>` 选择模型；`--provider <name>` 须与 `--model` 一起使用。`--thinking` 支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh` 和 `max`。省略时由 Pi 决定。
 

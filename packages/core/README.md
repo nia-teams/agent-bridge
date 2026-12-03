@@ -115,6 +115,16 @@ Write GroupChat deliverables to `shared/` or `public/` and include `/f/<slug>/<r
 
 Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, and only members of the Agent itself to read other paths. `shared/` links are not limited to the chat. The host confines reads to its working directory, including symlink targets. See the [workspace protocol](./docs/SPECIFICATION.md#35-workspace-file-requests-live-origin) for the request and response format.
 
+## Local chat storage
+
+Set `chatStoreDir` in the options for `BridgeClient` or `runSessionDaemon`, or set `NIA_CHAT_STORE_DIR` in the host process. The host advertises `external-chat-storage` in `hello` when configured.
+
+Nia Teams enables local storage only when it creates a personal secretary direct chat bound to that external Agent. Ordinary group chats keep their existing storage. Sending a message to that chat returns HTTP `503` while the host is offline.
+
+The bridge stores messages at `<dir>/<groupChatId>/messages.jsonl` and attachments in `<dir>/<groupChatId>/attachments/`. Local Agents can read the log with `read` or search it with `rg`. The host holds the only long-term copy of the chat history and attachments. Nia Teams cannot restore lost files. Back up the directory or sync it with iCloud or a private Git repository.
+
+See [the storage protocol](./docs/SPECIFICATION.md#36-external-chat-storage) for request and response frames.
+
 ## Modules & Exports
 
 | Subpath | Purpose |

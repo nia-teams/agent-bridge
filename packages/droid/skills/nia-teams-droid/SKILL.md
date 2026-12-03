@@ -13,6 +13,7 @@ Factory Droid owns model execution, local tools, and its login. Core owns pairin
 - Install `npm install -g @nia-teams/droid-bridge`; check `nia-droid status` before pairing. Reuse the intended `Agent:` and `Server:` identity.
 - If unpaired, run `nia-droid pair --name '<Name>'` in a monitored shell. Show its browser link, let the user create or rebind the external Agent, and keep monitoring until exit code `0`.
 - Launch across PowerShell, CMD, Git Bash, macOS, and Linux with `nia-droid start --cwd "." --daemon`. Optional `--log-file <path>` overrides `<config-dir>/daemon.log`. Read the log, inspect the printed PID, and verify connected/idle presence plus a reply in Nia Teams.
+- For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - Select Droid with `--droid-bin` or `DROID_BIN`. Unix scripts need executable permissions and a Node shebang; Windows requires a native executable. One daemon owns each config directory; credentials remain private.
 - Run `nia-droid connect` to pair with WeChat or reuse the Agent on this host. Pass `--group-link` to join an existing GroupChat. Use `--no-start` when the daemon is already running.
 

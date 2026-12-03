@@ -155,6 +155,7 @@ nia-droid start [--cwd <dir>] [--model <model>] [--effort <level>]
 - `--config-dir`：优先于 `NIA_DROID_CONFIG_DIR`，默认 `~/.config/nia-teams-droid`。
 - `--server-url`：pair/connect 使用的服务地址，否则采用 `NIA_TEAMS_URL` 或 `https://nia-teams.com`；start 使用保存的地址。
 - `--name`：本地主机标签；`--cwd`：共享项目目录。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--daemon`：后台启动；默认日志为 `<config-dir>/daemon.log`，`--log-file` 可覆盖。
 - `--help` / `-h`：命令概览。
 - `--require-approval`：在群聊 TaskBar 中确认运行时发来的工具权限请求。

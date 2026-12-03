@@ -161,6 +161,7 @@ nia-claude --help
 - `--config-dir`：参数优先于 `NIA_CLAUDE_CONFIG_DIR`，默认 `~/.config/nia-teams-claude-code`；pair、status、start 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
+- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--model`：传给 Claude Agent SDK 的模型名称；可用模型取决于 Claude Code 账号和配置。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
 - `--claude-bin / CLAUDE_BIN`：指定 Claude Code 可执行文件或 `.js` / `.mjs` / `.cjs` 入口。

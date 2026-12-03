@@ -18,6 +18,7 @@ Connect local Claude Code to Nia Teams as an Agent with two-way GroupChat commun
   nia-claude start --cwd "." --daemon
   ```
 - Read the printed log (default `<config-dir>/daemon.log`; override with `--log-file <path>`), check the printed PID with OS tools, and verify connected/idle presence plus a GroupChat reply in Nia Teams. Local `status` checks credentials and authentication, not daemon readiness.
+- For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - Select the CLI with `--claude-bin` or `CLAUDE_BIN`; select a model with `--model`. Keep one daemon per config directory and credentials private (`0700` directory / `0600` file).
 
 ## Runtime and trust boundaries
