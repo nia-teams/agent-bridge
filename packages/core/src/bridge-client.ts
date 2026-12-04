@@ -31,6 +31,15 @@ function validTools(value: unknown): value is BridgeToolDefinition[] {
 }
 type WirePush = AgentBridgeThreadMessageFrame | CardAction | ThreadCancel;
 const WAKEUP_LIMIT = 21; // Up to 20 prior messages and the trigger.
+function validThreadTrigger(value: Record<string, unknown>, localStorage: boolean, hasMessages: boolean): boolean {
+  const { triggerMessageId, throughSeq, triggerOnly } = value;
+  const hasWatermark = typeof throughSeq === 'number';
+  if (hasMessages || (!hasWatermark && triggerOnly !== true)) return typeof triggerMessageId === 'string';
+  if (!localStorage) return false;
+  // Only a numeric watermark gives ChatStore enough information to recover an omitted trigger ID.
+  if (triggerMessageId === undefined || triggerMessageId === '') return hasWatermark;
+  return typeof triggerMessageId === 'string';
+}
 function validPush(value: Record<string, unknown>, teamId: string, localStorage: boolean): value is Record<string, unknown> & WirePush {
   if (value.protocolVersion !== 3 || typeof value.deliveryId !== 'string' || !value.deliveryId || typeof value.sessionId !== 'string' || !/^[a-f\d]{24}$/i.test(value.sessionId)
     || typeof value.groupChatId !== 'string' || !/^[a-f\d]{24}$/i.test(value.groupChatId)
@@ -45,10 +54,7 @@ function validPush(value: Record<string, unknown>, teamId: string, localStorage:
       && Array.isArray(value.groupChat.members) && value.groupChat.members.every(m => record(m) && typeof m.name === 'string' && typeof m.id === 'string')
       && (value.invokedBy === undefined || (record(value.invokedBy) && typeof value.invokedBy.userName === 'string' && (value.invokedBy.userId === undefined || typeof value.invokedBy.userId === 'string')))
       && Array.isArray(value.messages)
-      && (value.messages.length === 0 && (value.throughSeq !== undefined || value.triggerOnly === true)
-        ? localStorage && (typeof value.triggerMessageId === 'string' && value.triggerMessageId.length > 0
-          || value.throughSeq !== undefined && (value.triggerMessageId === undefined || value.triggerMessageId === ''))
-        : typeof value.triggerMessageId === 'string')
+      && validThreadTrigger(value, localStorage, value.messages.length > 0)
       && value.messages.every(m => record(m) && typeof m.id === 'string' && typeof m.content === 'string' && typeof m.authorName === 'string' && typeof m.createdAt === 'string'
         && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string' || (localStorage && typeof a.attachmentId === 'string')) && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
     case 'card.action': return typeof value.cardId === 'string' && value.cardId.startsWith(`agent_bridge:${teamId}:`)

@@ -683,3 +683,19 @@ test('malformed watermark fields are rejected before dispatch', async t => {
     });
   }
 });
+
+test('trigger-only watermark without throughSeq requires a nonempty trigger ID', async t => {
+  for (const triggerMessageId of [undefined, '']) {
+    await t.test(triggerMessageId === undefined ? 'missing trigger ID' : 'empty trigger ID', async t => {
+      const { f, bridge } = await setup(t);
+      const delivered = [];
+      bridge.onThreadMessage(frame => { delivered.push(frame); });
+      const closed = new Promise(resolve => f.socket.once('close', resolve));
+      const frame = watermark(triggerMessageId, { triggerOnly: true });
+      f.send(frame);
+      assert.equal(await closed, 4400);
+      assert.deepEqual(delivered, []);
+      assert.ok(!f.frames.some(item => item.type === 'ack' && item.deliveryId === frame.deliveryId));
+    });
+  }
+});
