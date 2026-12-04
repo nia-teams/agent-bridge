@@ -5,7 +5,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { BridgeClient, FileChannel, SessionHost, connectDaemonArgs } from '../dist/index.js';
-import { fixture, groupChatId, message, until } from './helpers.mjs';
+import { ChatStore } from '../dist/chat-store.js';
+import { fixture, groupChatId, message, until, userId } from './helpers.mjs';
 
 let counter = 0;
 async function setup(t, { env = false, enabled = true, files = false, runner, onError } = {}) {
@@ -548,4 +549,137 @@ test('closing the bridge cancels a committed attachment transfer and cleans up t
     assert.equal(JSON.parse(await readFile(log, 'utf8')).message.id, 'test');
     assert.deepEqual(errors, []);
   } finally { response?.end(); }
+});
+
+function watermark(triggerMessageId, fields) {
+  const frame = { ...message(), ...fields, messages: [] };
+  delete frame.invokedBy;
+  if (triggerMessageId === undefined) delete frame.triggerMessageId;
+  else frame.triggerMessageId = triggerMessageId;
+  return frame;
+}
+function storedMessage(id, content, fields) {
+  return { ...message(content).messages[0], id, ...fields };
+}
+
+test('local wakeup reads bound the visible window, preserve order, and support trigger lookup', async t => {
+  const { req, dir, f, bridge } = await setup(t);
+  for (let i = 1; i <= 28; i++) {
+    const metadata = i === 26 ? { presentation: 'remote-agent-outbound' } : undefined;
+    assert.equal((await req('append_message', { message: storedMessage(`m-${i}`, `message ${i}`, { metadata }) })).seq, i);
+  }
+  bridge.close();
+  const store = new ChatStore(dir, f.url, new AbortController().signal, assert.fail);
+  const read = fields => store.wakeupMessages(groupChatId, { limit: 21, ...fields });
+  assert.deepEqual((await read({ afterSeq: 2, throughSeq: 27 })).map(m => m.seq),
+    [...Array.from({ length: 20 }, (_, i) => i + 6), 27]);
+  assert.deepEqual((await read({ afterSeq: 24, throughSeq: 27 })).map(m => m.seq), [25, 27]);
+  assert.deepEqual(await read({ afterSeq: 27, throughSeq: 27 }), []);
+  assert.deepEqual((await read({ afterSeq: 27, throughSeq: 28, triggerMessageId: 'm-4', triggerOnly: true })).map(m => m.seq), [4]);
+  assert.deepEqual(await read({ triggerMessageId: 'm-26', triggerOnly: true }), []);
+});
+
+test('watermark recovery infers missing and empty trigger IDs and injects context without RPCs', async t => {
+  const { req, f, bridge, start } = await setup(t);
+  const createdAt = '2026-04-01T00:00:00.000Z';
+  for (const record of [storedMessage('delivered', 'Excluded lower bound'), storedMessage('prior', 'Prior note'),
+    storedMessage('trigger', 'Actual trigger', { createdAt, replyToMessageId: 'prior', questions: ['Which file?', { question: 'How soon?' }] }),
+    storedMessage('invisible', 'Should never surface', { metadata: { presentation: 'remote-agent-outbound' } }),
+    storedMessage('after', 'Excluded upper bound')]) {
+    assert.equal((await req('append_message', { message: record })).ok, true);
+  }
+  // Reopen so the first sparse frame has to recover from messages.jsonl.
+  bridge.close();
+  const { bridge: reopened } = await start();
+  const seen = [];
+  reopened.onThreadMessage(frame => { seen.push(frame); });
+  const requests = f.requests.length;
+  const marker = f.frames.length;
+  for (const [i, id] of [undefined, ''].entries()) {
+    const frame = watermark(id, { afterSeq: 1, throughSeq: i === 0 ? 3 : 4, extraContext: 'Cross-chat note', prompt: 'Keep this server reminder.' });
+    f.send(frame);
+    f.send(frame); // Concurrent replay is acknowledged without hydrating/dispatching again.
+    await until(() => f.frames.filter(item => item.type === 'ack' && item.deliveryId === frame.deliveryId).length === 2);
+    const hydrated = seen[i];
+    assert.equal(hydrated.triggerMessageId, 'trigger');
+    assert.deepEqual(hydrated.invokedBy, { userId, userName: 'Alex' });
+    assert.deepEqual(hydrated.messages.map(item => item.id), ['prior', 'system:extra-context:trigger', 'trigger']);
+    assert.deepEqual(hydrated.messages[1], { id: 'system:extra-context:trigger', kind: 'system', authorName: 'Nia Teams', content: 'Cross-chat note', createdAt });
+    assert.match(hydrated.prompt, /^Keep this server reminder\.[\s\S]+Prior note[\s\S]+Cross-chat note[\s\S]+Actual trigger/);
+    assert.match(hydrated.prompt, /replyToMessageId: prior/);
+    assert.match(hydrated.prompt, /Question: Which file\?[\s\S]+Question: {"question":"How soon\?"}/);
+  }
+  assert.equal(seen.length, 2);
+  assert.equal(f.requests.length, requests);
+  assert.deepEqual(f.frames.slice(marker).map(item => item.type), ['ack', 'ack', 'ack', 'ack']);
+});
+
+test('trigger-only collects a patched voice transcript and waits for its local files without a second transfer', async t => {
+  let prompt;
+  const { f, req, dir } = await setup(t, { runner: async context => { prompt = context.prompt; } });
+  let voiceResponse;
+  const transfers = [];
+  f.handleHttp = (request, response, url) => {
+    transfers.push(url.pathname);
+    if (url.pathname === '/voice') { voiceResponse = response; response.write('voice'); }
+    else if (url.pathname === '/file') response.end('file');
+    else response.writeHead(404).end();
+    return true;
+  };
+  const attachments = [
+    { attachmentId: 'voice', name: 'voice.ogg', mimeType: 'audio/ogg', size: 5 },
+    { attachmentId: 'file', name: 'report.txt', mimeType: 'text/plain', size: 4 },
+    { attachmentId: 'missing', name: 'missing.txt', mimeType: 'text/plain', size: 9, downloadUrl: '/must-not-download?ticket=private' },
+  ];
+  const attachmentDownloads = attachments.slice(0, 2).map(a => ({ attachmentId: a.attachmentId, filename: a.name, downloadUrl: `/${a.attachmentId}` }));
+  try {
+    assert.equal((await req('append_message', { message: storedMessage('voice-message', 'Voice memo', { attachments }), attachmentDownloads })).seq, 1);
+    assert.equal((await req('append_message', { message: storedMessage('later-message', 'Unrelated later message') })).seq, 2);
+    assert.equal((await req('update_message', { messageId: 'voice-message', patch: { 'attachments.0.transcript': 'This is the transcribed audio.' } })).ok, true);
+    await until(() => voiceResponse, 'in-flight local attachment transfer');
+    const frame = watermark('voice-message', { afterSeq: 2, triggerOnly: true });
+    f.send(frame);
+    await until(() => f.frames.some(item => item.type === 'ack' && item.deliveryId === frame.deliveryId), 'push acknowledged');
+    assert.equal(prompt, undefined);
+    voiceResponse.end();
+    await until(() => prompt, 'host prompt with local files');
+    assert.match(prompt, /Transcript: This is the transcribed audio\./);
+    assert.doesNotMatch(prompt, /Unrelated later message|must-not-download|ticket=private/);
+    for (const attachment of attachments.slice(0, 2)) {
+      const path = join(dir, groupChatId, 'attachments', attachment.attachmentId, attachment.name);
+      assert.ok(prompt.includes(`Local path: ${path}`));
+      assert.equal(await readFile(path, 'utf8'), attachment.attachmentId);
+    }
+    assert.deepEqual(transfers.sort(), ['/file', '/voice']);
+    assert.ok(f.rpcs.every(rpc => rpc.method === 'thread.activity'));
+  } finally { voiceResponse?.end(); }
+});
+
+test('invisible trigger-only deliveries are omitted, while inline legacy frames remain unchanged', async t => {
+  const { req, f, bridge } = await setup(t);
+  await req('append_message', { message: storedMessage('hidden', 'Local hidden', { metadata: { presentation: 'remote-agent-outbound' } }) });
+  const seen = [];
+  bridge.onThreadMessage(frame => { seen.push(frame); });
+  const sparse = watermark('hidden', { triggerOnly: true, extraContext: 'Supplemental context' });
+  const inline = { ...message('Inline server content'), throughSeq: 1, triggerOnly: true, extraContext: 'Do not inject', prompt: 'Original server prompt' };
+  f.send(sparse);
+  f.send(inline);
+  await until(() => seen.length === 2);
+  assert.deepEqual(seen[0].messages.map(m => m.id), ['system:extra-context:hidden']);
+  assert.equal(seen[0].invokedBy, undefined);
+  assert.doesNotMatch(seen[0].prompt, /Local hidden/);
+  assert.deepEqual(seen[1], inline);
+  assert.deepEqual(f.rpcs, []);
+});
+
+test('malformed watermark fields are rejected before dispatch', async t => {
+  for (const fields of [{ afterSeq: -1 }, { throughSeq: '2' }, { throughSeq: 0.5 }, { triggerOnly: 'true' }, { extraContext: {} }]) {
+    await t.test(JSON.stringify(fields), async t => {
+      const { f, bridge } = await setup(t);
+      bridge.onThreadMessage(() => assert.fail('malformed frame dispatched'));
+      const closed = new Promise(resolve => f.socket.once('close', resolve));
+      f.send(watermark('m', { throughSeq: 2, ...fields }));
+      assert.equal(await closed, 4400);
+    });
+  }
 });

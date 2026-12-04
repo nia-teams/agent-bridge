@@ -113,6 +113,16 @@ function parseRequest(value: Record<string, unknown>, serverUrl: string): Prepar
 type LogRecord = { op: 'append'; seq: number; message: ChatMessage }
   | { op: 'patch'; id: string; patch: Record<string, unknown>; updatedAt: string };
 interface Index { messages: ChatMessage[]; ids: Map<string, number>; keys: Map<string, number> }
+interface WakeupSlice {
+  afterSeq?: number;
+  throughSeq?: number;
+  triggerMessageId?: string;
+  triggerOnly?: boolean;
+  limit: number;
+}
+function visible(message: ChatMessage): boolean {
+  return !jsonObject(message.metadata) || message.metadata.presentation !== 'remote-agent-outbound';
+}
 interface Group {
   tail?: Promise<unknown>;
   index?: Index;
@@ -250,6 +260,41 @@ export class ChatStore {
     if (!state) { state = {}; this.groups.set(id, state); }
     return state;
   }
+  private async groupIndex(state: Group, log: string, create: boolean): Promise<Index> {
+    if (state.index) return state.index;
+    const file = await privateFile(log, constants.O_RDWR | (create ? constants.O_CREAT : 0));
+    try { state.index = await loadIndex(file); }
+    finally { await file.close(); }
+    return state.index;
+  }
+  /** Read committed messages after pending writes for this chat, without an origin request. */
+  async wakeupMessages(groupChatId: string, slice: WakeupSlice): Promise<ChatMessage[]> {
+    pathId(groupChatId);
+    const state = this.group(groupChatId);
+    return withGroup(state, async () => {
+      this.shutdown.throwIfAborted();
+      let index = state.index;
+      if (!index) {
+        try { index = await this.groupIndex(state, join(await this.groupPath(groupChatId, false), 'messages.jsonl'), false); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+          throw error;
+        }
+      }
+      this.shutdown.throwIfAborted();
+      if (slice.triggerOnly && slice.triggerMessageId) {
+        const trigger = at(index, index.ids.get(slice.triggerMessageId));
+        return trigger && visible(trigger) ? [trigger] : [];
+      }
+      const selected: ChatMessage[] = [];
+      const limit = slice.triggerOnly ? 1 : slice.limit;
+      for (let seq = Math.min(slice.throughSeq ?? 0, latest(index)); seq > (slice.afterSeq ?? 0) && selected.length < limit; seq--) {
+        const message = at(index, seq)!;
+        if (visible(message)) selected.push(message);
+      }
+      return selected.reverse();
+    });
+  }
   private async attachmentDirectory(groupPath: string, attachmentId: string, onCreate?: (path: string) => void): Promise<string> {
     const create = onCreate !== undefined;
     const root = await directory(join(groupPath, 'attachments'), create);
@@ -377,13 +422,7 @@ export class ChatStore {
       const path = await this.groupPath(request.groupChatId, true);
       const log = join(path, 'messages.jsonl');
       requireValue(!state.unavailable, 'unavailable');
-      let index = snapshot ?? state.index;
-      if (!index) {
-        const file = await privateFile(log, constants.O_RDWR | constants.O_CREAT);
-        try { index = await loadIndex(file); }
-        finally { await file.close(); }
-        state.index = index;
-      }
+      const index = snapshot ?? await this.groupIndex(state, log, true);
       signal.throwIfAborted();
       const persist = async (entry: LogRecord) => {
         try { await appendRecord(log, entry); }

@@ -3,12 +3,14 @@ import WebSocket from 'ws';
 import { createWorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import type { ExpectedHumanActionContext, WorkloadOidcVerifier } from '@nia-teams/mcp-sdk/auth';
 import { ChatStore, isChatRequestType } from './chat-store.js';
+import { unsigned } from './chat-patch.js';
 import { acquireLease } from './pairing.js';
 import { diagnosticText } from './errors.js';
 import { fileChannelTool } from './file-channel.js';
+import { formatThreadMessage } from './format.js';
 import { stableExternalAgentThreadId } from './crypto.js';
 import { MAX_FRAME_BYTES, rpcRequest } from './rpc-frame.js';
-import type { BridgeContract, BridgeToolDefinition, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult, ChatRequest, ChatResult } from './types.js';
+import type { BridgeContract, BridgeToolDefinition, Credentials, ThreadMessage, CardAction, ThreadCancel, PushFrame, ReadyFrame, RpcMethod, WorkspaceRequest, WorkspaceResult, ChatRequest, ChatResult, ChatMessage, AgentBridgeThreadMessage, AgentBridgeThreadMessageFrame, ThreadAttachment } from './types.js';
 import type { WorkspaceHandler } from './workspace.js';
 
 type Handler<T> = (frame: T) => void | Promise<void>;
@@ -27,24 +29,69 @@ function validTools(value: unknown): value is BridgeToolDefinition[] {
   return Array.isArray(value) && value.every(t => record(t) && typeof t.name === 'string' && t.name.trim().length > 0
     && typeof t.description === 'string' && record(t.inputSchema) && (t.deferLoading === undefined || typeof t.deferLoading === 'boolean'));
 }
-function validPush(value: Record<string, unknown>, teamId: string, localAttachments: boolean): value is Record<string, unknown> & PushFrame {
+type WirePush = AgentBridgeThreadMessageFrame | CardAction | ThreadCancel;
+const WAKEUP_LIMIT = 21; // Up to 20 prior messages and the trigger.
+function validPush(value: Record<string, unknown>, teamId: string, localStorage: boolean): value is Record<string, unknown> & WirePush {
   if (value.protocolVersion !== 3 || typeof value.deliveryId !== 'string' || !value.deliveryId || typeof value.sessionId !== 'string' || !/^[a-f\d]{24}$/i.test(value.sessionId)
     || typeof value.groupChatId !== 'string' || !/^[a-f\d]{24}$/i.test(value.groupChatId)
     || value.agentThreadId !== stableExternalAgentThreadId(value.groupChatId, teamId)) return false;
   switch (value.type) {
-    case 'thread.message': return (value.prompt === undefined || typeof value.prompt === 'string') && (value.reason === 'message' || value.reason === 'joined') && typeof value.triggerMessageId === 'string'
+    case 'thread.message': return (value.prompt === undefined || typeof value.prompt === 'string') && (value.reason === 'message' || value.reason === 'joined')
+      && (value.afterSeq === undefined || unsigned(value.afterSeq)) && (value.throughSeq === undefined || unsigned(value.throughSeq))
+      && (value.triggerOnly === undefined || typeof value.triggerOnly === 'boolean')
+      && (value.extraContext === undefined || typeof value.extraContext === 'string')
       && (value.tools === undefined || validTools(value.tools))
       && record(value.groupChat) && typeof value.groupChat.title === 'string' && typeof value.groupChat.url === 'string'
       && Array.isArray(value.groupChat.members) && value.groupChat.members.every(m => record(m) && typeof m.name === 'string' && typeof m.id === 'string')
       && (value.invokedBy === undefined || (record(value.invokedBy) && typeof value.invokedBy.userName === 'string' && (value.invokedBy.userId === undefined || typeof value.invokedBy.userId === 'string')))
-      && Array.isArray(value.messages) && value.messages.every(m => record(m) && typeof m.id === 'string' && typeof m.content === 'string' && typeof m.authorName === 'string' && typeof m.createdAt === 'string'
-        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string' || (localAttachments && typeof a.attachmentId === 'string')) && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
+      && Array.isArray(value.messages)
+      && (value.messages.length === 0 && (value.throughSeq !== undefined || value.triggerOnly === true)
+        ? localStorage && (typeof value.triggerMessageId === 'string' && value.triggerMessageId.length > 0
+          || value.throughSeq !== undefined && (value.triggerMessageId === undefined || value.triggerMessageId === ''))
+        : typeof value.triggerMessageId === 'string')
+      && value.messages.every(m => record(m) && typeof m.id === 'string' && typeof m.content === 'string' && typeof m.authorName === 'string' && typeof m.createdAt === 'string'
+        && ['human', 'agent', 'system'].includes(String(m.kind)) && (m.attachments === undefined || (Array.isArray(m.attachments) && m.attachments.every(a => record(a) && typeof a.name === 'string' && (typeof a.url === 'string' || typeof a.downloadUrl === 'string' || (localStorage && typeof a.attachmentId === 'string')) && (a.downloadUrl === undefined || typeof a.downloadUrl === 'string')))));
     case 'card.action': return typeof value.cardId === 'string' && value.cardId.startsWith(`agent_bridge:${teamId}:`)
       && ['approved', 'canceled'].includes(String(value.decision)) && record(value.clickedBy) && typeof value.clickedBy.userId === 'string' && typeof value.clickedBy.name === 'string'
       && (value._meta === undefined || record(value._meta));
     case 'thread.cancel': return value.reason === 'user_aborted' || value.reason === 'removed_from_group';
     default: return false;
   }
+}
+
+function storedAttachment(value: unknown): ThreadAttachment[] {
+  if (!record(value) || typeof value.name !== 'string') return [];
+  // Pull deliveries only use ChatStore files, including when a local download failed.
+  const { name, attachmentId, mimeType, size, transcript } = value;
+  return [{ name, mimeType: typeof mimeType === 'string' ? mimeType : 'application/octet-stream', size: unsigned(size) ? size : 0,
+    ...(typeof attachmentId === 'string' && { attachmentId }), ...(typeof transcript === 'string' && { transcript }) }];
+}
+function storedMessage(value: ChatMessage): AgentBridgeThreadMessage[] {
+  const { id, kind, authorId, authorName, replyToMessageId, content, createdAt, attachments, questions } = value;
+  if ((kind !== 'human' && kind !== 'agent' && kind !== 'system') || typeof authorName !== 'string'
+    || typeof content !== 'string' || typeof createdAt !== 'string') return [];
+  return [{ id, kind, authorName, content, createdAt,
+    ...(typeof authorId === 'string' && { authorId }), ...(typeof replyToMessageId === 'string' && { replyToMessageId }),
+    ...(Array.isArray(attachments) && { attachments: attachments.flatMap(storedAttachment) }),
+    ...(Array.isArray(questions) && { questions: structuredClone(questions) }) }];
+}
+
+async function hydrateThreadMessage(frame: AgentBridgeThreadMessageFrame, store: ChatStore): Promise<ThreadMessage> {
+  let messages: AgentBridgeThreadMessage[];
+  try { messages = (await store.wakeupMessages(frame.groupChatId, { ...frame, limit: WAKEUP_LIMIT })).flatMap(storedMessage); }
+  catch { throw new Error('Could not read the local GroupChat wakeup slice'); }
+  const trigger = frame.triggerMessageId ? messages.find(message => message.id === frame.triggerMessageId) : messages.at(-1);
+  const triggerMessageId = frame.triggerMessageId || trigger?.id || '';
+  if (frame.extraContext) {
+    messages.splice(trigger ? messages.indexOf(trigger) : 0, 0, {
+      id: `system:extra-context:${triggerMessageId}`, kind: 'system', authorName: 'Nia Teams', content: frame.extraContext,
+      createdAt: trigger?.createdAt ?? messages[0]?.createdAt ?? new Date().toISOString(),
+    });
+  }
+  const invokedBy = frame.invokedBy ?? (trigger && { userId: trigger.authorId, userName: trigger.authorName });
+  const hydrated: ThreadMessage = { ...frame, triggerMessageId, messages, ...(invokedBy && { invokedBy }) };
+  hydrated.prompt = [frame.prompt, formatThreadMessage(hydrated, { includeQuestions: true })].filter(Boolean).join('\n\n');
+  return hydrated;
 }
 
 function rpcAbortError(signal: AbortSignal): Error {
@@ -72,6 +119,7 @@ export class BridgeClient {
   private readonly pending = new Map<string, PendingRpc>();
   private readonly delivered = new Map<string, string>();
   private readonly accepting = new Map<string, Promise<void>>();
+  private readonly preparing = new Map<string, Promise<ThreadMessage>>();
   private readonly readyHandlers = new Set<Handler<ReadyFrame>>();
   private readonly messageHandlers = new Set<Handler<ThreadMessage>>();
   private readonly cardHandlers = new Set<Handler<CardAction>>();
@@ -278,7 +326,21 @@ export class BridgeClient {
         task = (async () => {
           const handlers = frame.type === 'thread.message' ? this.messageHandlers : frame.type === 'card.action' ? this.cardHandlers : this.cancelHandlers;
           if (handlers.size === 0) throw new Error(`No handler for ${frame.type}; delivery not acknowledged`);
-          for (const handler of handlers) await (handler as Handler<PushFrame>)(frame);
+          const prior = this.preparing.get(frame.agentThreadId);
+          let accepted: PushFrame;
+          if (frame.type === 'thread.message' && !frame.messages.length && (frame.throughSeq !== undefined || frame.triggerOnly) && this.chatStore) {
+            const store = this.chatStore;
+            const preparation = prior ? prior.catch(() => {}).then(() => hydrateThreadMessage(frame, store)) : hydrateThreadMessage(frame, store);
+            this.preparing.set(frame.agentThreadId, preparation);
+            try { accepted = await preparation; }
+            finally { if (this.preparing.get(frame.agentThreadId) === preparation) this.preparing.delete(frame.agentThreadId); }
+          } else {
+            // Don't let a following push overtake a local read. Never wait for handler completion here.
+            if (prior) await prior.catch(() => {});
+            accepted = frame as PushFrame; // Validation requires a string trigger ID for non-pull deliveries.
+          }
+          this.lifetime.signal.throwIfAborted();
+          for (const handler of handlers) await (handler as Handler<PushFrame>)(accepted);
           this.delivered.set(key, frame.sessionId);
           while (this.delivered.size > (this.options.dedupLimit ?? 2000)) this.delivered.delete(this.delivered.keys().next().value!);
         })();

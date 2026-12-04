@@ -19,20 +19,28 @@ export interface PushBase {
   agentThreadId: string;
 }
 export interface ThreadAttachment { attachmentId?: string; name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string }
-export interface ThreadMessage extends PushBase {
+export interface AgentBridgeThreadMessage {
+  id: string; kind: 'human' | 'agent' | 'system'; authorId?: string; authorName: string;
+  replyToMessageId?: string; content: string; createdAt: string;
+  attachments?: ThreadAttachment[];
+  questions?: unknown[];
+}
+export interface AgentBridgeThreadMessageFrame extends PushBase {
   type: 'thread.message';
   prompt?: string;
   tools?: BridgeToolDefinition[];
   reason: 'message' | 'joined';
   groupChat: { title: string; url: string; members: Array<{ kind: 'human' | 'agent'; id: string; name: string; orgName?: string }> };
   invokedBy?: { userId?: string; userName: string };
-  triggerMessageId: string;
-  messages: Array<{
-    id: string; kind: 'human' | 'agent' | 'system'; authorId?: string; authorName: string;
-    replyToMessageId?: string; content: string; createdAt: string;
-    attachments?: ThreadAttachment[];
-  }>;
+  triggerMessageId?: string; // May be omitted on an empty watermark delivery with throughSeq.
+  afterSeq?: number;        // Exclusive; defaults to 0.
+  throughSeq?: number;      // Inclusive.
+  triggerOnly?: boolean;    // Surface only the triggering message.
+  extraContext?: string;    // Supplemental context to present before the trigger.
+  messages: AgentBridgeThreadMessage[];
 }
+/** A delivery ready for a host; sparse watermark frames have already been hydrated. */
+export interface ThreadMessage extends AgentBridgeThreadMessageFrame { triggerMessageId: string }
 export interface CardAction extends PushBase {
   type: 'card.action'; cardId: string; decision: 'approved' | 'canceled';
   clickedBy: { userId: string; name: string; teamRole?: 'owner' | 'admin' | 'member' };

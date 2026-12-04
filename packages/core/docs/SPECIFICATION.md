@@ -310,7 +310,11 @@ interface ThreadMessage extends PushBase {
     }>;
   };
   invokedBy?: { userId?: string; userName: string };
-  triggerMessageId: string;
+  triggerMessageId?: string; // Required except on an empty watermark delivery with throughSeq.
+  afterSeq?: number;        // Exclusive; omit or use 0 to start from the beginning.
+  throughSeq?: number;      // Inclusive.
+  triggerOnly?: boolean;    // Deliver just the triggering message.
+  extraContext?: string;    // Supplemental context immediately before the trigger.
   messages: Array<{
     id: string;
     kind: 'human' | 'agent' | 'system';
@@ -319,6 +323,7 @@ interface ThreadMessage extends PushBase {
     replyToMessageId?: string;
     content: string;
     createdAt: string;
+    questions?: unknown[];
     attachments?: Array<{
       name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string; attachmentId?: string;
     }>;
@@ -330,6 +335,10 @@ Use the nonempty server `prompt` as the base, including for resumed sessions; ab
 
 
 With `external-chat-storage`, supply `attachmentId` and the original `name` to reuse a matching stored file from the same `groupChatId`. A local hit takes precedence over `downloadUrl` and `url`; the host adds its absolute path without downloading again. A local-only attachment may omit both URLs. Without the capability, an attachment must include `url` or `downloadUrl`.
+
+For a local-storage chat on a host advertising `external-chat-storage`, the server can send `messages: []` with `throughSeq` or `triggerOnly: true` after persisting the messages to that host. Watermarks are nonnegative safe integers. The host reads `(afterSeq, throughSeq]` from the local store, keeping the newest 21 visible messages in ascending sequence order. When `triggerOnly` is true, it looks up the trigger by ID regardless of sequence. Records whose `metadata.presentation` is `remote-agent-outbound` are excluded in both cases. If `throughSeq` is supplied and the trigger ID is missing or empty, the last visible record in the range is the trigger; a trigger-only delivery presents just that record.
+
+The host derives `invokedBy` from the trigger when absent and inserts nonempty `extraContext` immediately before the trigger (at the start if it is unavailable). It formats the local messages, including questions, reply IDs and audio transcripts; any nonempty server prompt is kept as a prefix. Attachments on these deliveries come only from the local store. The host can wait for an in-flight download started by a prior append, but the delivery starts no downloads or history RPCs. Nonempty `messages` use the inline delivery path, even if watermark fields are also present.
 
 ### 3.2 `card.action`
 
