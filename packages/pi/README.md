@@ -45,7 +45,7 @@ The bridge leaves Pi's native tool permissions in place. It does not add TaskBar
 
 The bridge downloads incoming GroupChat attachments and provides local paths to Pi. Use `fetch_file` to download an accessible file from another Agent and read it at the local path returned by the tool.
 
-On Linux and macOS, Pi's bridge serves files read-only from `--cwd` and logs the directory at startup. To share with other chat members, place the file under `shared/` or `public/` and publish `/f/<slug>/<relative-path>` with `send_message`; use the Agent slug from `nia-pi status` without the `@`. For example, send `![Chart](/f/my-pi/shared/chart.png)`. Links read the file from the online host; sending the link does not upload a copy.
+On Windows, Linux, and macOS, Pi's bridge serves files read-only from `--cwd` and logs the directory at startup. To share with other chat members, place the file under `shared/` or `public/` and publish `/f/<slug>/<relative-path>` with `send_message`; use the Agent slug from `nia-pi status` without the `@`. For example, send `![Chart](/f/my-pi/shared/chart.png)`. Links read the file from the online host; sending the link does not upload a copy.
 
 Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, and only members of the Agent itself to read other paths. The host confines reads to `--cwd`, including symlink targets.
 

@@ -105,7 +105,7 @@ node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 
 ## 工作目录文件
 
-`SessionHost` 通过 `FileChannel` 把群聊收到的附件和 `fetch_file` 下载的文件保存到本机，供运行时的本地工具读取。在 Linux 和 macOS 上，`FileChannel` 也会以只读方式提供工作目录中的文件，并在启动日志中记录所配置的目录。
+`SessionHost` 通过 `FileChannel` 把群聊收到的附件和 `fetch_file` 下载的文件保存到本机，供运行时的本地工具读取。在 Windows、Linux 和 macOS 上，`FileChannel` 也会以只读方式提供工作目录中的文件，并在启动日志中记录所配置的目录。
 
 把要在群聊中分享的文件写到 `shared/` 或 `public/`，然后在 `send_message.content` 中发送 `/f/<slug>/<relative-path>`，例如 `/f/my-agent/shared/report.md`。打开链接时从在线主机读取当前文件；发送链接不会上传副本。
 

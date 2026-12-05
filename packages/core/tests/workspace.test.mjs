@@ -9,7 +9,9 @@ import { BridgeClient, FileChannel } from '../dist/index.js';
 import { openWorkspaceFlags } from '../dist/workspace.js';
 import { fixture, message, until } from './helpers.mjs';
 
-const supported = ['linux', 'darwin'].includes(process.platform);
+const posix = ['linux', 'darwin'].includes(process.platform);
+const windows = process.platform === 'win32';
+const supported = posix || windows;
 async function setup(t, { cwdName = 'workspace', attach = true, create = true } = {}) {
   const f = await fixture(t);
   const cwd = join(await realpath(f.dir), cwdName);
@@ -95,7 +97,7 @@ test('hello capability follows handler registration across reconnects', async t 
   assert.deepEqual(startup.mock.calls.map(call => call.arguments), expectedLogs);
 });
 
-test('workspace.stat reports metadata and confines POSIX paths and symlinks', { skip: !supported }, async t => {
+test('workspace.stat reports metadata and confines POSIX paths and symlinks', { skip: !posix }, async t => {
   const { f, cwd, request, expectError } = await setup(t);
   const folder = join(cwd, 'shared');
   const file = join(folder, 'report.txt');
@@ -123,6 +125,19 @@ test('workspace.stat reports metadata and confines POSIX paths and symlinks', { 
   assert.equal(f.frames.some(frame => frame.type === 'ack'), false);
 });
 
+test('workspace.stat follows an internal Windows junction and rejects a sibling junction', { skip: !windows }, async t => {
+  const { f, cwd, request, expectError } = await setup(t);
+  const inside = join(cwd, 'Shared'), outside = join(f.dir, 'workspace-sibling');
+  await mkdir(inside); await mkdir(outside);
+  await writeFile(join(inside, 'report.txt'), 'shared');
+  await symlink(inside, join(cwd, 'internal'), 'junction');
+  await symlink(outside, join(cwd, 'external'), 'junction');
+  const [, frame] = await request('workspace.stat', 'internal/REPORT.txt');
+  assert.equal(frame.ok, true);
+  assert.equal(frame.size, 6);
+  await expectError('workspace.stat', 'external/missing.txt', 'forbidden');
+});
+
 test('workspace.stat reports an unavailable working directory', { skip: !supported }, async t => {
   const { expectError } = await setup(t, { create: false });
   await expectError('workspace.stat', 'report.txt', 'unavailable');
@@ -133,7 +148,7 @@ test('workspace.read streams exact fd bytes with headers and no success WS frame
   const file = join(cwd, 'file.bin');
   const content = Buffer.alloc(256 * 1024 + 1, 0xe6);
   await writeFile(file, content); await writeFile(join(cwd, 'empty.bin'), '');
-  await symlink('file.bin', join(cwd, 'symlink.bin'));
+  if (!windows) await symlink('file.bin', join(cwd, 'symlink.bin'));
   const posts = [];
   f.handleHttp = async (req, res, url) => {
     if (url.pathname !== '/upload') return false;
@@ -142,7 +157,7 @@ test('workspace.read streams exact fd bytes with headers and no success WS frame
     posts.push({ method: req.method, headers: req.headers, ticket: url.searchParams.get('ticket'), body: Buffer.concat(chunks) });
     res.writeHead(204).end(); return true;
   };
-  const ids = [send('workspace.read', 'symlink.bin', { uploadUrl: `${f.url}/upload?ticket=file`, maxBytes: content.length }),
+  const ids = [send('workspace.read', windows ? 'FILE.bin' : 'symlink.bin', { uploadUrl: `${f.url}/upload?ticket=file`, maxBytes: content.length }),
     send('workspace.read', 'empty.bin', { uploadUrl: '/upload?ticket=empty', maxBytes: 0 })];
   await until(() => posts.length === 2, 'uploads');
   for (const [ticket, path, expected] of [['file', file, content], ['empty', join(cwd, 'empty.bin'), Buffer.alloc(0)]]) {
@@ -162,7 +177,8 @@ test('workspace.read reports filesystem, origin, redirect, and HTTP failures wit
   const { f, cwd, expectError } = await setup(t);
   await writeFile(join(cwd, 'present.txt'), 'hello'); await mkdir(join(cwd, 'directory'));
   await writeFile(join(f.dir, 'private.txt'), 'secret');
-  await symlink('../private.txt', join(cwd, 'escape'));
+  if (windows) await symlink(f.dir, join(cwd, 'escape'), 'junction');
+  else await symlink('../private.txt', join(cwd, 'escape'));
   const seen = [];
   f.handleHttp = async (req, res, url) => {
     if (!['/error', '/redirect', '/unexpected'].includes(url.pathname)) return false;
@@ -176,7 +192,7 @@ test('workspace.read reports filesystem, origin, redirect, and HTTP failures wit
   const read = (path, errorCode, fields) => expectError('workspace.read', path, errorCode, { uploadUrl, maxBytes: 100, ...fields });
   await read('missing.txt', 'not_found');
   await read('present.txt', 'limit_exceeded', { maxBytes: 4 });
-  await read('escape', 'forbidden');
+  await read(windows ? 'escape/private.txt' : 'escape', 'forbidden');
   await read('directory', 'forbidden');
   await read('../private.txt', 'invalid_path');
   await read('present.txt', 'forbidden', { uploadUrl: 'http://example.test/upload' });
@@ -199,7 +215,7 @@ test('workspace.read rejects a parent symlink swap between path checks and open'
     if (path === file && !opened) {
       opened = true;
       await rename(folder, join(cwd, 'moved'));
-      await symlink(outside, folder);
+      await symlink(outside, folder, windows ? 'junction' : 'dir');
     }
     return open(path, ...args);
   });

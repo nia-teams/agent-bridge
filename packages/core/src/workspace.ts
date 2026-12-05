@@ -1,12 +1,16 @@
 import { constants } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { lstat, open, readlink, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { isAbsolute, join, sep } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { assertAllowedTransferUrl } from './http.js';
 import type { WorkspaceErrorCode, WorkspaceRequest, WorkspaceResult } from './types.js';
 
 export type WorkspaceHandler = (request: WorkspaceRequest, signal: AbortSignal) => Promise<WorkspaceResult | undefined>;
-export const liveOriginSupported = process.platform === 'linux' || process.platform === 'darwin';
+const hostPlatform = process.platform;
+const windows = hostPlatform === 'win32';
+const { isAbsolute, join, sep } = windows ? win32 : posix;
+export const liveOriginSupported = windows || hostPlatform === 'linux' || hostPlatform === 'darwin';
 export const ORIGIN_DEADLINE_MS = 28_000;
 const MAX_ACTIVE = 8;
 const MAX_WAITING = 32;
@@ -14,7 +18,8 @@ const MAX_WAITING = 32;
 // O_NOFOLLOW_ANY already covers the final component and cannot be combined with O_NOFOLLOW (EINVAL).
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 
-export function openWorkspaceFlags(platform: NodeJS.Platform = process.platform): number {
+export function openWorkspaceFlags(platform: NodeJS.Platform = hostPlatform): number {
+  if (platform === 'win32') return constants.O_RDONLY;
   // NONBLOCK prevents a concurrent replacement with a FIFO from hanging the worker.
   return constants.O_RDONLY | constants.O_NONBLOCK
     | (platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : constants.O_NOFOLLOW);
@@ -31,19 +36,42 @@ export function originFailure(error: unknown): ErrorCode {
     default: return 'unavailable';
   }
 }
-function rootPrefix(root: string): string { return root.endsWith(sep) ? root : root + sep; }
-function inside(root: string, target: string): boolean { return target === root || target.startsWith(rootPrefix(root)); }
+function windowsComponent(part: string): boolean {
+  // Avoid Win32 aliases for devices, alternate streams and names ending in dots/spaces.
+  return !/[<>:"|?*\x00-\x1f]|[. ]$/u.test(part)
+    && !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/iu.test(part.split('.')[0]!.trimEnd());
+}
+function windowsAbsolute(path: string): string | undefined {
+  // Keep '..' components for workspaceTarget to walk in order; normalizing them
+  // lexically here could skip a link before that component.
+  const plain = path.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/iu, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/iu, '');
+  if (/^[a-z]:\\/iu.test(plain)) return plain;
+  const unc = /^\\\\([^\\]+)\\([^\\]+)(?:\\|$)/u.exec(plain);
+  if (unc && windowsComponent(unc[1]!) && windowsComponent(unc[2]!)) return plain;
+}
+/** Return the target suffix if the target is at or below the root. */
+function relativeInside(root: string, target: string): string | undefined {
+  if (windows) {
+    const base = windowsAbsolute(root), path = windowsAbsolute(target);
+    if (base === undefined || path === undefined) return;
+    root = base; target = path;
+  }
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  const key = (path: string) => windows ? path.toLowerCase() : path;
+  if (key(target) === key(root)) return '';
+  if (key(target).startsWith(key(prefix))) return target.slice(prefix.length);
+}
 function validatePath(path: string): string[] {
   const parts = path.split('/');
   if (Buffer.byteLength(path) > 4096 || /[\\\0]/u.test(path) || /^[a-z]:/iu.test(path)
-    || parts.some(part => !part || part === '.' || part === '..')) throw new WorkspaceError('invalid_path');
+    || parts.some(part => !part || part === '.' || part === '..' || (windows && !windowsComponent(part)))) throw new WorkspaceError('invalid_path');
   return parts;
 }
 
 async function workspaceRoot(cwd: string): Promise<string> {
   try {
     const root = await realpath(cwd);
-    if ((await lstat(root)).isDirectory()) return root;
+    if ((!windows || windowsAbsolute(root) !== undefined) && (await lstat(root)).isDirectory()) return root;
   } catch { /* Root errors must not be mistaken for a missing requested path. */ }
   throw new WorkspaceError('unavailable');
 }
@@ -61,6 +89,7 @@ async function workspaceTarget(root: string, cwd: string, parts: string[], signa
       if (!segments.length) throw new WorkspaceError('forbidden');
       segments.pop(); continue;
     }
+    if (windows && !windowsComponent(part)) throw new WorkspaceError('forbidden');
     const candidate = join(root, ...segments, part);
     const info = await lstat(candidate);
     if (!info.isSymbolicLink()) {
@@ -70,35 +99,55 @@ async function workspaceTarget(root: string, cwd: string, parts: string[], signa
     if (++links > 40) throw new WorkspaceError('forbidden');
     let destination = await readlink(candidate);
     if (isAbsolute(destination)) {
-      let base = root;
-      if (!inside(root, destination)) {
-        if (!inside(cwd, destination) || await realpath(cwd).catch(() => undefined) !== root) throw new WorkspaceError('forbidden');
-        base = cwd;
+      let relative = relativeInside(root, destination);
+      if (relative === undefined) {
+        relative = relativeInside(cwd, destination);
+        const canonicalCwd = relative === undefined ? undefined : await realpath(cwd).catch(() => undefined);
+        if (relative === undefined || canonicalCwd === undefined || relativeInside(root, canonicalCwd) !== '') throw new WorkspaceError('forbidden');
       }
-      destination = destination.slice(rootPrefix(base).length);
+      destination = relative;
       segments.length = 0;
     }
-    pending = [...destination.split(sep), ...pending.slice(index + 1)];
+    pending = [...(windows ? destination.split(/[/\\]/u) : destination.split(sep)), ...pending.slice(index + 1)];
     index = -1;
   }
   const target = await realpath(join(root, ...segments));
-  if (!inside(root, target)) throw new WorkspaceError('forbidden');
+  if (relativeInside(root, target) === undefined) throw new WorkspaceError('forbidden');
   return target;
 }
 
-async function openWorkspaceFile(root: string, target: string, signal: AbortSignal): Promise<FileHandle> {
+function sameFile(expected: BigIntStats, actual: BigIntStats): boolean {
+  return (expected.isFile() ? actual.isFile() : expected.isDirectory() && actual.isDirectory())
+    && expected.dev === actual.dev
+    // A zero device ID is possible on Windows; without an inode we cannot verify identity.
+    && expected.ino !== 0n && expected.ino === actual.ino;
+}
+
+async function openWorkspaceFile(root: string, target: string, candidate: BigIntStats, signal: AbortSignal): Promise<FileHandle> {
   signal.throwIfAborted();
   if (!liveOriginSupported) throw new WorkspaceError('unavailable');
   const file = await open(target, openWorkspaceFlags());
   try {
-    if (process.platform === 'linux') {
+    if (hostPlatform === 'linux') {
       // O_NOFOLLOW covers the final component only. Check the opened descriptor,
       // not the requested name, before handling metadata or streaming any bytes.
       let openedPath: string;
       try { openedPath = await readlink(`/proc/self/fd/${file.fd}`); }
       catch { throw new WorkspaceError('unavailable'); }
-      if (!inside(root, openedPath)) throw new WorkspaceError('forbidden');
+      if (relativeInside(root, openedPath) === undefined) throw new WorkspaceError('forbidden');
       if (openedPath !== target) throw new WorkspaceError('unavailable');
+    } else if (windows) {
+      // Windows has no O_NOFOLLOW or descriptor path. Check the handle against
+      // both observations of the name before returning metadata or reading it.
+      const opened = await file.stat({ bigint: true });
+      const current = await lstat(target, { bigint: true });
+      if (current.isSymbolicLink() || !sameFile(candidate, opened) || !sameFile(opened, current)) {
+        throw new WorkspaceError('forbidden');
+      }
+      const resolved = await realpath(target);
+      if (relativeInside(root, resolved) === undefined || relativeInside(target, resolved) !== '') {
+        throw new WorkspaceError('forbidden');
+      }
     }
     return file;
   } catch (error) {
@@ -218,13 +267,26 @@ export function workspaceHandler(cwd: string, serverUrl: string, exclude?: (targ
           catch { throw new WorkspaceError('forbidden'); }
         }
         const root = await rootPath;
-        if (root === undefined || await workspaceRoot(root) !== root) throw new WorkspaceError('unavailable');
+        if (root === undefined || relativeInside(root, await workspaceRoot(root)) !== '') throw new WorkspaceError('unavailable');
         const target = await workspaceTarget(root, cwd, parts, signal);
         if (await exclude?.(target)) throw new WorkspaceError('forbidden');
-        // Avoid opening an observed device, socket or pipe. Recheck the opened descriptor below.
-        const candidate = await lstat(target);
+        // Avoid opening an observed device, socket or pipe.
+        const candidate = await lstat(target, { bigint: true });
         if (!candidate.isFile() && !candidate.isDirectory()) throw new WorkspaceError('forbidden');
-        const file = await openWorkspaceFile(root, target, signal);
+        if (windows && candidate.isDirectory()) {
+          // A read-only file handle is not available for directories on Windows.
+          if (type === 'workspace.read') throw new WorkspaceError('forbidden');
+          signal.throwIfAborted();
+          const info = await lstat(target, { bigint: true });
+          if (!sameFile(candidate, info)) throw new WorkspaceError('forbidden');
+          const resolved = await realpath(target);
+          if (relativeInside(root, resolved) === undefined || relativeInside(target, resolved) !== '' || await exclude?.(resolved)) {
+            throw new WorkspaceError('forbidden');
+          }
+          signal.throwIfAborted();
+          return { ...base, type: 'workspace.stat.result', ok: true, isFile: false, size: 0, modifiedAt: Math.trunc(Number(info.mtimeMs)) };
+        }
+        const file = await openWorkspaceFile(root, target, candidate, signal);
         // Node defers the actual close until any native read has returned.
         let closing: Promise<void> | undefined;
         const close = () => closing ??= file.close();

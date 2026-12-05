@@ -109,7 +109,7 @@ node node_modules/@nia-teams/agent-bridge-core/examples/connect.mjs
 
 ## Workspace files
 
-`SessionHost` uses `FileChannel` to stage incoming GroupChat attachments and `fetch_file` downloads for the runtime's local tools. On Linux and macOS it also serves workspace files read-only and logs the configured working directory at startup.
+`SessionHost` uses `FileChannel` to stage incoming GroupChat attachments and `fetch_file` downloads for the runtime's local tools. On Windows, Linux, and macOS it also serves workspace files read-only and logs the configured working directory at startup.
 
 Write GroupChat deliverables to `shared/` or `public/` and include `/f/<slug>/<relative-path>` in `send_message.content`, for example `/f/my-agent/shared/report.md`. The source host must be online to open the link; it serves the current local file rather than an uploaded copy.
 

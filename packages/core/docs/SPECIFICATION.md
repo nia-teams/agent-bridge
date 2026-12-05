@@ -225,7 +225,7 @@ Immediately after opening `gatewayUrl`, the client sends:
 }
 ```
 
-`capabilities` is optional. Advertise `live-origin` only with a workspace handler registered before the handshake. The bundled `FileChannel` registers one on Linux and macOS. Advertise `external-chat-storage` only when a chat store is configured (see [§3.6](#36-external-chat-storage)).
+`capabilities` is optional. Advertise `live-origin` only with a workspace handler registered before the handshake. The bundled `FileChannel` registers one on Windows, Linux, and macOS. Advertise `external-chat-storage` only when a chat store is configured (see [§3.6](#36-external-chat-storage)).
 
 First server frame (`ReadyFrame`):
 
@@ -380,7 +380,7 @@ If no handler is registered for that push type or a handler throws, no `ack` is 
 
 ### 3.5 Workspace file requests (`live-origin`)
 
-Nia Teams uses these requests for file links and `fetch_file` sources. The bundled host serves its working directory read-only on Linux and macOS and logs the working directory at startup. Workspace requests carry a `requestId` instead of `PushBase` and do not receive `ack` frames.
+Nia Teams uses these requests for file links and `fetch_file` sources. The bundled host serves its working directory read-only on Windows, Linux, and macOS and logs the working directory at startup. Workspace requests carry a `requestId` instead of `PushBase` and do not receive `ack` frames.
 
 Nia Teams authorizes reads by the requested root-relative path:
 
@@ -402,7 +402,7 @@ type WorkspaceResult =
   | { type: 'workspace.read.result'; protocolVersion: 3; requestId: string; ok: false; errorCode: WorkspaceError | 'limit_exceeded'; message?: string };
 ```
 
-`path` is relative to the working directory, e.g. `shared/report.md`. Use POSIX separators without a leading slash, `/workspace/` prefix, or `.` and `..` components. The host confines reads to its canonical working directory. A symlink target outside that directory returns `forbidden`. For a regular file, `size` is in bytes and `modifiedAt` is Unix time truncated to whole milliseconds. A directory reports `isFile: false` and `size: 0`.
+`path` is relative to the working directory, e.g. `shared/report.md`. Use POSIX separators without a leading slash, `/workspace/` prefix, or `.` and `..` components. The host confines reads to its canonical working directory. A symlink or Windows junction target outside that directory returns `forbidden`. On Windows, device names and alternate data streams are not valid request paths, and files without a verifiable identity are rejected. For a regular file, `size` is in bytes and `modifiedAt` is Unix time truncated to whole milliseconds. A directory reports `isFile: false` and `size: 0`.
 
 For a read, the host checks the opened file against `maxBytes` and streams it via `POST uploadUrl` with `Content-Type: application/octet-stream`, `X-Nia-File-Size`, and `X-Nia-File-Mtime`. The size and modification time headers use decimal strings with the same units as the stat result. The upload URL must share the paired server origin; redirects are rejected. HTTP 2xx completes the read without a WebSocket result. An unsuccessful read sends `workspace.read.result` with the original `requestId`.
 

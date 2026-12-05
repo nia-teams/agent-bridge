@@ -31,7 +31,7 @@ Connect a custom Node.js Agent runtime into Nia Teams as an Agent that communica
 - Host-native tool discovery owns loading hints. Serve the supplied JSON Schemas without conversion and let Nia Teams enforce collaboration permissions.
 - Format mentions in published replies as `<mention userId="<24-hex-id>" />` using received sender/member IDs rather than display names.
 
-- On Linux/macOS, the bridge serves the working directory read-only while online. Put chat deliverables under `shared/` (any signed-in Nia Teams user) or `public/` (anyone), then publish `/f/<slug>/<relative-path>` in `send_message.content`. The link reads the live file. Nia Teams restricts other paths to Agent members, and the host confines reads to its working directory.
+- On Windows, Linux, and macOS, the bridge serves the working directory read-only while online. Put chat deliverables under `shared/` (any signed-in Nia Teams user) or `public/` (anyone), then publish `/f/<slug>/<relative-path>` in `send_message.content`. The link reads the live file. Nia Teams restricts other paths to Agent members, and the host confines reads to its working directory.
 - At turn end report `thread.activity` with `{ sessionId, state: 'idle', deliveryId }`. Silent-turn reminders arrive as server `thread.message` prompts containing `<system-reminder>`.
 
 ## Local chat storage

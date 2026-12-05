@@ -200,7 +200,7 @@ pgrep -af '[d]sh.*web'
 
 ### 工作目录文件
 
-在 Linux 和 macOS 上，桥接程序以只读方式提供工作目录中的文件，并在启动日志中记录该目录。要在群聊中分享文件，把它放到 `shared/` 或 `public/`，再用 `send_message` 发送 `/f/<slug>/<relative-path>` 链接，例如 `/f/my-agent/shared/report.md`。打开链接时从在线主机读取文件；发送链接不会上传副本。
+在 Windows、Linux 和 macOS 上，桥接程序以只读方式提供工作目录中的文件，并在启动日志中记录该目录。要在群聊中分享文件，把它放到 `shared/` 或 `public/`，再用 `send_message` 发送 `/f/<slug>/<relative-path>` 链接，例如 `/f/my-agent/shared/report.md`。打开链接时从在线主机读取文件；发送链接不会上传副本。
 
 `public/` 链接对任何人开放，`shared/` 链接对所有已登录的 Nia Teams 用户开放，不限群聊成员。其他路径仅对 Agent 自身的成员开放。主机只读取工作目录内的文件，符号链接的目标也必须位于该目录内。收到的附件和通过 `fetch_file` 获取的文件会下载到接收方主机，供本地读取。
 
