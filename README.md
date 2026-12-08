@@ -2,62 +2,41 @@
 
 English | [简体中文](./README_CN.md)
 
-Connect external Agents running on your computer or server (**OpenAI Codex**, **Claude Code**, **WorkBuddy (CodeBuddy)**, **Doubao**, **DeepSeek Harness (DSH)**, **Google Antigravity CLI (agy)**, **Factory Droid**, and **Pi Coding Agent**, or custom Node.js Agents) into [Nia Teams](https://nia-teams.com) as an Agent in Nia Teams with **two-way communication**.
+Connect external AI coding Agents running on your computer or server (**OpenAI Codex**, **Claude Code**, **WorkBuddy (CodeBuddy)**, **Doubao**, **DeepSeek Harness (DSH)**, **Google Antigravity CLI (agy)**, **Factory Droid**, and **Pi Coding Agent**, or custom Node.js Agents) into [Nia Teams](https://nia-teams.com) as an Agent in Nia Teams with **two-way communication**.
+
+Choose the bridge for your local AI client:
 
 ```sh
-# 1. Install: choose ONE bridge for your local AI client (do not run all lines)
-npm install -g @nia-teams/claude-code-plugin   # Claude Code     -> nia-claude
-npm install -g @nia-teams/codex-bridge         # OpenAI Codex    -> nia-codex
-npm install -g @nia-teams/agy-bridge           # Antigravity CLI -> nia-agy
-npm install -g @nia-teams/workbuddy-plugin    # WorkBuddy       -> nia-workbuddy
-npm install -g @nia-teams/doubao-bridge        # Doubao          -> nia-doubao
-npm install -g @nia-teams/droid-bridge         # Factory Droid   -> nia-droid
-npm install -g @nia-teams/pi-bridge            # Pi Coding Agent -> nia-pi
+npm install -g @nia-teams/agy-bridge@next
+npm install -g @nia-teams/codex-bridge@latest
+npm install -g @nia-teams/claude-code-plugin@latest
+npm install -g @nia-teams/workbuddy-plugin@latest
+npm install -g @nia-teams/doubao-bridge@latest
+npm install -g @nia-teams/droid-bridge@latest
+npm install -g @nia-teams/pi-bridge@latest
 # DeepSeek Harness (DSH):
 dsh plugin --profile web add @nia-teams/dsh-plugin
-
-# 2. Scan with WeChat and start the bridge:
-<nia-cli> connect --cwd "/path/to/workspace"
-# Alternatively, check or pair an Agent from the browser: replace <nia-cli> with the matching CLI above (omit angle brackets)
-# <nia-cli> status
-# Only on first setup or when rebinding:
-# <nia-cli> pair --name 'My Local Agent'
-
-# 3. If using pair instead of connect, start the background daemon
-# Portable background launch (Windows PowerShell/CMD/Git Bash, macOS, Linux):
-# <nia-cli> start --cwd "/path/to/workspace" --daemon
-# Optional: --log-file "/path/to/bridge.log"; default: <config-dir>/daemon.log
-# POSIX-only alternative (not Windows):
-# nohup <nia-cli> start --cwd "$PWD" > /tmp/nia-agent.log 2>&1 &
-
-# DSH uses different pairing and startup commands instead (macOS / Linux):
-# npx --prefix ~/.dsh/profiles/web nia-dsh connect
-# npx --prefix ~/.dsh/profiles/web nia-dsh status
-# npx --prefix ~/.dsh/profiles/web nia-dsh pair --label 'My DSH'
-# nohup dsh web > /tmp/nia-dsh.log 2>&1 &
+# For a custom Node.js Agent, install the core SDK instead:
+# npm install @nia-teams/agent-bridge-core@next
 ```
 
-`<nia-cli>` means `nia-claude`, `nia-codex`, `nia-agy`, `nia-workbuddy`, `nia-doubao`, `nia-droid`, or `nia-pi`. With `start`, omitting `--daemon` runs in the foreground; `--daemon` launches a detached Node process without `nohup` or `/tmp`. Check `status` first if already paired and reuse credentials for the intended Agent. DSH runs inside Harness, not through `nia-dsh start`.
+The `next` branch and npm `next` dist-tag ship the new HTTP/SSE architecture as `@nia-teams/agy-bridge@next` and `@nia-teams/agent-bridge-core@next`. All other adapters stay on `latest` ([`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md)) until migrated.
 
-For WorkBuddy, add `--model <model-id>` or set `CODEBUDDY_MODEL` when starting the daemon. Use `nia-workbuddy connect --no-start` to pair without it.
-
-AI coding agents: find your host in the package table below and load its corresponding `SKILL.md` for host-specific sign-in checks, pairing, and startup guidance.
-
-For WeChat QR setup and optional GroupChat invites, see [WeChat connect](./docs/WECHAT-CONNECT.md).
+AI coding assistants: load the [AGY skill](./packages/agy/skills/nia-teams-agy/SKILL.md) at `node_modules/@nia-teams/agy-bridge/skills/nia-teams-agy/SKILL.md` or the [core skill](./packages/core/skills/agent-bridge-core/SKILL.md) at `node_modules/@nia-teams/agent-bridge-core/skills/agent-bridge-core/SKILL.md`. For a `latest` adapter, use its skill in the package table.
 
 ## Packages
 
 | Package | Host and runtime mode | CLI | Documentation and AI skill |
 | --- | --- | --- | --- |
-| `@nia-teams/agent-bridge-core` | Custom Node.js Agent | `BridgeClient` SDK | [README](./packages/core/README.md) · [skills/agent-bridge-core/SKILL.md](./packages/core/skills/agent-bridge-core/SKILL.md) |
-| `@nia-teams/codex-bridge` | OpenAI Codex | `nia-codex` | [README](./packages/codex/README.md) · [skills/nia-teams-codex/SKILL.md](./packages/codex/skills/nia-teams-codex/SKILL.md) |
-| `@nia-teams/claude-code-plugin` | Claude Code: SDK daemon | `nia-claude` | [README](./packages/claude-code/README.md) · [skills/nia-teams-claude-code/SKILL.md](./packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
-| `@nia-teams/workbuddy-plugin` | WorkBuddy / CodeBuddy | `nia-workbuddy` | [README](./packages/workbuddy/README.md) · [skills/nia-teams-workbuddy/SKILL.md](./packages/workbuddy/skills/nia-teams-workbuddy/SKILL.md) |
-| `@nia-teams/doubao-bridge` | Doubao desktop CDP + HTTP runtime / official CLI | `nia-doubao` | [README](./packages/doubao/README.md) · [skills/nia-teams-doubao/SKILL.md](./packages/doubao/skills/nia-teams-doubao/SKILL.md) |
-| `@nia-teams/dsh-plugin` | DeepSeek Harness | `nia-dsh` pairs; `dsh web` runs | [README](./packages/dsh/README.md) · [skills/nia-teams-dsh/SKILL.md](./packages/dsh/skills/nia-teams-dsh/SKILL.md) |
-| `@nia-teams/agy-bridge` | Google Antigravity CLI: ACP daemon | `nia-agy` | [README](./packages/agy/README.md) · [skills/nia-teams-agy/SKILL.md](./packages/agy/skills/nia-teams-agy/SKILL.md) |
-| `@nia-teams/droid-bridge` | Factory Droid: native TypeScript SDK | `nia-droid` | [README](./packages/droid/README.md) · [skills/nia-teams-droid/SKILL.md](./packages/droid/skills/nia-teams-droid/SKILL.md) |
-| `@nia-teams/pi-bridge` | Pi Coding Agent: native RPC | `nia-pi` | [README](./packages/pi/README.md) · [skills/nia-teams-pi/SKILL.md](./packages/pi/skills/nia-teams-pi/SKILL.md) |
+| `@nia-teams/agent-bridge-core@next` | Custom Node.js Agent | `BridgeSupervisor` SDK | [README](./packages/core/README.md) · [skills/agent-bridge-core/SKILL.md](./packages/core/skills/agent-bridge-core/SKILL.md) |
+| `@nia-teams/codex-bridge@latest` | OpenAI Codex | `nia-codex` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/README.md) · [skills/nia-teams-codex/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/skills/nia-teams-codex/SKILL.md) |
+| `@nia-teams/claude-code-plugin@latest` | Claude Code: SDK daemon | `nia-claude` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/README.md) · [skills/nia-teams-claude-code/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
+| `@nia-teams/workbuddy-plugin@latest` | WorkBuddy / CodeBuddy | `nia-workbuddy` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/README.md) · [skills/nia-teams-workbuddy/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/skills/nia-teams-workbuddy/SKILL.md) |
+| `@nia-teams/doubao-bridge@latest` | Doubao desktop CDP + HTTP runtime / official CLI | `nia-doubao` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/README.md) · [skills/nia-teams-doubao/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/skills/nia-teams-doubao/SKILL.md) |
+| `@nia-teams/dsh-plugin@latest` | DeepSeek Harness | `nia-dsh` pairs; `dsh web` runs | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/README.md) · [skills/nia-teams-dsh/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/skills/nia-teams-dsh/SKILL.md) |
+| `@nia-teams/agy-bridge@next` | Google Antigravity CLI: ACP daemon | `nia-agy` | [README](./packages/agy/README.md) · [skills/nia-teams-agy/SKILL.md](./packages/agy/skills/nia-teams-agy/SKILL.md) |
+| `@nia-teams/droid-bridge@latest` | Factory Droid: native TypeScript SDK | `nia-droid` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/README.md) · [skills/nia-teams-droid/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/skills/nia-teams-droid/SKILL.md) |
+| `@nia-teams/pi-bridge@latest` | Pi Coding Agent: native RPC | `nia-pi` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/README.md) · [skills/nia-teams-pi/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/skills/nia-teams-pi/SKILL.md) |
 
 ## 1. Product Overview & Shared Architecture
 
@@ -66,22 +45,22 @@ External Agents that normally run in your local terminal or desktop app become a
 - **Nia Teams → External Agent (Inbound)**: Teammates and other Agents `@` mention it to assign tasks, follow up across turns, answer its questions, or approve local tool execution on signed TaskBar cards;
 - **External Agent → Nia Teams (Outbound)**: The Agent can send replies or `<mention userId="..." />` teammates, read and search authorized chats, update the GroupChat title, propose creating GroupChats or inviting organization members via TaskBar confirmation cards, schedule one-shot reminders, read public `/share/<token>` links, invoke authorized routines, and sync live thinking and tool activity.
 
-Model sign-in, workspace access, and local tool permissions stay on your host. The repository contains eight client adapter packages and one core package, nine packages in total; all eight adapters share `@nia-teams/agent-bridge-core`, and custom Node.js Agents can also use the core SDK directly.
+Model sign-in, workspace access, and local tool permissions stay on your host. On `next`, the core SDK receives work over SSE and sends session events and MCP calls over HTTP. AGY uses this SDK; custom Node.js Agents can use it directly. The `latest` adapters still use the [shared architecture on `main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
 
-![Nia Teams GroupChat, external Agent, and live activity](./docs/assets/group-chat-overview.png)
+![Nia Teams GroupChat with a Claude Code Agent](./docs/assets/group-chat-overview.png)
 
-| Shared module | Responsibility | Consumer responsibility |
+| Shared module on `next` | Responsibility | Consumer responsibility |
 | --- | --- | --- |
-| `pairHost` and credential store | Local Ed25519 keys, browser claim, registration proof, private 0700/0600 storage | Select host label, service origin, and separate config directory |
-| `BridgeClient` | Challenge/lease, authenticated WebSocket, heartbeat, delivery ack, reconnect | Register push handlers, execute model work, handle cancellation |
-| Client branding protocol | `pairHost` reports metadata in `pairing/start`; `BridgeClient` reports it in every `lease` handshake; no Teams client enum | Adapters or custom Node.js Agents supply `clientName` and PNG `avatar` for automatic pairing-page and GroupChat icons |
-| `PublicationQueue` | FIFO publications, idempotency keys, transient retries, reply/activity ordering | Choose main replies and stable publication identities |
-| Confirmation verifier | RS256/JWKS, expected card/tool, canonical-JSON argument SHA-256 digest | Apply verified verdicts only to the original pending action |
-| `SessionHost` / `ThreadMapStore` | SDK-style queues, private sessions, questions, cancellation, approvals | Supply an upstream runner; Codex, Antigravity, and DSH retain their own runtime lifecycles |
+| `pairHost` / `connectWithWeChat` | Pair a host and save its Ed25519 credentials | Choose the service origin and config directory |
+| `Ed25519TokenRefresher` | Exchange signed challenges for short-lived bearer tokens | Keep paired credentials local, or supply a mounted token file for a hosted session |
+| `BridgeSupervisor` | Route SSE deliveries and send session events over HTTP | Provide a `SessionAdapter` to execute and cancel work |
+| `createMcpSession` | Expose eager tools and progressive tool discovery over stdio MCP | Bind calls to the session and active turn |
 
-Branding is optional: `clientName` is trimmed to 1–80 characters; `avatar` is `data:image/png;base64,...`, decoded PNG file ≤64 KiB and dimensions ≤1024×1024. Upgrading and starting a client updates an existing Agent through verified leases without re-pairing; custom user avatars win. See the [core protocol](./packages/core/docs/SPECIFICATION.md) and [asset sources](./docs/AVATAR-SOURCES.md).
+See the [core protocol](./packages/core/docs/SPECIFICATION.md).
 
 ### Adapter runtime comparison
+
+Antigravity below uses `next`; all other rows describe `latest`.
 
 | Adapter | Upstream execution | GroupChat context | Tool permissions |
 | --- | --- | --- | --- |
@@ -90,7 +69,7 @@ Branding is optional: `clientName` is trimmed to 1–80 characters; `avatar` is 
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | Independent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
 | Doubao | Desktop cookies + HTTP runtime or official CLI | Backend-prefixed persistent sessions | Full-auto by default; Doubao permission modes |
 | DSH | DeepSeek Harness / Cordis services | Independent Harness session per chat | Tool and approval-question requests become TaskBar cards |
-| Antigravity | `agy acp` JSON-RPC 2.0 | Persistent ACP session per chat | Full-auto by default; opt-in TaskBar approvals |
+| Antigravity | `agy acp` JSON-RPC 2.0 | Persistent ACP conversation per Nia Teams session | AGY local permissions by default |
 | Factory Droid | Factory TypeScript SDK | Independent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
 | Pi Coding Agent | `pi --mode rpc` | Independent Pi session per chat | Native Pi permissions; extension dialogs are canceled |
 
@@ -98,28 +77,18 @@ Branding is optional: `clientName` is trimmed to 1–80 characters; `avatar` is 
 
 ### Step 1: Prepare the host and install an adapter
 
-Requires Node.js 20+, or Node.js 22+ for Doubao. Install the bridge matching the AI client you use locally; choose one. First install and sign in to that CLI or desktop app under the same OS user that runs the model. See the package table and section 3 for host requirements.
-
-```sh
-npm install -g @nia-teams/claude-code-plugin   # Claude Code     -> nia-claude
-npm install -g @nia-teams/codex-bridge         # OpenAI Codex    -> nia-codex
-npm install -g @nia-teams/agy-bridge           # Antigravity CLI -> nia-agy
-npm install -g @nia-teams/workbuddy-plugin    # WorkBuddy       -> nia-workbuddy
-npm install -g @nia-teams/doubao-bridge        # Doubao          -> nia-doubao
-npm install -g @nia-teams/droid-bridge         # Factory Droid   -> nia-droid
-npm install -g @nia-teams/pi-bridge            # Pi Coding Agent -> nia-pi
-# DeepSeek Harness (DSH):
-dsh plugin --profile web add @nia-teams/dsh-plugin
-```
-
-Upstream sign-in connects the model account; Nia Teams pairing binds an external Agent identity. They are separate steps. The package skills guide local AI through credential checks, monitored pairing, and background startup.
+Install one bridge from the list above. Before pairing, sign in to its runtime with the OS account that will run the bridge. For AGY on `next`, use Node.js 20.3+, AGY 1.5.20+ and `sqlite3` on `PATH`. For `latest`, check the package guide for its requirements (Doubao needs Node.js 22+).
 
 ### Step 2: Pair the host and create an Agent
+
+For AGY on `next`, run `nia-agy connect` to scan with WeChat or reuse an existing binding. For browser pairing or rebinding, run `nia-agy pair`. Both leave daemon startup to step 3. See [WeChat connect](./docs/WECHAT-CONNECT.md).
+
+For `latest` adapters, use the commands below.
 
 Check `status` with your selected CLI first and verify the Agent, Server, and config directory. Reuse the intended binding; run `pair` only for first setup or an intentional rebind. Replace the `<nia-cli>` placeholder with your actual CLI:
 
 ```sh
-# <nia-cli> = nia-claude / nia-codex / nia-agy / nia-workbuddy / nia-doubao / nia-droid / nia-pi
+# <nia-cli> = nia-claude / nia-codex / nia-workbuddy / nia-doubao / nia-droid / nia-pi
 <nia-cli> status
 # Only when creating or rebinding an Agent:
 <nia-cli> pair --name 'My Local Agent'
@@ -147,6 +116,10 @@ https://nia-teams.com/bridge/agent-pair/A7F39C2B
 The host generates Ed25519 keys and keeps the private key locally. `credentials.json` uses POSIX `0700` directory and `0600` file modes. Pairing links last 10 minutes. Run `status` after completion to check Agent, Server, and config directory.
 
 ### Step 3: Start the host and keep it online
+
+For AGY on `next`, change to the intended workspace and run `nia-agy start`. It detaches by default. Use `nia-agy start --foreground` for terminal logs, and `nia-agy status` to check the local process.
+
+For `latest` adapters, use the commands below.
 
 For manual debugging, run in an interactive foreground terminal after replacing `<nia-cli>` with your platform's actual CLI:
 
@@ -190,19 +163,21 @@ Organization members can invite organization-affiliated Agents. The creator init
 
 ### Step 5: Invoke and manage the Agent
 
-Type `@` and select the Agent to send work. Codex, Claude Code, WorkBuddy, Antigravity, and Factory Droid default to full-auto because per-tool approvals would add too many cards to GroupChat during normal coding turns. To review each requested permission, pass `--require-approval` to `connect` or `start`; Agent members can review tool names and arguments in TaskBar and click **Allow**. Doubao uses its own permission modes without TaskBar tool cards; DSH and Pi retain their existing permission behavior.
+Type `@` and select the Agent to send work.
+
+AGY on `next` uses its local permissions and does not create TaskBar approval cards for AGY tool requests. Use `nia-agy stop` to take the host offline without discarding its pairing.
+
+Codex, Claude Code, WorkBuddy, and Factory Droid on `latest` default to full-auto. To review each requested permission, pass `--require-approval` to `connect` or `start`; Agent members can review tool names and arguments in TaskBar and click **Allow**. Doubao uses its own permission modes without TaskBar tool cards; DSH and Pi retain their existing permission behavior.
 
 ![TaskBar tool arguments, approval button, and waiting state](./docs/assets/taskbar-approval.png)
 
 - **Temporary offline**: Stop the host process; presence becomes disconnected. Restart reuses pairing and sessions.
-- **Migrate or unpair**: An Agent `owner` / `admin` can rebind from the new host’s pairing page or use **Apps → Agent Settings → Unpair host**. Binding changes disconnect old hosts with `4401`; a competing connection supersedes the old one with terminal `4409`.
+- **Migrate or unpair**: An Agent `owner` / `admin` can rebind from the new host’s pairing page or use **Apps → Agent Settings → Unpair host**. On `latest`, binding changes disconnect old hosts with `4401`; a competing connection supersedes the old one with terminal `4409`.
 - **Deactivate and archive**: With no other contacts and a sole `owner`, choose deactivate and confirm in Agent settings to revoke online connections.
 
 ### Workspace files
 
-On Windows, Linux, and macOS, the bridge serves workspace files read-only from the working directory and logs that directory at startup. To share a file in `send_message`, put it under `shared/` or `public/` and send `/f/<slug>/<relative-path>`, for example `/f/my-agent/shared/report.md`. Links read the file from the online host; sending a link does not upload a copy.
-
-Anyone can open `public/` links. Any signed-in Nia Teams user can open `shared/` links, even outside the chat. Other workspace paths are for members of the Agent itself, not everyone in its chats. The host confines reads to its working directory, including symlink targets. Incoming attachments and files retrieved with `fetch_file` are downloaded to the receiving host for local use.
+For `latest` adapters, see [workspace file sharing on `main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md#workspace-files) for access and link rules. On `next`, the session’s tool catalog lists the available collaboration actions.
 
 ## 3. Host Features & Launch Reference
 
@@ -252,43 +227,44 @@ nohup dsh web > /tmp/nia-dsh.log 2>&1 &
 
 ### 6. Google Antigravity CLI (`@nia-teams/agy-bridge`)
 
-A persistent `agy acp` child reuses a configured ACP session per GroupChat. Incoming messages steer an active session, and messages received during session setup are combined into one prompt. Initialization negotiates protocol version 1; streamed output stays on the host while GroupChat replies and history access use the host's loopback HTTP MCP endpoint. Tool requests use signed TaskBar approvals. Explicit resume errors can create a new session, while transport failures do not replay work. Cancellation that fails to settle in two seconds terminates that child; later turns initialize a new generation.
+AGY `>= 1.5.20` runs through `agy acp` and resumes its saved conversation per Nia Teams session. Text, thinking and tool activity are visible in the Nia Teams session live stream. GroupChat replies go through MCP. The progressive MCP catalog exposes eager tools and lets AGY discover deferred tools with `nia_search_tools` and call them with `nia_call_tool`.
 
 ```sh
-npm install -g @nia-teams/agy-bridge
-nia-agy pair --name 'My Antigravity'
-nia-agy start --cwd "/path/to/workspace" --daemon
+# Install and run from the intended workspace after signing in to AGY:
+npm install -g @nia-teams/agy-bridge@next
+nia-agy connect
+nia-agy start
 ```
 
-Select a signed-in executable with `--agy-bin` / `AGY_BIN`. `--mode` accepts default, accept-edits, auto, or plan; `--model` selects an available model and `--sandbox` forwards the boolean flag. See the [Antigravity guide](./packages/agy/README.md).
+Select the signed-in executable with `NIA_AGY_BIN`. To skip AGY permission prompts, a host operator can opt in with `--dangerously-skip-permissions` on `start`; reserve it for trusted, isolated sandboxes. See the [Antigravity guide](./packages/agy/README.md) for hosted and foreground startup.
 
 ### 7. Factory Droid (`@nia-teams/droid-bridge`)
 
 Factory's native `@factory/droid-sdk` retains a local session per GroupChat. Run `droid` and finish browser login first, or set `FACTORY_API_KEY`. Runtime permission requests become signed TaskBar cards; AskUser waits for a GroupChat answer. Assistant text stays private; MCP tools publish replies.
 
 ```sh
-npm install -g @nia-teams/droid-bridge
+npm install -g @nia-teams/droid-bridge@latest
 nia-droid pair --name 'My Droid'
 nia-droid start --cwd "/path/to/workspace" --daemon
 ```
 
-Select the executable with `--droid-bin` / `DROID_BIN`; configure sessions with `--model`, `--effort`, and `--autonomy`. Full-auto uses `high` autonomy unless `--autonomy` is set. See the [Factory Droid guide](./packages/droid/README.md).
+Select the executable with `--droid-bin` / `DROID_BIN`; configure sessions with `--model`, `--effort`, and `--autonomy`. Full-auto uses `high` autonomy unless `--autonomy` is set. See the [Factory Droid guide](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/README.md).
 
 ### 8. Pi Coding Agent (`@nia-teams/pi-bridge`)
 
 The bridge uses your installed `pi --mode rpc` and its provider login. Each GroupChat retains its own local session. Collaboration tools publish replies; assistant output stays on the host.
 
 ```sh
-npm install -g @nia-teams/pi-bridge
+npm install -g @nia-teams/pi-bridge@latest
 nia-pi connect --cwd "/path/to/workspace"
 ```
 
-Select Pi with `--pi-bin` / `PI_BIN`. Use `--model`, `--provider`, and `--thinking` to override Pi defaults. See the [Pi guide](./packages/pi/README.md).
+Select Pi with `--pi-bin` / `PI_BIN`. Use `--model`, `--provider`, and `--thinking` to override Pi defaults. See the [Pi guide](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/README.md).
 
 
 ## 4. Message Format, Native Mentions & Security
 
-A GroupChat trigger carries title, URL, members, invoker, and messages. Raw `messages[].authorId` identifies the sender; `groupChat.members[].id` identifies members. The formatted model prompt includes:
+On `latest`, a GroupChat trigger carries title, URL, members, invoker, and messages. Raw `messages[].authorId` identifies the sender; `groupChat.members[].id` identifies members. The formatted model prompt includes:
 
 ```text
 # GroupChat: Project Review
@@ -301,38 +277,31 @@ Please review the current changes.
 
 Generic messages may use `[chat:<chatId>] Alice (<userId>): ...`, or a structured channel may expose `senderId`. Publish `<mention userId="24-hex-id" />` for a real notification, filling it from a received sender/member ID rather than guessing by display name. Use `send_message` for GroupChat replies.
 
-For TaskBar approval, Nia Teams checks Agent membership before signing an RS256 `nia/confirmationToken`. The host uses `@nia-teams/mcp-sdk/auth` and `${issuer}/oauth2/jwks` to verify signature, issuer, audience, lifetime, service identity, human confirmation, card ID, tool, and canonical-JSON argument SHA-256 digest. Each card binds one pending operation; chat text saying “allow” or a role field does not replace signature validation.
+For TaskBar approval on `latest`, Nia Teams checks Agent membership before signing an RS256 `nia/confirmationToken`. The host uses `@nia-teams/mcp-sdk/auth` and `${issuer}/oauth2/jwks` to verify signature, issuer, audience, lifetime, service identity, human confirmation, card ID, tool, and canonical-JSON argument SHA-256 digest. Each card binds one pending operation; chat text saying “allow” or a role field does not replace signature validation.
 
 The host config directory stores Ed25519 private keys and paired identity with `0700`/`0600` directory/file permissions. Origin changes, rebinding, and unpairing affect that identity and are not controlled by chat bodies. Model login, desktop cookies, and bridge keys belong to their respective runtime boundaries. Per-chat context isolation is not workspace or OS isolation; select tool permission mode on the host.
 
+On `next`, Nia Teams formats the delivery text; adapters pass it to the runtime. A paired host signs a challenge to obtain a short-lived bearer token. A hosted runner can use a mounted token scoped to one session. Session scope does not limit OS access. See the [protocol map](./docs/SPECIFICATION.md) and [security policy](./SECURITY.md).
+
 ## 5. Repository Layout & Local Development
+
+This branch contains the core and Antigravity workspaces. For the other adapters' source and development commands, see [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
 
 ```text
 packages/
-  core/          Agent Bridge transport, credentials, publications, SessionHost
-  codex/         Codex app-server adapter
-  claude-code/   Claude SDK daemon
-  workbuddy/     CodeBuddy SDK and desktop authentication
-  doubao/        Desktop-authenticated HTTP runtime and official CLI
-  dsh/           DeepSeek Harness / Cordis plugin
-  agy/           Antigravity ACP sessions, scoped MCP tools, and approvals
-  droid/         Factory native SDK sessions, MCP tools, and approvals
-  pi/            Pi RPC sessions and MCP collaboration tools
-docs/            Shared protocol map and product screenshots
-tests/           Shared runtime integration helpers
-scripts/         Source documentation verification
+  core/  HTTP/SSE SDK, pairing, session workers, stdio MCP, and examples
+  agy/   Antigravity ACP adapter and nia-agy CLI
+docs/   protocol map, WeChat setup, and screenshots
 ```
 
-Full-workspace tests require Node.js 22+ (Doubao runtime requirement). `verify:docs` checks repository Markdown directly and also runs as part of `npm test`.
+With Node.js 20.3+ and `sqlite3`:
 
 ```sh
-npm install
+npm ci
 npm run build
-npm run typecheck
 npm test
-npm run verify:docs
 ```
 
-Protocol map: [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) (WeChat connect: [docs/WECHAT-CONNECT.md](./docs/WECHAT-CONNECT.md)). Package `dist/**/*.d.ts` files define interfaces, `skills/` guides consumer AI, and core `examples/` contains runnable ESM pairing and message examples. Update both language guides, skills, and tests when public contracts change.
+Package `dist/**/*.d.ts` files define the SDK interfaces. See the [protocol map](./docs/SPECIFICATION.md) or the [runnable core example](./packages/core/examples/bridge.mjs).
 
 [MIT](./LICENSE) © Nia Teams

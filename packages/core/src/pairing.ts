@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { BridgeHttpError, normalizeServerUrl, requestJson } from './http.js';
 import { registrationMessage, signMessage, challengeMessage, connectRegistrationMessage } from './crypto.js';
 import { configDirectory, defaultConfigDir, loadCredentials, saveCredentials } from './credentials.js';
-import type { Credentials, Challenge, Lease } from './types.js';
+import type { Credentials, Challenge } from './types.js';
 
 export interface PairOptions {
   clientName?: string; avatar?: string; hostPrefix?: string; cliCommandName?: string; serverUrl?: string; configDir?: string; hostLabel?: string; timeoutMs?: number;
@@ -44,19 +44,6 @@ export async function pairHost(options: PairOptions = {}): Promise<Credentials> 
     await delay(options.pollIntervalMs ?? 2000, undefined, { signal });
   }
 }
-export async function acquireLease(credentials: Credentials, signal?: AbortSignal, branding: Pick<PairOptions, 'clientName' | 'avatar'> = {}): Promise<Lease> {
-  const challenge = await requestJson<Challenge>(credentials.serverUrl, '/api/agent-bridge/challenge', { teamId: credentials.teamId }, signal);
-  if (challenge.teamId !== credentials.teamId || challenge.keyGeneration !== credentials.keyGeneration) throw new Error('Agent key generation changed; pair this host again');
-  const lease = await requestJson<Lease>(credentials.serverUrl, '/api/agent-bridge/lease', {
-    teamId: credentials.teamId, challengeId: challenge.challengeId, signature: signMessage(challengeMessage(challenge), credentials.privateKeyPem), clientName: branding.clientName, avatar: branding.avatar,
-  }, signal);
-  if (lease.issuer !== credentials.issuer) throw new Error('OIDC issuer changed; pair this host again');
-  const url = new URL(lease.gatewayUrl);
-  const base = new URL(credentials.serverUrl);
-  if (url.protocol !== (base.protocol === 'https:' ? 'wss:' : 'ws:') || url.host !== base.host || url.pathname !== '/ws/agent-bridge' || url.username || url.password || url.search || url.hash) throw new Error('Invalid Agent Bridge gateway URL');
-  return lease;
-}
-
 export async function runPairingCli(options: PairOptions = {}): Promise<Credentials> {
   const result = await pairHost({ ...options, onPairing: options.onPairing ?? (info => console.log(`Pairing code: ${info.pairingCode}\nOpen this URL to create or bind your external Agent:\n${info.verificationUrl}`)) });
   console.log(`Paired: ${result.agentName} (@${result.agentSlug})`);

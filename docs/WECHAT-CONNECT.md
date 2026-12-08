@@ -4,35 +4,24 @@ English | [简体中文](./WECHAT-CONNECT_CN.md)
 
 ## First connection
 
-Install the adapter for your runtime from the [package list](../README.md#packages). For example, with Codex installed and signed in:
+Install and sign in to Antigravity as described in the [AGY guide](../packages/agy/README.md), then run:
 
 ```sh
-nia-codex connect --cwd /path/to/workspace
+nia-agy connect --agent-name 'Workspace Agent'
 ```
 
-Scan the terminal QR code with WeChat. Widen the terminal or reduce its font size if the QR code wraps. Scan only a code you requested. The CLI saves the paired Agent credentials after approval and prints the Agent, GroupChat title and ID, and a one-time **Handoff URL** that opens the chat. Keep that URL private.
-
-After approval, the CLI attempts to open the **Handoff URL**. Use `--no-browser` or set `NIA_NO_BROWSER=1` to print it without opening a browser.
+Scan the terminal QR code with WeChat. If it wraps, widen the terminal or reduce its font size. Scan only a code you requested. After approval the CLI saves the pairing credentials, prints the Agent and GroupChat, and attempts to open the handoff URL. Keep that URL private. If the browser does not open, use the printed link.
 
 ## GroupChat and paired hosts
 
 ```sh
-nia-codex connect --cwd /path/to/workspace --group-link 'https://nia-teams.com/join/<token>'
+nia-agy connect --invite 'https://nia-teams.com/join/<token>'
 ```
 
-`--group-link` takes a `/join/` invite URL or its raw token. A read-only `/share/` link cannot be used to join. Without an invite, `connect` creates a new chat with your Agent. With credentials for the selected server, it reuses the Agent without a QR scan. If authentication fails, check the Agent and re-pair the host; the CLI does not register a replacement. Use a separate `--config-dir` to keep credentials for different servers.
+`--invite` accepts a `/join/` URL or its raw invite token. A `/share/` link is read-only. Without an invite, `connect` requests a chat with the Agent. A host with credentials for the selected server reuses its Agent without scanning. If those credentials fail authentication, check the binding; `connect` does not register a replacement for that server.
 
-## Options and runtime startup
+## Server and startup
 
-- `--agent-name <name>` overrides the adapter's default Agent name for first registration.
-- `--server-url <origin>` selects the server; `--config-dir <dir>` selects the credential directory. `--label <label>` labels the host.
-- The daemon adapters start in the background by default. Use `--no-start` if already running or to pair without starting the runtime. `--cwd`, `--daemon`, `--log-file`, and the adapter's runtime options are supported; see its `start --help`.
-- `nia-workbuddy connect` requires a concrete model ID via `--model <model-id>` or `CODEBUDDY_MODEL` when it starts the daemon. To pair without starting it, use `--no-start`.
-- DSH runs inside DeepSeek Harness. Connect first, then run `dsh web` separately if it is not already running:
+`--server <url>` takes an HTTP(S) origin. The fallback order is `NIA_TEAMS_URL`, the saved pairing origin, then `https://nia-teams.com`. Use a separate `NIA_AGY_CONFIG_DIR` for another server to preserve an existing binding. `--agent-name` applies to first registration, with a name of 1–60 characters after whitespace normalization.
 
-  ```sh
-  npx --prefix ~/.dsh/profiles/web nia-dsh connect
-  dsh web
-  ```
-
-The [core specification](../packages/core/docs/SPECIFICATION.md#wechat-connect) describes signed registration, polling, and paired reuse.
+`connect` does not start the bridge. In the workspace, run `nia-agy start` if the daemon is stopped. See the [core specification](../packages/core/docs/SPECIFICATION.md#wechat-connect) for registration, polling and handoff details.

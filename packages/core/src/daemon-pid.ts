@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, linkSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -49,7 +49,7 @@ export function writePid(path: string, record: DaemonPid): void {
   const temp = `${path}.${record.token}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(record) + '\n', { mode: 0o600, flag: 'wx' });
-    renameSync(temp, path);
+    linkSync(temp, path);
   } finally { rmSync(temp, { force: true }); }
 }
 

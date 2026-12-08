@@ -1,0 +1,1003 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readUsagePage, readUsageTail } from './gen-metadata.mjs';
+const MAX_RECENT_IDS = 4096;
+function remember(ids, id) {
+  ids.add(id);
+  if (ids.size > MAX_RECENT_IDS) ids.delete(ids.values().next().value);
+}
+
+const toolUpdates = new Set(['tool_call', 'tool_call_update']);
+const updates = new Set(['agent_thought_chunk', 'agent_message_chunk', ...toolUpdates]);
+const newStream = () => ({ thinking: false, calls: new Map() });
+const invoke = /^(?:Run )?invoke_subagent$/i;
+const clean = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) || undefined : undefined;
+function firstText(max, ...values) {
+  for (const value of values) {
+    const text = clean(value, max);
+    if (text) return text;
+  }
+}
+const invocationPrompt = entry => firstText(32_000, entry?.prompt, entry?.Prompt, entry?.task, entry?.Task,
+  entry?.description, entry?.Description);
+const invocationTitle = entry => firstText(200, entry?.title, entry?.Title, entry?.subagentName, entry?.SubagentName,
+  entry?.subagent_name, entry?.agentName, entry?.AgentName, entry?.agent_name, entry?.name, entry?.Name, entry?.role, entry?.Role);
+const nativeToolNames = new Map(Object.entries({
+  shell: ['run_command', 'running_command', 'execute_command'],
+  read: ['view_file', 'read_file'],
+  write: ['write_to_file', 'write_file'],
+  edit: ['replace_file_content', 'multi_replace_file_content', 'edit_file'],
+  ls: ['list_dir'],
+  grep: ['grep_search', 'find_by_name', 'search'],
+  web_fetch: ['read_url_content', 'fetch'],
+  web_search: ['search_web'],
+}).flatMap(([name, aliases]) => [name, ...aliases].map(alias => [alias, name])));
+const nativeToolKinds = new Map([['read', 'read'], ['edit', 'edit'], ['search', 'grep'], ['fetch', 'web_fetch']]);
+const isToolIdentifier = value => typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9_.-]/.test(value);
+function parseToolInput(input) {
+  if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* opaque ACP argument */ } }
+  if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) return { value: input };
+  return input;
+}
+function qualifiedMcpName(name) {
+  if (typeof name !== 'string') return;
+  const identifier = name.trim().replace(/^(?:MCP Tool|Run)\s+/i, '');
+  if (!isToolIdentifier(identifier)) return;
+  const qualified = /^mcp__([A-Za-z0-9_.-]+?)__(.+)$/.exec(identifier) ?? /^mcp_([A-Za-z0-9.-]+)_(.+)$/.exec(identifier);
+  if (qualified) return (qualified[1] === 'nia' ? qualified[2] : identifier).slice(0, 512);
+}
+const isInputRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function mergeToolInput(previous, patch) {
+  if (patch === undefined) return previous;
+  if (!previous) return patch;
+  // ACP updates may omit keys even inside a tool's arguments object.
+  const merged = { ...previous, ...patch };
+  for (const [key, value] of Object.entries(patch)) {
+    if (isInputRecord(value) && Object.hasOwn(previous, key) && isInputRecord(previous[key])) {
+      merged[key] = mergeToolInput(previous[key], value);
+    }
+  }
+  return merged;
+}
+function normalizeToolCall(update, rawInput, prior) {
+  const { title, kind } = update;
+  const rawName = update.toolName ?? update.tool ?? update.name ?? rawInput?.toolName ?? rawInput?.tool_name ?? rawInput?.tool ?? rawInput?.ToolName;
+  const titleText = typeof title === 'string' ? title : undefined;
+  const serverName = rawInput?.server ?? rawInput?.serverName ?? rawInput?.ServerName;
+  const wrappedName = serverName === 'nia' ? rawName ?? rawInput?.name : undefined;
+  const titledName = /^MCP Tool ([A-Za-z0-9_.-]+)$/.exec(titleText ?? '')?.[1];
+  const mcpName = [qualifiedMcpName(wrappedName) ?? wrappedName, qualifiedMcpName(titledName) ?? titledName,
+    qualifiedMcpName(rawName), qualifiedMcpName(titleText), prior?.mcpName]
+    .find(name => isToolIdentifier(name) && name.length <= 512);
+  if (mcpName) {
+    const previous = prior?.mcpName === mcpName ? prior.input : undefined;
+    const envelope = rawInput?.Arguments ?? rawInput?.args ?? rawInput?.parameters ?? rawInput?.input;
+    // An unwrapped nia_call_tool already has its own { name, arguments } payload.
+    const directCall = mcpName === 'nia_call_tool' && !wrappedName && envelope === undefined &&
+      (typeof rawInput?.name === 'string' || typeof previous?.name === 'string');
+    const patch = directCall ? rawInput : envelope ?? rawInput?.arguments ?? rawInput;
+    return { name: mcpName, mcpName, input: mergeToolInput(previous, parseToolInput(patch)) };
+  }
+
+  const isFileTitle = /^File\s/i.test(titleText ?? '');
+  const filePath = isFileTitle ? titleText?.slice(4).trim() || undefined : undefined;
+  const nativeAlias = value => typeof value === 'string'
+    ? nativeToolNames.get(value.trim().replace(/^(?:Run|Running)\s+/i, '').toLowerCase()) : undefined;
+  // An execute title is the command itself, which could also be a tool name (e.g. "ls").
+  // Other broad ACP kinds can describe several tools, e.g. "edit" for a file write.
+  const nativeName = kind === 'execute' ? 'shell' : nativeAlias(rawName) ?? prior?.nativeName ?? nativeAlias(titleText)
+    ?? nativeToolKinds.get(kind) ?? (isFileTitle ? 'read' : undefined);
+  if (nativeName) {
+    const previous = prior?.name === nativeName ? prior.input : undefined;
+    const input = { ...mergeToolInput(previous, rawInput) };
+    const path = rawInput?.path ?? rawInput?.Path ?? rawInput?.file_path ?? rawInput?.AbsolutePath ?? rawInput?.TargetFile;
+    const query = rawInput?.query ?? rawInput?.Query;
+    switch (nativeName) {
+      case 'shell':
+        input.command = rawInput?.command ?? rawInput?.cmd ?? rawInput?.CommandLine ?? rawInput?.command_line ?? rawInput?.commandLine
+          ?? previous?.command ?? titleText;
+        input.description = rawInput?.description ?? rawInput?.Description ?? previous?.description;
+        break;
+      case 'read': case 'write': case 'edit':
+        input.path = path ?? previous?.path ?? filePath;
+        break;
+      case 'ls':
+        input.path = path ?? rawInput?.DirectoryPath ?? rawInput?.directoryPath ?? previous?.path ?? filePath;
+        break;
+      case 'grep':
+        input.pattern = rawInput?.pattern ?? rawInput?.Pattern ?? previous?.pattern;
+        input.query = query ?? previous?.query;
+        input.path = path ?? rawInput?.SearchPath ?? rawInput?.searchPath ?? rawInput?.SearchDirectory ??
+          rawInput?.DirectoryPath ?? rawInput?.directoryPath ?? previous?.path;
+        break;
+      case 'web_fetch':
+        input.url = rawInput?.url ?? rawInput?.Url ?? rawInput?.URL ?? previous?.url;
+        break;
+      case 'web_search':
+        input.query = query ?? previous?.query;
+        break;
+    }
+    return { name: nativeName, nativeName, input };
+  }
+
+  const name = [rawName, titleText, prior?.name, kind].find(isToolIdentifier)?.slice(0, 128) ?? 'tool';
+  const label = titleText !== name ? clean(titleText?.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' '), 160) : undefined;
+  return { name, input: mergeToolInput(prior?.name === name ? prior.input : undefined, rawInput), label };
+}
+const isMissingSession = error => /^Session not found(?:: |$)/i.test(error.message);
+function atomicWrite(path, body) {
+  const tmp = `${path}.${randomUUID()}`;
+  try { writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' }); renameSync(tmp, path); }
+  finally { rmSync(tmp, { force: true }); }
+}
+
+function readLocalAgyToken(agyHome) {
+  try {
+    const { token } = JSON.parse(readFileSync(join(agyHome, 'antigravity-oauth-token'), 'utf8'));
+    const accessToken = typeof token?.access_token === 'string' ? token.access_token.trim() : '';
+    return { accessToken, hasRefreshToken: Boolean(token?.refresh_token), expiryMs: Date.parse(token?.expiry) };
+  } catch { return null; }
+}
+
+// ACP can reject an access-only OAuth token before its reported expiry.
+const tokenNearExpiry = token => Number.isFinite(token?.expiryMs) && token.expiryMs <= Date.now() + 120_000;
+const usableDiskToken = token => Boolean(token?.accessToken && (token.hasRefreshToken || (Number.isFinite(token.expiryMs) && !tokenNearExpiry(token))));
+const isReplacementToken = (disk, token) => usableDiskToken(disk) && disk.accessToken !== token.accessToken;
+const acpExited = Symbol('AGY ACP process exited');
+const continuationPrompt = '[System] AGY restarted before this turn finished. Review the resumed history and any interrupted subagents, then continue unfinished work without repeating completed steps.';
+const executorWarningLine = /^\s*⚠️?\s+(?:(?:agent\s+)?executor\s+error\s*:|oauth2:\s*token expired and refresh token is not set\b|request failed\b|rpc\s+error\s*:)/i;
+
+function authErrorCode(error) {
+  const status = error?.data?.status ?? error?.data?.statusCode ?? error?.status ?? error?.code;
+  const parts = [error?.message, error?.data?.details, error?.data?.message];
+  if (typeof error?.data === 'string') parts.push(error.data);
+  else if (error?.data && typeof error.data === 'object') {
+    try { parts.push(JSON.stringify(error.data)); } catch { /* ignore */ }
+  }
+  const message = parts.filter(Boolean).join('\n') || String(error ?? '');
+  if (/^(?:429|RESOURCE_EXHAUSTED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)429\b|\b(?:too many requests|resource[_ ]exhausted|quota[_ ]exhausted|quota exceeded|rate limit exceeded)\b/i.test(message)) return 'quota_exhausted';
+  if (/^(?:401|UNAUTHENTICATED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)401\b|\b(?:unauthenticated|unauthorized|authentication required|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
+}
+
+function terminateChild(child, signal = 'SIGTERM') {
+  if (!child) return;
+  if (child.pid) { try { process.kill(-child.pid, signal); return; } catch { /* Already stopped or no process group. */ } }
+  child.kill(signal);
+}
+
+export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy, profile,
+  stateDir, uplink, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000, orphanChildGraceMs = 30_000,
+  sqlite = { readConversationStates, readRootConversation, readUsagePage, readUsageTail }, logger = console }) {
+  const conversationDir = join(agyHome, 'conversations');
+  const cursor = join(stateDir, 'sessions', sessionId);
+  const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredTurns = new Set();
+  let child, runningToken, mainId, mainTurn, owningTurn, ready, model, watcher, scanTimer, scanWork;
+  let discoverAfter = 0, lastStartSeq = 0, cancelGeneration = 0, lastMainId, rootStream = newStream();
+  const invocations = new Map();
+  let turnAbort, promptAdmission, stoppingChild, recoveringPrompt;
+  let mainIdx = -1, commands = Promise.resolve(), queuedCommands = 0, busy = false, closed = false;
+  const heartbeat = setInterval(() => {
+    if (busy && owningTurn) uplink?.emit('heartbeat', { turnId: owningTurn });
+  }, heartbeatMs);
+  heartbeat.unref();
+  const warning = message => logger.warn(message);
+  const db = id => join(conversationDir, `${id}.db`);
+  const emit = (type, data) => uplink?.emit(type, data);
+  const printable = value => typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value);
+  const terminal = status => ['completed', 'failed', 'cancelled'].includes(status);
+  function emitChild(sub, type, data = {}) {
+    const event = { timestamp: Date.now(), ...data, turnId: sub.turnId };
+    if (sub.link) emit(type, { ...event, subagentToolCallId: sub.link.toolCallId });
+    else sub.pending.push([type, event]);
+  }
+  function linkChild(sub, link) {
+    sub.link = link;
+    if (link.synthetic) emit('tool_call_start', { turnId: sub.turnId, toolCallId: link.toolCallId,
+      name: 'subagent', input: { task: link.task ?? 'Subtask' } });
+    emitChild(sub, 'turn_start', { deliveryIds: [], model, meta: { task: link.task, title: link.title, mode: link.mode } });
+    for (const [type, data] of sub.pending.splice(0)) emitChild(sub, type, data);
+  }
+  function endThinking(state, publish) {
+    if (!state.thinking) return;
+    state.thinking = false;
+    publish('thinking_end');
+  }
+  function childLink(sub, toolCallId, info) {
+    const entry = info.entries?.find(item => cascadeRefs(item).includes(sub.id)) ??
+      (info.entries?.length === 1 ? info.entries[0] : info.input);
+    return { toolCallId, task: invocationPrompt(entry) ?? invocationPrompt(info.input),
+      title: invocationTitle(entry) ?? invocationTitle(info.input),
+      mode: firstText(64, entry?.mode, entry?.Mode, info.input?.mode, info.input?.Mode,
+        info.input?.taskMode, info.input?.TaskMode, info.input?.task_mode) };
+  }
+  function attachChildren() {
+    const pending = [...children.values()].filter(sub => !sub.link && sub.turnId === owningTurn);
+    const attach = (sub, toolCallId, info) => {
+      sub.invocation = info;
+      const link = childLink(sub, toolCallId, info);
+      link.synthetic = info.childId !== sub.id;
+      linkChild(sub, link);
+    };
+    // AGY invocation results can return one or more conversation IDs. Prefer
+    // explicit identifiers; use the real ACP call ID for a one-to-one link.
+    for (const sub of pending) {
+      const explicit = [...invocations].filter(([id, info]) => sub.parentToolCallId === id || info.refs.has(sub.id));
+      if (explicit.length !== 1) continue;
+      const [id, info] = explicit[0];
+      if (info.childId === undefined) info.childId = sub.id;
+      attach(sub, info.childId === sub.id ? id : sub.syntheticToolCallId, info);
+    }
+    const unmatched = pending.filter(sub => !sub.link);
+    const candidates = [...invocations].filter(([, info]) => !info.childId && !info.refs.size && (info.entries?.length ?? 0) <= 1);
+    for (const sub of unmatched) {
+      const matches = candidates.filter(([, info]) => {
+        const entry = info.entries?.[0] ?? info.input;
+        const task = invocationPrompt(entry) ?? invocationPrompt(info.input);
+        return !info.childId && task && task === clean(sub.prompt, 32_000);
+      });
+      if (matches.length !== 1) continue;
+      const [id, info] = matches[0];
+      info.childId = sub.id;
+      attach(sub, id, info);
+    }
+    const [only, ...other] = unmatched.filter(sub => !sub.link);
+    const remaining = candidates.filter(([, info]) => !info.childId);
+    if (only && other.length === 0 && remaining.length === 1 && !only.parentToolCallId) {
+      const [id, info] = remaining[0];
+      info.childId = only.id;
+      attach(only, id, info);
+    }
+  }
+  function cascadeRefs(value) {
+    if (typeof value === 'string') {
+      try { return cascadeRefs(JSON.parse(value)); } catch {
+        if (isCascadeId(value)) return [value];
+        return [...value.matchAll(/(?:conversation|cascade)\s+id:\s*`?([0-9a-f-]{36})/gi)].map(match => match[1]).filter(isCascadeId);
+      }
+    }
+    if (Array.isArray(value)) return value.flatMap(cascadeRefs);
+    if (!value || typeof value !== 'object') return [];
+    return Object.entries(value).flatMap(([key, id]) => {
+      if (/^(?:cascade|conversation|interaction|session)_?id$/i.test(key)) return isCascadeId(id) ? [id] : [];
+      return ['subagents', 'arguments', 'results', 'result', 'content', 'text'].includes(key.toLowerCase()) ? cascadeRefs(id) : [];
+    });
+  }
+  function applyUpdate(state, sid, turnId, update, sub) {
+    // Keep huge binary ACP blocks out of HTTP and Mongo.
+    if (Buffer.byteLength(JSON.stringify(update)) > 256 * 1024) {
+      const { sessionUpdate, toolCallId, title, kind, status, content, rawOutput } = update;
+      update = { sessionUpdate, toolCallId, title, kind, status,
+        ...((content || rawOutput !== undefined) ? { rawOutput: '[AGY content exceeds recording limit]' } : {}),
+      };
+    }
+    if (sub && update.sessionUpdate === 'user_message_chunk') {
+      if (update.content?.type === 'text' && typeof update.content.text === 'string') {
+        sub.prompt = ((sub.prompt ?? '') + update.content.text).slice(0, 32_000);
+        if (!sub.link) attachChildren();
+      }
+      return;
+    }
+    const { sessionUpdate, toolCallId, rawInput, rawOutput, status, content, title } = update;
+    const publish = (type, data) => sub ? emitChild(sub, type, data) : emit(type, { ...data, turnId });
+    if (sessionUpdate === 'agent_message_chunk' || sessionUpdate === 'agent_thought_chunk') {
+      if (content?.type !== 'text' || typeof content.text !== 'string' || !content.text) return;
+      if (sessionUpdate === 'agent_thought_chunk') {
+        if (!state.thinking) { state.thinking = true; publish('thinking_start'); }
+        publish('thinking_delta', { delta: content.text });
+      } else {
+        endThinking(state, publish);
+        publish('text_delta', { delta: content.text });
+      }
+      return;
+    }
+    if (typeof toolCallId !== 'string' || !toolCallId) return;
+    if (!sub && (invoke.test(title ?? '') || invocations.has(toolCallId))) {
+      const info = invocations.get(toolCallId) ?? { refs: new Set() };
+      const input = parseToolInput(rawInput);
+      if (input) {
+        info.input = mergeToolInput(info.input, parseToolInput(input.Arguments ?? input.arguments ?? input));
+        const entries = info.input.subagents ?? info.input.Subagents ?? info.input.SubAgents;
+        info.entries = Array.isArray(entries) ? entries : undefined;
+      }
+      for (const id of [...cascadeRefs(input), ...cascadeRefs(rawOutput), ...cascadeRefs(content)]) if (id !== sid) info.refs.add(id);
+      if (terminal(status)) info.status = status;
+      invocations.set(toolCallId, info);
+    }
+    const prior = state.calls.get(toolCallId);
+    const info = !sub && invocations.get(toolCallId);
+    const entry = info?.entries?.[0] ?? info?.input;
+    const { name, input, label, mcpName, nativeName } = info
+      ? { name: 'subagent', input: entry && { task: invocationPrompt(entry), title: invocationTitle(entry) } }
+      : normalizeToolCall(update, parseToolInput(rawInput), prior);
+    const output = name === 'subagent' ? '' : rawOutput !== undefined ? printable(rawOutput) : Array.isArray(content)
+      ? content.map(item => item?.content?.text ?? item?.text ?? printable(item)).filter(Boolean).join('\n') : printable(content);
+    if (!prior) {
+      endThinking(state, publish);
+      state.activityToolCallId = toolCallId;
+    }
+    if (!prior || (!prior.ended && (prior.name !== name || (input !== undefined && JSON.stringify(prior.input) !== JSON.stringify(input))))) {
+      publish('tool_call_start', { toolCallId, name, input: input ?? prior?.input ?? {} });
+      if (!prior || (!terminal(status) && state.activityToolCallId === toolCallId)) {
+        publish('activity', { toolName: name, ...(input && { arguments: input }), ...(label && { label }) });
+      }
+    }
+    const call = prior ?? { output: '' };
+    Object.assign(call, { name, mcpName, nativeName });
+    if (input !== undefined) call.input = input;
+    if (output) call.output = output;
+    if (terminal(status) && !call.ended) {
+      call.ended = true;
+      publish('tool_call_end', { toolCallId, output: call.output, ...(status !== 'completed' ? { error: status } : {}) });
+    }
+    state.calls.set(toolCallId, call);
+    if (!sub && invocations.has(toolCallId)) attachChildren();
+  }
+
+  const isActiveChild = running => !closed && running && child === running && !running.retiring;
+  function write(frame) { child?.process.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n'); }
+  function request(method, params, id = randomUUID()) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { rpcs.delete(id); reject(new Error(`AGY ACP ${method} timed out`)); }, 15_000);
+      if (method === 'session/prompt') clearTimeout(timer);
+      else timer.unref();
+      rpcs.set(id, { resolve, reject, timer });
+      write({ id, method, params });
+    });
+  }
+  const baseParams = systemPrompt => ({ cwd, mcpServers: [mcpServer],
+    ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
+  });
+  function startChild(token = readLocalAgyToken(agyHome)) {
+    mkdirSync(join(agyHome, 'agents'), { recursive: true, mode: 0o700 });
+    atomicWrite(join(agyHome, 'agents', 'nia.md'), profile);
+    runningToken = token;
+    const acp = spawnAgy(['acp', ...(dangerouslySkipPermissions ? ['--dangerously-skip-permissions'] : []), '--agent', 'nia']);
+    const running = child = { process: acp, retiring: false };
+    function fail() {
+      if (child !== running) return;
+      child = ready = model = runningToken = undefined;
+      lastMainId = mainId ?? lastMainId;
+      mainId = undefined;
+      if (!closed) {
+        attachChildren();
+        for (const sub of children.values()) {
+          sub.detached = true;
+          settleChild(sub, childStatus(sub));
+        }
+        wakeScan();
+      }
+      const error = new Error('AGY ACP process exited', { cause: acpExited });
+      for (const rpc of rpcs.values()) { clearTimeout(rpc.timer); rpc.reject(error); }
+      rpcs.clear();
+    }
+    acp.on('error', fail); acp.on('exit', fail);
+    acp.stdin.on('error', () => { if (child === running) { fail(); terminateChild(acp); } });
+    createInterface({ input: acp.stdout }).on('line', line => {
+      if (!isActiveChild(running)) return;
+      let frame;
+      try { frame = JSON.parse(line); } catch { return; }
+      if (frame.method === 'session/update' && frame.id === undefined) {
+        const sid = frame.params?.sessionId;
+        let update = frame.params?.update;
+        const childTurn = children.get(sid);
+        const lateRootReceipt = toolUpdates.has(update?.sessionUpdate) && rootStream.calls.has(update.toolCallId);
+        // AGY can include diagnostics in a text update and then return end_turn.
+        // Strip only diagnostic lines; surrounding model text counts as progress.
+        if (sid === mainId && mainTurn?.prompts.size && update?.sessionUpdate === 'agent_message_chunk'
+          && update.content?.type === 'text' && typeof update.content.text === 'string' && update.content.text.includes('⚠')) {
+          let warning;
+          const text = update.content.text.replace(/[^\r\n\u2028\u2029]+(?:\r\n|[\r\n\u2028\u2029])?/g, line => {
+            if (!executorWarningLine.test(line)) return line;
+            const message = line.trim();
+            if (!warning || authErrorCode(message)) warning = new Error(message);
+            return '';
+          });
+          if (warning) {
+            mainTurn.promptWarning = warning;
+            if (!text.trim()) return;
+            update = { ...update, content: { ...update.content, text } };
+          }
+        }
+        if (sid === mainId && mainTurn?.prompts.size && !lateRootReceipt && updates.has(update?.sessionUpdate)) {
+          const progress = toolUpdates.has(update.sessionUpdate) ? clean(update.toolCallId, 256)
+            : update.content?.type === 'text' && typeof update.content.text === 'string' && update.content.text.length;
+          if (progress) {
+            mainTurn.progressed = true;
+            promptAdmission?.confirm();
+          }
+        }
+        const turnId = sid === mainId ? mainTurn?.id ?? (lateRootReceipt ? owningTurn : undefined) : childTurn?.turnId;
+        if (!turnId || (!updates.has(update?.sessionUpdate) && !(childTurn && update?.sessionUpdate === 'user_message_chunk'))) return;
+        if (childTurn && childTurn.status === 'running') {
+          childTurn.parentToolCallId ??= clean(update._meta?.parentToolCallId ?? frame.params?._meta?.parentToolCallId, 256);
+          if (childTurn.parentToolCallId && !childTurn.link) attachChildren();
+          applyUpdate(childTurn.stream, sid, turnId, update, childTurn);
+        } else if (sid === mainId && turnId === owningTurn) applyUpdate(rootStream, sid, turnId, update);
+      } else if (frame.method && frame.id !== undefined) {
+        write({ id: frame.id, error: { code: -32601, message: 'Unsupported ACP client request' } });
+      } else if (rpcs.has(frame.id)) {
+        const rpc = rpcs.get(frame.id);
+        rpcs.delete(frame.id); clearTimeout(rpc.timer);
+        if (frame.error) rpc.reject(Object.assign(new Error(String(frame.error.message)), { code: frame.error.code, data: frame.error.data }));
+        else rpc.resolve(frame.result ?? {});
+      }
+    });
+    ready = request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.4.0-next.0' } });
+  }
+  async function scanUsage(sid, run, turnId) {
+    for (;;) {
+      const page = await sqlite.readUsagePage(db(sid), run.idx);
+      for (const { idx, data } of page) {
+        const record = parseGenMetadata(data, idx);
+        if (record) {
+          if (record.cascadeId !== sid || record.rootCascadeId !== (run.rootId ?? sid)) throw new Error('AGY usage cascade mismatch');
+          const { requestId, model, uncachedInput, cachedRead, output, thought, durationMs } = record;
+          const opaqueId = requestId.startsWith(`${sid}:`) ? createHash('sha256').update(requestId).digest('hex') : requestId;
+          const usage = { requestId: opaqueId, model, uncachedInput, cachedRead, output, thought, durationMs };
+          if (run.stream) emitChild(run, 'usage', usage);
+          else {
+            emit('usage', { ...usage, turnId });
+            run.inputTokens = uncachedInput + cachedRead;
+            if (output > 0 || thought > 0) run.progressed = true;
+          }
+          if (run.usage) for (const key of Object.keys(run.usage)) run.usage[key] += record[key];
+        }
+        run.idx = idx;
+      }
+      if (page.length < 8) return;
+    }
+  }
+  function scan() {
+    if (!busy || !(mainId || lastMainId) || closed) return Promise.resolve();
+    return scanWork ??= (async () => {
+      const current = mainTurn;
+      const rootId = mainId || lastMainId;
+      const scanningChild = child;
+      // Drain the old conversation even if its replacement is still initializing.
+      // Never subscribe old children on ACP until there is a bound root session.
+      // Creation discovery is independent of ACP output: idle/no-output children
+      // and children created during a parent tool are both observed.
+      let names = [];
+      try { names = readdirSync(conversationDir); }
+      catch { warning('AGY conversation discovery failed; retrying'); }
+      for (const name of names) {
+        if (!name.endsWith('.db')) continue;
+        const sid = name.slice(0, -3);
+        if (!isCascadeId(sid) || sid === rootId || seen.has(sid) || children.has(sid)) continue;
+        let parent;
+        try {
+          // A previous turn's children remain on disk after they age out of seen.
+          // Do not assign their historical usage to the new turn. Children still
+          // being tracked retain their original owner and are scanned below.
+          const { birthtimeMs } = statSync(db(sid));
+          if (birthtimeMs > 0 && birthtimeMs < discoverAfter) continue;
+          parent = await sqlite.readRootConversation(db(sid));
+        } catch { continue; }
+        if (child !== scanningChild) return;
+        if (!parent) continue;
+        if (parent !== rootId) { remember(seen, sid); continue; }
+        const sub = { id: sid, rootId, turnId: current?.id ?? owningTurn, idx: -1, loading: true, loaded: false, status: 'running',
+          stream: newStream(), pending: [], syntheticToolCallId: `agy-child-${randomUUID()}` };
+        children.set(sid, sub);
+        if (current && mainTurn === current) current.progressed = true;
+        if (!mainId || !isActiveChild(child)) { sub.loading = false; sub.detached = true; continue; }
+        void request('session/load', { sessionId: sid, ...baseParams() }).then(() => { sub.loaded = true; }, () => {
+          warning('AGY session/load failed; will retry child subscription');
+        }).finally(() => { sub.loading = false; });
+      }
+      attachChildren();
+      for (const sub of children.values()) reconcileAbortedChild(sub);
+      if (current && mainTurn === current) {
+        try { await scanUsage(rootId, current, current.id); }
+        catch { current.schemaError = true; warning('AGY main gen_metadata read/schema error; retrying'); }
+        mainIdx = current.idx;
+      }
+      const inactive = await sqlite.readConversationStates(join(agyHome, 'conversation_summaries.db'), [...children.keys()])
+        .catch(() => { warning('AGY conversation states unreadable; retrying'); return new Map(); });
+      for (const [id, sub] of children) {
+        try { await scanUsage(id, sub, sub.turnId); }
+        catch { warning('AGY child gen_metadata read/schema error'); }
+        // A steer can reopen the root while a child usage read is pending.
+        // Evaluate terminal evidence against the live turn after the last await.
+        const state = inactive.get(id);
+        const invocation = sub.invocation?.status;
+        const orphanTimedOut = orphanChildTimedOut();
+        // A completed invoke_subagent only dispatched the child; SQLite tracks its lifecycle.
+        const dispatchFailed = invocation === 'failed' || invocation === 'cancelled';
+        const done = sub.detached || dispatchFailed || Boolean(state) || orphanTimedOut;
+        if (!done) {
+          if (mainId && isActiveChild(child) && !sub.loaded && !sub.loading) {
+            sub.loading = true;
+            void request('session/load', { sessionId: id, ...baseParams() }).then(() => { sub.loaded = true; }, () => {}).finally(() => { sub.loading = false; });
+          }
+          continue;
+        }
+        if (!sub.link && mainTurn && !sub.detached) continue;
+        if (orphanTimedOut && !sub.detached && !dispatchFailed && !state && sub.status === 'running') {
+          write({ method: 'session/cancel', params: { sessionId: sub.id } });
+        }
+        settleChild(sub, childStatus(sub, state));
+        children.delete(id); remember(seen, id);
+      }
+    })().catch(() => warning('AGY conversation scan failed; retrying')).finally(() => { scanWork = undefined; });
+  }
+  function childStatus(sub, state) {
+    const invocation = sub.invocation?.status;
+    if (state === 'cancelled' || invocation === 'cancelled') return 'cancelled';
+    if (invocation === 'failed') return 'error';
+    return state ? 'complete' : 'error';
+  }
+  function settleChild(sub, status) {
+    if (sub.status !== 'running') return;
+    if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true, task: clean(sub.prompt, 32_000) });
+    sub.status = status;
+    closeOutput(sub.stream, (type, data) => emitChild(sub, type, data));
+    if (status === 'error') emitChild(sub, 'error', { message: 'AGY subtask failed' });
+    emitChild(sub, 'turn_end', { stopReason: status === 'complete' ? 'end_turn' : status });
+    if (sub.link.synthetic) emit('tool_call_end', { turnId: sub.turnId, toolCallId: sub.link.toolCallId,
+      ...(status !== 'complete' ? { error: status } : {}) });
+  }
+  function closeOutput(state, publish) {
+    endThinking(state, publish);
+    for (const [toolCallId, call] of state.calls) if (!call.ended) {
+      call.ended = true;
+      publish('tool_call_end', { toolCallId, output: call.output, error: 'Tool stopped before reporting a result' });
+    }
+  }
+  function reconcileAbortedChild(sub) {
+    if (turnAbort?.turnId !== sub.turnId || sub.status !== 'running') return;
+    write({ method: 'session/cancel', params: { sessionId: sub.id } });
+    // Settle the UI immediately; keep tracking the SQLite cursor until ACP is
+    // idle, so usage committed during cancellation still bills normally.
+    settleChild(sub, turnAbort.status);
+  }
+  function abortTurnChildren(turnId, status) {
+    if (!turnId) return;
+    turnAbort = { turnId, status: turnAbort?.turnId === turnId && turnAbort.status === 'cancelled' ? 'cancelled' : status };
+    attachChildren();
+    for (const sub of children.values()) reconcileAbortedChild(sub);
+    wakeScan();
+  }
+  function wakeScan() {
+    if (!busy || scanTimer) return;
+    scanTimer = setTimeout(() => { scanTimer = undefined; void scan().then(maybeIdle); }, 120);
+    scanTimer.unref();
+  }
+  let finishedAt;
+  const rootFinishedFor = ms => !mainTurn && finishedAt !== undefined && Date.now() - finishedAt >= ms;
+  // Two polling intervals allow final receipts and usage to arrive before idle.
+  const rootDrainElapsed = () => rootFinishedFor(scanMs * 2);
+  // Children can outlive the root prompt; give them time to finish on their own.
+  const orphanChildTimedOut = () => rootFinishedFor(orphanChildGraceMs);
+  function maybeIdle() {
+    if (!busy || children.size || !rootDrainElapsed()) return;
+    busy = false;
+    closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
+    rootStream = newStream();
+    invocations.clear();
+    emit('idle', { turnId: owningTurn });
+    owningTurn = turnAbort = undefined;
+  }
+  const poll = setInterval(() => { if (busy) void scan().then(maybeIdle); }, scanMs);
+  poll.unref();
+  function stopForTokenRotation() {
+    if (stoppingChild || !child) return stoppingChild;
+    // ACP may still flush stdout while its process is stopping. Revoke its
+    // access to turn state before signaling it, even if it later fails to exit.
+    child.retiring = true;
+    const running = child.process;
+    stoppingChild = new Promise((resolve, reject) => {
+      let timer;
+      const settle = error => {
+        clearTimeout(timer);
+        running.off('exit', exited);
+        running.off('error', failed);
+        if (error) reject(error);
+        else resolve();
+      };
+      const exited = () => settle();
+      const failed = () => settle(new Error('AGY ACP did not stop for credential rotation'));
+      running.once('exit', exited);
+      running.once('error', failed);
+      function signalChild(signal, waitMs, onTimeout) {
+        timer = setTimeout(onTimeout, waitMs);
+        try { terminateChild(running, signal); } catch { failed(); }
+      }
+      signalChild('SIGTERM', 5_000, () => signalChild('SIGKILL', 1_000, failed));
+    }).finally(() => { stoppingChild = undefined; });
+    return stoppingChild;
+  }
+  async function rotateSession(cmd, checkCurrent, resumeId, requiresToken) {
+    await stopForTokenRotation();
+    if (scanWork) await scanWork;
+    await scan();
+    checkCurrent();
+    await ensureSession(cmd, checkCurrent, resumeId, requiresToken);
+  }
+  function recoverPrompt(turn, cmd, signal, checkCurrent, resumeId, requiresToken, onFailure, onResume) {
+    // Abandon every RPC on the stopped process before it can report an exit.
+    // Keep steers behind recovery until the replacement is ready or fails.
+    const pending = turn.prompts = new Set();
+    turn.promptWarning = undefined;
+    const controller = new AbortController();
+    let cancel;
+    const cancelled = new Promise((_, reject) => {
+      cancel = () => {
+        controller.abort(new Error('AGY dispatch cancelled'));
+        reject(controller.signal.reason);
+      };
+    });
+    const guard = () => { controller.signal.throwIfAborted(); checkCurrent(); };
+    const recovery = recoveringPrompt = { cancel };
+    recovery.done = (async () => {
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        await Promise.race([cancelled, Promise.resolve().then(() => {
+          guard();
+          return rotateSession(cmd, guard, resumeId, requiresToken);
+        })]);
+        guard();
+        onResume?.();
+      } catch (error) {
+        await onFailure(error, pending);
+        return error;
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+        if (recoveringPrompt === recovery) recoveringPrompt = undefined;
+      }
+    })();
+    return recovery.done;
+  }
+  async function ensureSession(cmd, checkCurrent, resumeId, requiresToken) {
+    if (stoppingChild || child?.retiring) {
+      await stopForTokenRotation();
+      checkCurrent();
+    }
+    if (!child) {
+      const disk = readLocalAgyToken(agyHome);
+      if (requiresToken && !usableDiskToken(disk)) throw new Error('Local AGY credential unavailable');
+      startChild(disk);
+    }
+    await ready;
+    checkCurrent();
+    if (!mainId) {
+      let saved, cascadeId, idx = -1;
+      try { saved = readFileSync(cursor, 'utf8').trim(); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      if (isCascadeId(saved)) {
+        try {
+          const result = await request('session/resume', { sessionId: saved, ...baseParams(cmd.systemPrompt) });
+          cascadeId = result.sessionId ?? saved;
+        } catch (error) { if (!isMissingSession(error)) throw error; }
+        checkCurrent();
+      }
+      if (resumeId && cascadeId !== resumeId) throw new Error('AGY could not resume the interrupted conversation');
+      if (cascadeId) {
+        idx = cascadeId === lastMainId ? mainIdx : await sqlite.readUsageTail(db(cascadeId));
+        checkCurrent();
+        // History from an old runner/conversation is already accounted for by
+        // that run; do not subscribe/rebill completed pre-existing children.
+        for (const name of readdirSync(conversationDir)) {
+          const id = name.slice(0, -3);
+          if (!mainTurn && name.endsWith('.db') && isCascadeId(id)) remember(seen, id);
+        }
+      } else {
+        cascadeId = (await request('session/new', baseParams(cmd.systemPrompt))).sessionId;
+        checkCurrent();
+      }
+      if (!isCascadeId(cascadeId)) throw new Error('Missing AGY ACP session ID');
+      mkdirSync(join(stateDir, 'sessions'), { recursive: true, mode: 0o700 });
+      atomicWrite(cursor, cascadeId);
+      mkdirSync(conversationDir, { recursive: true, mode: 0o700 });
+      if (!watcher) {
+        watcher = watch(conversationDir, { persistent: false }, wakeScan);
+        watcher.on('error', () => watcher?.close());
+      }
+      mainId = lastMainId = cascadeId;
+      mainIdx = idx;
+    }
+    const cliModel = cmd.model?.replace(/^agy-sandbox\//, '');
+    if (cliModel && model !== cliModel) {
+      // An in-flight model change invalidates the cached value even if its
+      // dispatch is canceled before ACP replies.
+      model = undefined;
+      await request('session/set_model', { sessionId: mainId, modelId: cliModel });
+      checkCurrent();
+      model = cliModel;
+    }
+  }
+  function reconcile(usage, turn) {
+    if (!usage) return;
+    const token = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    const [inputTokens, outputTokens, cachedReadTokens, thoughtTokens] = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'thoughtTokens'].map(key => token(usage[key]));
+    const acp = { uncachedInput: inputTokens, output: outputTokens, cachedRead: cachedReadTokens, thought: thoughtTokens };
+    const sqlite = turn.usage;
+    const matches = outputTokens === sqlite.output && cachedReadTokens === sqlite.cachedRead && thoughtTokens === sqlite.thought
+      && (inputTokens === sqlite.uncachedInput || inputTokens === sqlite.uncachedInput + sqlite.cachedRead);
+    return { acp, sqlite, matches, schemaError: !!turn.schemaError };
+  }
+  async function finish(turn, pending, { stopReason, error, errorCode, deliveryIds }) {
+    const ownsPrompt = () => !closed && mainTurn === turn && turn.prompts === pending && !pending.size;
+    if (!ownsPrompt()) return;
+    await scan();
+    if (!ownsPrompt()) return;
+    // Force one post-response scan: another scan might have read before ACP's
+    // commit. Keep a schema failure visible instead of pretending zero usage.
+    await scan();
+    if (!ownsPrompt()) return;
+    if (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled') {
+      stopReason = 'cancelled';
+      error = errorCode = undefined;
+    }
+    const reconciliation = reconcile(turn.outcome?.usage, turn);
+    if (stopReason === 'cancelled') abortTurnChildren(turn.id, 'cancelled');
+    else if (error || errorCode || stopReason === 'error') abortTurnChildren(turn.id, 'error');
+    mainTurn = undefined;
+    finishedAt = Date.now();
+    endThinking(rootStream, type => emit(type, { turnId: turn.id }));
+    if (error || errorCode || stopReason === 'error') emit('error', { turnId: turn.id, message: 'AGY prompt failed',
+      ...(errorCode ? { errorCode } : {}), ...(deliveryIds ? { deliveryIds } : {}),
+    });
+    emit('turn_end', { turnId: turn.id, stopReason: error || errorCode ? 'error' : stopReason, model, inputTokens: turn.inputTokens,
+      ...(reconciliation ? { meta: { reconciliation } } : {}) });
+    wakeScan();
+  }
+  function accept(cmd, signal) {
+    if (closed || cmd.sessionId !== sessionId) throw new Error('Invalid resident session');
+    if (cmd.type === 'cancel') {
+      cancelGeneration++;
+      // Future dispatches must not wait for an abandoned initialization to
+      // settle. checkCurrent fences its continuation before it can publish.
+      commands = Promise.resolve();
+      recoveringPrompt?.cancel();
+      promptAdmission?.reject(new Error('AGY dispatch cancelled'));
+      if (mainId) write({ method: 'session/cancel', params: { sessionId: mainId } });
+      abortTurnChildren(owningTurn, 'cancelled');
+      return;
+    }
+    if (cmd.type !== 'dispatch') throw new Error('Invalid resident command');
+    const generation = cancelGeneration;
+    queuedCommands++;
+    const cancelled = () => closed || generation !== cancelGeneration || signal?.aborted;
+    const checkCurrent = () => {
+      if (cancelled()) throw new Error('AGY dispatch cancelled');
+    };
+    const dispatch = commands.then(async () => {
+      if (recoveringPrompt) await recoveringPrompt.done;
+      checkCurrent();
+      const steer = busy && owningTurn === cmd.turnId;
+      const key = id => `${cmd.turnId}:${id}`;
+      const unhandled = cmd.deliveries.filter(({ id }) => !deliveries.has(key(id)));
+      if (!unhandled.length) return;
+      const deliveryIds = unhandled.map(({ id }) => id);
+      const messageIds = [...new Set(unhandled.flatMap(({ messageId }) => messageId ? [messageId] : []))];
+      let interrupted;
+      try {
+        if (!child && lastMainId && busy) {
+          if (scanWork) await scanWork;
+          await scan();
+          if (recoveringPrompt) await recoveringPrompt.done;
+          checkCurrent();
+        }
+        if ((!busy || !mainTurn || tokenNearExpiry(runningToken)) && runningToken && !runningToken.hasRefreshToken) {
+          // Failed server sync invalidates this file. Do not dispatch using the
+          // cached credential in its absence.
+          const disk = readLocalAgyToken(agyHome);
+          if ((!disk?.accessToken && mainTurn) || isReplacementToken(disk, runningToken)) {
+            interrupted = mainTurn;
+            if (interrupted) {
+              const failure = await recoverPrompt(interrupted, cmd, signal, checkCurrent, mainId ?? lastMainId, true, async (error, pending) => {
+                if (cancelled()) await finish(interrupted, pending, { stopReason: 'cancelled' });
+                else {
+                  const failedIds = interrupted.id === cmd.turnId ? deliveryIds : undefined;
+                  for (const id of failedIds ?? []) remember(deliveries, key(id));
+                  const previous = interrupted.outcome?.deliveryIds;
+                  await finish(interrupted, pending, { error, errorCode: authErrorCode(error),
+                    deliveryIds: previous && failedIds ? [...previous, ...failedIds] : previous ?? failedIds });
+                }
+              });
+              checkCurrent();
+              if (failure) {
+                if (interrupted.id !== cmd.turnId) throw failure;
+                return;
+              }
+            } else await rotateSession(cmd, checkCurrent);
+          } else if (!disk?.accessToken) throw new Error('Local AGY credential unavailable');
+          else await ensureSession(cmd, checkCurrent);
+        } else await ensureSession(cmd, checkCurrent);
+      } catch (error) {
+        checkCurrent();
+        const errorCode = !busy ? authErrorCode(error) : undefined;
+        if (!errorCode) throw error;
+        for (const deliveryId of deliveryIds) remember(deliveries, key(deliveryId));
+        emit('error', { turnId: cmd.turnId, message: 'AGY session setup failed', errorCode, deliveryIds });
+        emit('turn_end', { turnId: cmd.turnId, stopReason: 'error' });
+        emit('idle', { turnId: cmd.turnId });
+        return;
+      }
+      if (recoveringPrompt) await recoveringPrompt.done;
+      checkCurrent();
+      if (steer && (!busy || cmd.turnId !== owningTurn)) throw new Error('AGY turn is no longer active');
+      if (!busy || owningTurn !== cmd.turnId) {
+        // Finish reporting the old turn before rebinding the resident ACP session.
+        if (scanWork) await scanWork;
+        if (recoveringPrompt) await recoveringPrompt.done;
+        checkCurrent();
+        rootStream = newStream();
+        invocations.clear();
+        mainTurn = undefined;
+        owningTurn = cmd.turnId;
+        turnAbort = undefined;
+        // Linux file birth timestamps can use a coarse clock.
+        discoverAfter = Date.now() - 20;
+      }
+      const turn = mainTurn ??= { id: cmd.turnId, idx: mainIdx, prompts: new Set(),
+        usage: { uncachedInput: 0, cachedRead: 0, output: 0, thought: 0 } };
+      busy = true;
+      const originalText = unhandled.map(item => item.text).join('\n\n');
+      let initialText = originalText;
+      const turnCancelled = () => cancelled() || (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled');
+      if (interrupted === turn && turn.progressed && !turnCancelled() && !recoveredTurns.has(turn.id)) {
+        remember(recoveredTurns, turn.id);
+        initialText = `${continuationPrompt}\n\n${originalText}`;
+      }
+      // Progress or a successful reply proves admission. AGY can answer a
+      // prompt it interleaves before the underlying model turn has ended.
+      const admitted = new Promise((resolve, reject) => {
+        const admission = promptAdmission = {
+          steer, originalText, cmd, signal, checkCurrent, turnCancelled,
+          isPending: () => promptAdmission === admission,
+          confirm() {
+            // Progress from the retiring process or session/resume cannot
+            // admit a delivery before its replacement prompt has been sent.
+            if (!admission.isPending() || mainTurn !== turn || admission.promptSet !== turn.prompts) return;
+            if (signal?.aborted) { admission.reject(new Error('AGY dispatch cancelled')); return; }
+            promptAdmission = undefined;
+            for (const id of deliveryIds) remember(deliveries, key(id));
+            lastStartSeq = emit('turn_start', { turnId: turn.id, model, deliveryIds });
+            if (steer) {
+              endThinking(rootStream, type => emit(type, { turnId: turn.id }));
+              emit('interleave_start', { turnId: turn.id, messageIds });
+            }
+            for (const deliveryId of deliveryIds) emit('ack', { turnId: turn.id, deliveryId });
+            if (messageIds.length) emit('messages_consumed', { turnId: turn.id, messageIds });
+            resolve();
+          },
+          reject(error) { admission.fail(error)?.notify(); },
+          fail(error, terminal) {
+            if (!admission.isPending()) return;
+            promptAdmission = undefined;
+            if (terminal) for (const id of deliveryIds) remember(deliveries, key(id));
+            return { deliveryIds: terminal ? deliveryIds : undefined, notify: () => terminal ? resolve() : reject(error) };
+          },
+        };
+        let pending, id;
+        const sendPrompt = (text, owner = admission) => {
+          pending = owner.promptSet = turn.prompts;
+          id = randomUUID();
+          pending.add(id);
+          return request('session/prompt', { sessionId: mainId, prompt: [{ type: 'text', text }] }, id).then(
+            result => ({ result }), error => ({ error }),
+          );
+        };
+        const ownsPrompt = () => !closed && mainTurn === turn && turn.prompts === pending;
+        const classify = (failure, response) => {
+          if (failure || response?.error || response?.stopReason === 'error') return authErrorCode(failure ?? response.error ?? response);
+        };
+        const settle = async (owner, result, error, errorCode, terminalRestart) => {
+          if (!ownsPrompt() || owner.promptSet !== pending) return;
+          const aborted = owner.turnCancelled();
+          const stopReason = aborted ? 'cancelled' : result?.stopReason;
+          if (aborted) error = errorCode = undefined;
+          else if (result?.error && !error) error = new Error('AGY returned a prompt error');
+          const failed = error || errorCode || stopReason === 'error';
+          const cancelled = stopReason === 'cancelled';
+          if (!failed && !cancelled) owner.confirm();
+          // Stop reason and usage have independent sources: an error or
+          // cancellation can supersede a successful reply without replacing its usage.
+          const rank = cancelled ? 4 : failed ? 3 : result?.usage ? 2 : stopReason && stopReason !== 'end_turn' ? 1 : 0;
+          const outcome = turn.outcome ??= { rank: -1 };
+          if (rank >= outcome.rank) Object.assign(outcome, { rank, stopReason, error, errorCode });
+          if (result?.usage) outcome.usage = result.usage;
+          let rejection;
+          if (owner.isPending()) {
+            // A terminal restart failure must not replay an unadmitted delivery on SSE reconnect.
+            rejection = owner.fail(error ?? new Error(aborted ? 'AGY dispatch cancelled' : 'AGY prompt ended before admission'),
+              !aborted && (errorCode || (terminalRestart && failed)));
+            if (rejection?.deliveryIds) outcome.deliveryIds = [...(outcome.deliveryIds ?? []), ...rejection.deliveryIds];
+          }
+          pending.delete(id);
+          try {
+            // Replacing the empty set fences an older finish() if a new steer
+            // arrives (and even settles) while the final usage scans are running.
+            if (!pending.size) await finish(turn, turn.prompts = new Set(), turn.outcome);
+          } finally { rejection?.notify(); }
+        };
+        const takeWarning = () => {
+          const warning = turn.promptWarning;
+          turn.promptWarning = undefined;
+          return warning;
+        };
+        const prompt = async () => {
+          const token = runningToken;
+          const resumeId = mainId;
+          let { result, error } = await sendPrompt(initialText);
+          if (!ownsPrompt()) return;
+          const warning = takeWarning();
+          error ??= warning;
+          let errorCode = classify(error, result);
+          const failed = error || result?.error || result?.stopReason === 'error';
+          const exited = error?.cause === acpExited;
+          const credentialFailed = token && !token.hasRefreshToken && (errorCode === 'auth_invalid' || (failed && !errorCode));
+          // Dispatches are serialized until admission, so at most one old
+          // prompt still has a waiting dispatch. Give its admission to recovery
+          // before replacing the batch; the abandoned RPC will not settle it.
+          let owner = admission;
+          const recoveryOwner = promptAdmission?.promptSet === pending ? promptAdmission : admission;
+          if (resumeId && !recoveryOwner.turnCancelled() && !recoveredTurns.has(turn.id) && (exited || credentialFailed)) {
+            const disk = readLocalAgyToken(agyHome);
+            const requiresToken = Boolean(token && !token.hasRefreshToken);
+            if (exited || isReplacementToken(disk, token)) {
+              remember(recoveredTurns, turn.id);
+              const renewalErrorCode = errorCode;
+              owner = recoveryOwner;
+              let retry;
+              const failure = await recoverPrompt(turn, owner.cmd, owner.signal, owner.checkCurrent, resumeId, requiresToken, (err, recoveryPending) => {
+                // No replacement RPC was sent, but the transferred admission
+                // still belongs to this recovery batch for terminal settlement.
+                pending = owner.promptSet = recoveryPending;
+                return settle(owner, undefined, err, classify(err) ?? (!runningToken ? renewalErrorCode : undefined), true);
+              }, () => {
+                // Preserve a new steer whose delivery was not yet admitted,
+                // while relying on resumed history for work already started.
+                const continuation = owner.steer && owner.isPending() ? `${continuationPrompt}\n\n${owner.originalText}` : continuationPrompt;
+                retry = sendPrompt(turn.progressed ? continuation : owner.originalText, owner);
+              });
+              if (failure) return;
+              ({ result, error } = await retry);
+              if (!ownsPrompt()) return;
+              const warning = takeWarning();
+              error ??= warning;
+              errorCode = classify(error, result);
+              if (error && !runningToken) errorCode ??= renewalErrorCode;
+            }
+          }
+          await settle(owner, result, error, errorCode, exited || recoveredTurns.has(turn.id));
+        };
+        void prompt().catch(() => warning('AGY prompt completion failed'));
+      });
+      wakeScan();
+      await admitted;
+    }).finally(() => { queuedCommands--; });
+    // The team stream reconnects and replays unacknowledged work on failure;
+    // later resident commands must still be able to use this queue.
+    commands = dispatch.catch(() => {});
+    return dispatch;
+  }
+
+  async function getTurnId() {
+    const running = child;
+    if (!isActiveChild(running) || !busy || !mainId || !owningTurn || turnAbort?.turnId === owningTurn) throw new Error('No active AGY turn');
+    const turnId = owningTurn;
+    const generation = cancelGeneration;
+    // The MCP process validates the invocation before requesting the current turn.
+    // A tool request does not prove admission for a steer or a pending resume.
+    if (mainTurn?.prompts.size) {
+      if (promptAdmission && !promptAdmission.steer) promptAdmission.confirm();
+      mainTurn.progressed = true;
+    }
+    await uplink.waitForAck(lastStartSeq);
+    if (!isActiveChild(running) || !busy || !mainId || owningTurn !== turnId || generation !== cancelGeneration || turnAbort?.turnId === turnId) throw new Error('No active AGY turn');
+    return turnId;
+  }
+  return { accept, getTurnId, scan, isActive: () => busy || queuedCommands > 0, close() {
+    closed = true;
+    recoveringPrompt?.cancel();
+    promptAdmission?.reject(new Error('AGY resident closed'));
+    clearInterval(poll); clearInterval(heartbeat); clearTimeout(scanTimer);
+    watcher?.close();
+    return stopForTokenRotation();
+  } };
+}

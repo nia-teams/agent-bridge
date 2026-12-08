@@ -1,8 +1,10 @@
-import { createHash, sign } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import type { Challenge } from './types.js';
 
-export function stableExternalAgentThreadId(groupChatId: string, teamId: string): string {
-  return `nia-gc-${createHash('sha256').update(`${groupChatId}:${teamId}`).digest('base64url').slice(0, 24)}`;
+export function generateEd25519KeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return { publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString().trim(),
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() };
 }
 export function registrationMessage(pairingId: string, teamId: string, nonce: string, userId: string): string {
   return ['nia-agent-bridge-register-v1', pairingId, teamId, nonce, userId].join('\n');

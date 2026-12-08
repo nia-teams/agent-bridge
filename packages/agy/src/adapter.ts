@@ -1,0 +1,45 @@
+import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
+import type { SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
+import { AGENT_MD } from './profile.js';
+import { createResidentRunner } from './resident.mjs';
+
+export interface AgyAdapterOptions {
+  binary: string;
+  stateDir: string;
+  cwd?: string;
+  agyHome?: string;
+  scanMs?: number;
+  dangerouslySkipPermissions?: boolean;
+}
+export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyAdapterOptions): Promise<SessionAdapter> {
+  const { sessionId, baseUrl, tokenFile, contract, uplink } = options;
+  const cwd = agy.cwd ?? process.cwd();
+  const agyHome = agy.agyHome ?? join(homedir(), '.gemini', 'antigravity-cli');
+  let runner: ReturnType<typeof createResidentRunner> | undefined;
+  const mcp = await createMcpSession({ tools: contract.tools, getTurnId: async () => {
+    if (!runner) throw new Error('AGY runner unavailable');
+    return runner.getTurnId();
+  } });
+  try {
+    const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
+      dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: AGENT_MD, logger: console, sqlite: undefined,
+      mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
+        NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
+        NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,
+      }).map(([name, value]) => ({ name, value })) },
+      spawnAgy: (args: string[]) => {
+        const command = executableCommand(agy.binary, args);
+        return spawn(command.file, command.args, { ...command.options, cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
+      },
+    });
+    return {
+      async dispatch(command, signal) { await resident.accept({ ...command, model: contract.model, systemPrompt: contract.systemPrompt }, signal); },
+      cancel() { void resident.accept({ type: 'cancel', sessionId }); },
+      isActive: resident.isActive,
+      async close() { try { await resident.close(); } finally { await mcp.close(); } },
+    };
+  } catch (error) { await mcp.close(); throw error; }
+}
