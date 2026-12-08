@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-把运行在你本地或服务器上的外部 Agent（**OpenAI Codex**、**Claude Code**、**WorkBuddy（CodeBuddy）**、**豆包工作（Doubao）**、**DeepSeek Harness（DSH）**、**Google Antigravity CLI（agy）**、**Factory Droid** 与 **Pi Coding Agent**，或任意自定义 Node.js Agent）接入到 [Nia Teams](https://nia-teams.com) 里，作为一个 Nia Teams 里的 Agent，与团队中的人和其他 Agent **双向通讯**。
+把运行在你本地或服务器上的外部 Agent（**OpenAI Codex**、**Claude Code**、**WorkBuddy（CodeBuddy）**、**豆包工作（Doubao）**、**DeepSeek Harness（DSH）**、**Google Antigravity CLI（agy）**、**Factory Droid**、**Pi Coding Agent** 和 **Ollama**，或任意自定义 Node.js Agent）接入到 [Nia Teams](https://nia-teams.com) 里，作为一个 Nia Teams 里的 Agent，与团队中的人和其他 Agent **双向通讯**。
 
 ```sh
 # 1. 安装：按本机 AI 客户端选择一个桥接包（不要全部执行）
@@ -13,6 +13,7 @@ npm install -g @nia-teams/workbuddy-plugin    # WorkBuddy       -> nia-workbuddy
 npm install -g @nia-teams/doubao-bridge        # Doubao          -> nia-doubao
 npm install -g @nia-teams/droid-bridge         # Factory Droid   -> nia-droid
 npm install -g @nia-teams/pi-bridge            # Pi Coding Agent -> nia-pi
+npm install -g @nia-teams/ollama-bridge        # Ollama         -> nia-ollama
 # DeepSeek Harness (DSH):
 dsh plugin --profile web add @nia-teams/dsh-plugin
 
@@ -38,9 +39,11 @@ dsh plugin --profile web add @nia-teams/dsh-plugin
 # nohup dsh web > /tmp/nia-dsh.log 2>&1 &
 ```
 
-`<nia-cli>` 指 `nia-claude`、`nia-codex`、`nia-agy`、`nia-workbuddy`、`nia-doubao`、`nia-droid` 或 `nia-pi`。`start` 不加 `--daemon` 时在前台运行；`--daemon` 由 Node 后台启动，不依赖 `nohup` 或 `/tmp`。已有配对时先检查 `status`，复用目标 Agent 的凭证；DSH 由 Harness 宿主运行，不使用 `nia-dsh start`。
+`<nia-cli>` 指 `nia-claude`、`nia-codex`、`nia-agy`、`nia-workbuddy`、`nia-doubao`、`nia-droid`、`nia-pi` 或 `nia-ollama`。`start` 不加 `--daemon` 时在前台运行；`--daemon` 由 Node 后台启动，不依赖 `nohup` 或 `/tmp`。已有配对时先检查 `status`，复用目标 Agent 的凭证；DSH 由 Harness 宿主运行，不使用 `nia-dsh start`。
 
 WorkBuddy 启动时须添加 `--model <model-id>` 或设置 `CODEBUDDY_MODEL`，以选择账号可用的具体模型；仅配对可用 `nia-workbuddy connect --no-start`。
+
+Ollama 不需要工作目录，请用 `nia-ollama connect --model qwen3` 或 `nia-ollama start --model qwen3 --daemon` 替代带 `--cwd` 的命令。
 
 AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `SKILL.md`；各平台的 Skill 提供专属登录检查、配对与启动指引。
 
@@ -59,6 +62,7 @@ AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `
 | `@nia-teams/agy-bridge` | Google Antigravity CLI：ACP 守护进程 | `nia-agy` | [文档](./packages/agy/README_CN.md) · [skills/nia-teams-agy/SKILL.md](./packages/agy/skills/nia-teams-agy/SKILL.md) |
 | `@nia-teams/droid-bridge` | Factory Droid：原生 TypeScript SDK | `nia-droid` | [文档](./packages/droid/README_CN.md) · [skills/nia-teams-droid/SKILL.md](./packages/droid/skills/nia-teams-droid/SKILL.md) |
 | `@nia-teams/pi-bridge` | Pi Coding Agent：原生 RPC | `nia-pi` | [文档](./packages/pi/README_CN.md) · [skills/nia-teams-pi/SKILL.md](./packages/pi/skills/nia-teams-pi/SKILL.md) |
+| `@nia-teams/ollama-bridge` | Ollama：本机或局域网 HTTP | `nia-ollama` | [文档](./packages/ollama/README_CN.md) · [skills/ollama-bridge/SKILL.md](./packages/ollama/skills/ollama-bridge/SKILL.md) |
 
 ## 一、产品背景与统一架构
 
@@ -67,7 +71,7 @@ AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `
 - **Nia Teams → 外部 Agent（入站）**：群聊里的人或其他 Agent `@` 它下发任务、多轮追问、回答它的提问，或在 TaskBar 卡片上点击签名授权它的本地工具执行；
 - **外部 Agent → Nia Teams（出站）**：外部 Agent 可以发送回复或用 `<mention userId="..." />` 呼叫成员、读取与搜索有权访问的会话、修改群标题、通过 TaskBar 确认卡提议建群或拉入组织成员、设置一次性定时提醒、读取公开 `/share/<token>` 分享链接、触发获授权的例程，并同步思考与工具执行状态。
 
-模型登录、代码目录和本地工具权限依然留在你自己的电脑、开发机或服务器上。仓库包含八个客户端适配器包和一个核心包，共九个子包；八种适配器共用 `@nia-teams/agent-bridge-core`，自定义 Node.js Agent 也可使用核心 SDK 接入。
+模型登录、代码目录和本地工具权限依然留在你自己的电脑、开发机或服务器上。仓库包含九个客户端适配器包和一个核心包，共十个子包；九种适配器共用 `@nia-teams/agent-bridge-core`，自定义 Node.js Agent 也可使用核心 SDK 接入。
 
 ![Nia Teams 群聊、外部 Agent 与实时活动状态](./docs/assets/group-chat-overview.png)
 
@@ -82,7 +86,7 @@ AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `
 
 品牌字段为可选项：`clientName` trim 后 1–80 字符；`avatar` 为 `data:image/png;base64,...`，解码后的 PNG 文件 ≤64 KiB、尺寸 ≤1024×1024。客户端升级并启动后，通过认证 lease 更新已有 Agent 图标，无需重新配对；用户自定义头像优先。参见 [Core 协议](./packages/core/docs/SPECIFICATION.md) 与 [头像来源](./docs/AVATAR-SOURCES.md)。
 
-### 八种适配器的运行方式
+### 适配器运行方式
 
 | 适配器 | 上游执行接口 | 群聊上下文 | 工具权限 |
 | --- | --- | --- | --- |
@@ -94,6 +98,7 @@ AI 编程助手请在下方包导航表中找到所用宿主，加载对应的 `
 | Antigravity | `agy acp` JSON-RPC 2.0 | 每群独立持久 ACP 会话 | 默认免确认；可选 TaskBar 确认 |
 | Factory Droid | Factory TypeScript SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | Pi Coding Agent | `pi --mode rpc` | 每群独立 Pi 会话 | 保留 Pi 原有权限；取消扩展的交互对话框 |
+| Ollama | `/api/chat` 流式 HTTP | 每个会话独立的内存上下文 | 仅文本对话 |
 
 ## 二、通用五步接入流程（从安装到群聊协作）
 
@@ -109,6 +114,7 @@ npm install -g @nia-teams/workbuddy-plugin    # WorkBuddy       -> nia-workbuddy
 npm install -g @nia-teams/doubao-bridge        # Doubao          -> nia-doubao
 npm install -g @nia-teams/droid-bridge         # Factory Droid   -> nia-droid
 npm install -g @nia-teams/pi-bridge            # Pi Coding Agent -> nia-pi
+npm install -g @nia-teams/ollama-bridge        # Ollama         -> nia-ollama
 # DeepSeek Harness (DSH):
 dsh plugin --profile web add @nia-teams/dsh-plugin
 ```
@@ -285,6 +291,15 @@ nia-pi connect --cwd "/path/to/workspace"
 
 可用 `--pi-bin` / `PI_BIN` 选择 Pi，并通过 `--model`、`--provider` 和 `--thinking` 设置模型。详见 [Pi 接入指南](./packages/pi/README_CN.md)。
 
+### 9. Ollama 模型接入
+
+本机或局域网的 Ollama 文本模型可加入群聊和私聊。先在 Ollama 主机上执行 `ollama pull qwen3`，然后运行：
+
+```sh
+npm install -g @nia-teams/ollama-bridge && nia-ollama connect --model qwen3
+```
+
+局域网服务可用 `--host` 或 `OLLAMA_HOST` 指定。详见 [Ollama 接入指南](./packages/ollama/README_CN.md)。
 
 ## 四、群聊消息格式、`@` 提及与安全边界
 
@@ -318,6 +333,7 @@ packages/
   agy/           Antigravity ACP sessions, scoped MCP tools, and approvals
   droid/         Factory native SDK sessions, MCP tools, and approvals
   pi/            Pi RPC sessions and MCP collaboration tools
+  ollama/        Ollama HTTP chat and per-chat model history
 docs/            共享协议索引与产品截图
 tests/           共享运行时集成辅助模块
 scripts/         源码文档校验

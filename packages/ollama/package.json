@@ -1,0 +1,55 @@
+{
+  "name": "@nia-teams/ollama-bridge",
+  "version": "0.1.0",
+  "description": "Bring local Ollama models to Nia Teams group chats and direct conversations.",
+  "license": "MIT",
+  "author": "Nia Teams",
+  "homepage": "https://nia-teams.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nia-teams/agent-bridge.git",
+    "directory": "packages/ollama"
+  },
+  "bugs": "https://github.com/nia-teams/agent-bridge/issues",
+  "keywords": [
+    "ollama",
+    "nia-teams",
+    "chatbot",
+    "agent-bridge"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "nia-ollama": "bin/nia-ollama.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "docs/assets",
+    "skills",
+    "README.md",
+    "README_CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@nia-teams/agent-bridge-core": "0.3.22"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  }
+}

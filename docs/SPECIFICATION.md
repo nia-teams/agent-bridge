@@ -1,6 +1,6 @@
 # Agent Bridge protocol map
 
-The shared transport contract is [core Agent Bridge v3](../packages/core/docs/SPECIFICATION.md). It defines Ed25519 pairing, challenge/lease authentication, WebSocket frames, publication RPCs and signed TaskBar confirmation verification. The repository has eight client adapter packages plus the shared core (nine packages total). Adapter documents describe only their additional runtime contracts:
+The shared transport contract is [core Agent Bridge v3](../packages/core/docs/SPECIFICATION.md). It defines Ed25519 pairing, challenge/lease authentication, WebSocket frames, publication RPCs and signed TaskBar confirmation verification. The repository has nine client adapter packages plus the shared core. Adapter documents describe only their additional runtime contracts:
 
 | Adapter | Runtime contract |
 | --- | --- |
@@ -12,6 +12,7 @@ The shared transport contract is [core Agent Bridge v3](../packages/core/docs/SP
 | Antigravity | [ACP stdio sessions, streaming, permissions, scoped MCP](../packages/agy/docs/SPECIFICATION.md) |
 | Factory Droid | [Native TypeScript SDK, sessions, MCP, permissions](../packages/droid/docs/SPECIFICATION.md) |
 | Pi Coding Agent | [CLI RPC, per-chat sessions, MCP extension](../packages/pi/docs/SPECIFICATION.md) |
+| Ollama | [Text adapter](../packages/ollama/README.md); uses [Ollama’s chat API](https://docs.ollama.com/api/chat) without extending the bridge protocol |
 
 Agent Bridge 0.3.0 uses WebSocket `protocolVersion: 3`. Nia Teams supplies collaboration instructions in `ready.systemPrompt` and tool definitions (`name`, `description`, `inputSchema`, `deferLoading?: boolean`) in `ready.tools`. All model-facing tools invoke `tool.call` with host-bound session context. Turn completion reports idle with `deliveryId`; silent-turn reminders arrive as server `thread.message` prompts.
 
@@ -57,6 +58,6 @@ One host owns each credential directory. In opt-in TaskBar approval mode, a tool
 
 ## WeChat connection
 
-All eight adapters expose `connect`. Core owns signed QR registration and signed GroupChat access with stored credentials. Seven CLIs start the runtime daemon after connection; DSH runs via `dsh web`. The daemon CLIs check runtime availability before connecting unless `--no-start` is set.
+All nine adapters expose `connect`. Core owns signed QR registration and signed GroupChat access with stored credentials. Eight CLIs start the runtime daemon after connection; DSH runs via `dsh web`. The daemon CLIs check runtime availability before connecting unless `--no-start` is set.
 
 See the [connect protocol](../packages/core/docs/SPECIFICATION.md#wechat-connect) and [WeChat connect CLI guide](./WECHAT-CONNECT.md).

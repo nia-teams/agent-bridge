@@ -6,7 +6,7 @@ import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const adapters = ['codex', 'claude-code', 'workbuddy', 'doubao', 'dsh', 'agy', 'droid', 'pi'];
+const adapters = ['codex', 'claude-code', 'workbuddy', 'doubao', 'dsh', 'agy', 'droid', 'pi', 'ollama'];
 
 const paths = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(path => path.endsWith('.md'));
 const read = path => readFile(join(root, path), 'utf8');
@@ -56,19 +56,19 @@ test('package CLI, process checks, environment variables and install names do no
     const ownCli = name === 'claude-code' ? 'claude' : name;
     for (const path of paths.filter(path => path.startsWith(`packages/${name}/`))) {
       const text = (await read(path)).replaceAll('[n]ia-', 'nia-');
-      for (const [, cli] of text.matchAll(/\bnia-(codex|claude|workbuddy|doubao|dsh|agy|droid|pi)\b/g)) assert.equal(cli, ownCli, `${path}: wrong CLI ${cli}`);
-      for (const [, env] of text.matchAll(/\bNIA_(CODEX|CLAUDE|WORKBUDDY|DOUBAO|DSH|AGY|DROID|PI)_CONFIG_DIR\b/g)) assert.equal(env.toLowerCase(), ownCli, `${path}: wrong config environment variable`);
+      for (const [, cli] of text.matchAll(/\bnia-(codex|claude|workbuddy|doubao|dsh|agy|droid|pi|ollama)\b/g)) assert.equal(cli, ownCli, `${path}: wrong CLI ${cli}`);
+      for (const [, env] of text.matchAll(/\bNIA_(CODEX|CLAUDE|WORKBUDDY|DOUBAO|DSH|AGY|DROID|PI|OLLAMA)_CONFIG_DIR\b/g)) assert.equal(env.toLowerCase(), ownCli, `${path}: wrong config environment variable`);
       for (const pkg of packages.filter((_, j) => j !== i && names[j] !== 'core')) assert.ok(!text.includes(pkg.name), `${path}: unexpected package ${pkg.name}`);
     }
   }
 });
 
-test('root guides list core plus eight adapters in the same order and nest launch sections 1–8', async () => {
+test('root guides list core plus nine adapters in the same order and nest launch sections 1–9', async () => {
   const order = ['core', ...adapters];
   for (const path of ['README.md', 'README_CN.md']) {
     const text = await read(path);
     assert.deepEqual([...text.matchAll(/^  ([a-z-]+)\/ /gm)].map(match => match[1]), order, path);
-    assert.deepEqual([...text.matchAll(/^### ([1-8])\. /gm)].map(match => Number(match[1])), [1, 2, 3, 4, 5, 6, 7, 8], path);
+    assert.deepEqual([...text.matchAll(/^### ([1-9])\. /gm)].map(match => Number(match[1])), [1, 2, 3, 4, 5, 6, 7, 8, 9], path);
     const packageTable = text.slice(text.indexOf('| ---'), text.indexOf('\n## ', text.indexOf('| ---')));
     const manifests = await Promise.all(order.map(name => read(`packages/${name}/package.json`).then(JSON.parse)));
     let previous = -1;
@@ -79,12 +79,12 @@ test('root guides list core plus eight adapters in the same order and nest launc
     }
   }
   const spec = await read('docs/SPECIFICATION.md');
-  assert.deepEqual([...spec.matchAll(/^\| (Codex|Claude Code|WorkBuddy|Doubao|DSH|Antigravity|Factory Droid|Pi Coding Agent) \|/gm)].map(match => match[1]), ['Codex', 'Claude Code', 'WorkBuddy', 'Doubao', 'DSH', 'Antigravity', 'Factory Droid', 'Pi Coding Agent']);
+  assert.deepEqual([...spec.matchAll(/^\| (Codex|Claude Code|WorkBuddy|Doubao|DSH|Antigravity|Factory Droid|Pi Coding Agent|Ollama) \|/gm)].map(match => match[1]), ['Codex', 'Claude Code', 'WorkBuddy', 'Doubao', 'DSH', 'Antigravity', 'Factory Droid', 'Pi Coding Agent', 'Ollama']);
   assert.match(await read('README_CN.md'), /Doubao）\*\*、\*\*DeepSeek Harness（DSH）\*\*、\*\*Google Antigravity[^\n]+Factory Droid[^\n]+Pi Coding Agent/);
   assert.match(await read('README.md'), /\*\*DeepSeek Harness \(DSH\)\*\*, \*\*Google Antigravity[^\n]+Factory Droid[^\n]+Pi Coding Agent/);
 });
 
-test('root entry and common setup cover all eight platforms without a default Codex walkthrough', async () => {
+test('root entry and common setup cover all nine platforms without a default Codex walkthrough', async () => {
   const manifests = await Promise.all(adapters.map(name => read(`packages/${name}/package.json`).then(JSON.parse)));
   for (const path of ['README.md', 'README_CN.md']) {
     const text = await read(path);
@@ -173,7 +173,7 @@ test('Chinese guides use Chinese prose and section headings', async () => {
   for (const path of paths.filter(path => /(?:README_CN|WECHAT-CONNECT_CN)\.md$/.test(path))) {
     const text = (await read(path)).replace(/^```[^\n]*\n[\s\S]*?^```/gm, '');
     for (const line of text.split('\n')) {
-      if (/^#{2,} /.test(line) && !(path === 'README_CN.md' && /^### [1-8]\. /.test(line))) assert.match(line, /[\u4e00-\u9fff]/, `${path}: ${line}`);
+      if (/^#{2,} /.test(line) && !(path === 'README_CN.md' && /^### [1-9]\. /.test(line))) assert.match(line, /[\u4e00-\u9fff]/, `${path}: ${line}`);
       assert.doesNotMatch(line, /(?:绝不|一律|严格|无缝|确保|完整|精确)/, path);
       assert.ok(!/^[A-Za-z][^\u4e00-\u9fff]*[.!]$/.test(line), `${path}: untranslated prose: ${line}`);
     }
@@ -209,8 +209,23 @@ test('Droid and Pi skills use canonical package paths; Pi supports skill discove
   }
 });
 
+test('Ollama guides and npm manifest point to the text adapter, CLI, and packaged skill', async () => {
+  const skill = 'skills/ollama-bridge/SKILL.md';
+  const pkg = JSON.parse(await read('packages/ollama/package.json'));
+  assert.ok(pkg.files.includes('skills'));
+  assert.equal(pkg.bin['nia-ollama'], 'bin/nia-ollama.mjs');
+  assert.match(await read(`packages/ollama/${skill}`), /^name: ollama-bridge$/m);
+  for (const path of ['README.md', 'README_CN.md']) {
+    assert.ok((await read(path)).includes(`./packages/ollama/${skill}`), path);
+    const guide = await read(`packages/ollama/${path}`);
+    assert.ok(guide.includes(`./${skill}`), path);
+    assert.ok(guide.includes(`node_modules/${pkg.name}/${skill}`), path);
+    assert.ok(guide.includes('npm install -g @nia-teams/ollama-bridge && nia-ollama connect --model qwen3'), path);
+  }
+});
+
 test('v3 specifications describe dynamic tools and the unified tool RPC', async () => {
-  for (const path of ['docs/SPECIFICATION.md', 'packages/core/docs/SPECIFICATION.md', ...adapters.map(name => `packages/${name}/docs/SPECIFICATION.md`)]) {
+  for (const path of ['docs/SPECIFICATION.md', 'packages/core/docs/SPECIFICATION.md', ...adapters.filter(name => name !== 'ollama').map(name => `packages/${name}/docs/SPECIFICATION.md`)]) {
     assert.match(await read(path), /tool\.call/, path);
   }
   const core = await read('packages/core/docs/SPECIFICATION.md');
