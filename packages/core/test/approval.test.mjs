@@ -20,6 +20,8 @@ test('RS256 confirmation binds the exact operation and rejects forged, expired o
   const meta = token => ({ 'nia/confirmationToken': token });
   const valid = fixture.token(expected);
   await verifyConfirmationToken(meta(valid), { ...expected, arguments: { a: true, x: ['foo', { a: 1, z: 2 }] } }, options);
+  const aheadClock = fixture.token(expected, { iat: Math.floor(Date.now() / 1000) + 5, exp: Math.floor(Date.now() / 1000) + 305 });
+  await verifyConfirmationToken(meta(aheadClock), expected, options);
   await assert.rejects(verifyConfirmationToken(undefined, expected, options));
   await assert.rejects(verifyConfirmationToken(meta(valid), { ...expected, arguments: { x: 'foo', a: true } }, options));
   await assert.rejects(verifyConfirmationToken(meta(valid), { ...expected, cardId: `${cardId}-other` }, options));

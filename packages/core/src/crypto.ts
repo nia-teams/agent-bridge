@@ -129,7 +129,7 @@ export async function verifyConfirmationToken(meta: Record<string, unknown> | un
     claims.context_arguments_sha256 !== canonicalJsonSha256(expected.arguments)) throw invalidConfirmation();
   const checkLifetime = () => {
     const now = Math.floor(Date.now() / 1000), { iat, exp, nbf } = claims;
-    if (typeof iat !== 'number' || !Number.isSafeInteger(iat) || iat > now || typeof exp !== 'number' ||
+    if (typeof iat !== 'number' || !Number.isSafeInteger(iat) || typeof exp !== 'number' ||
       !Number.isSafeInteger(exp) || exp <= now || exp - iat > 300 ||
       (nbf !== undefined && (typeof nbf !== 'number' || !Number.isSafeInteger(nbf) || nbf > now))) throw invalidConfirmation();
   };

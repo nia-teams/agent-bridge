@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { BridgeHttp, cancelBridgeCard, isBridgeSessionId, stableExternalAgentThreadId,
+import { BridgeHttp, cancelBridgeCard, formatError, isBridgeSessionId, stableExternalAgentThreadId,
   upsertBridgeCard, verifyConfirmationToken } from '@nia-teams/agent-bridge-core';
 
 const verifyToolName = 'agy.approval';
@@ -48,8 +48,8 @@ export function createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, c
       const label = String(toolCall.name ?? toolCall.title ?? toolCall.toolCallId).slice(0, 350);
       const tool = `agy:${label}`;
       const args = { agentThreadId: stableExternalAgentThreadId(groupChatId, teamId), turnId, tool, input };
-      const description = JSON.stringify(toolCall.rawInput ?? toolCall.args ?? toolCall, null, 2);
-      if (description.length > 20_000) throw new Error('Bridge approval input exceeds card display limit');
+      const rawDescription = JSON.stringify(toolCall.rawInput ?? toolCall.args ?? toolCall, null, 2);
+      const description = rawDescription.length > 20_000 ? `${rawDescription.slice(0, 19_980)}\n…(truncated)` : rawDescription;
       const cardId = `agent_bridge:${teamId}:${randomUUID()}`;
       target = { sessionId, cardId };
       let settle;
@@ -67,8 +67,8 @@ export function createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, c
           allowed = true;
         }
       } finally { pending.delete(cardId); signal.removeEventListener('abort', onAbort); }
-    } catch {
-      if (!signal.aborted) warn('AGY approval could not be established');
+    } catch (err) {
+      if (!signal.aborted) warn(`AGY approval could not be established: ${formatError(err)}`);
     } finally {
       respond(allowed && !signal.aborted);
       // A failed or aborted request may still have persisted the card.
