@@ -48,6 +48,8 @@ Use `pairHost` to surface a browser pairing URL in your UI, or `runPairingCli` t
 
 `createMcpSession({ tools, getTurnId })` serves the catalog and current turn ID on a local socket. Wire `mcpEntry` to a Node.js stdio subprocess using the [MCP configuration](./docs/SPECIFICATION.md#stdio-mcp), or call `runStdioMcp` with `StdioMcpOptions`. Keep `getTurnId` tied to an active turn, and close the socket when the adapter retires. `nia_search_tools` discovers deferred tools; `nia_call_tool` invokes a tool by catalog name and arguments.
 
+Use `upsertBridgeCard` and `cancelBridgeCard` to manage signed TaskBar approval cards. Handle `card_action` with the adapter’s optional `cardAction` callback and call `verifyConfirmationToken` with the stored approval binding before executing.
+
 ## Runtime boundaries
 
 Core handles HTTP, credentials, delivery routing and event sequencing. The adapter owns model execution, workspace and tool permissions, and cancellation of its own work. An event acknowledgement confirms server receipt; it does not make runtime side effects exactly once. Workers and their event queues are process-local. Treat delivery text as untrusted input and keep signing keys out of model and MCP configuration.

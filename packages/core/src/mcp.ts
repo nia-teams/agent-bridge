@@ -17,7 +17,7 @@ type Mode = typeof modes[number];
 interface McpSessionContext { tools: BridgeTool[]; getTurnId(): Promise<string> }
 
 /** Sockets pass only local metadata; HTTP tool calls originate in the stdio process. */
-export async function createMcpSession(context: McpSessionContext): Promise<{ socketPath: string; close(): Promise<void> }> {
+export async function createMcpSession(context: McpSessionContext): Promise<{ socketPath: string; toolNames: string[]; close(): Promise<void> }> {
   const pipe = process.platform === 'win32';
   const directory = pipe ? undefined : await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'nia-mcp-'));
   const socketPath = directory ? join(directory, 'mcp.sock') : `\\\\.\\pipe\\nia-mcp-${randomUUID()}`;
@@ -45,7 +45,7 @@ export async function createMcpSession(context: McpSessionContext): Promise<{ so
     throw error;
   }
   let closing: Promise<void> | undefined;
-  return { socketPath, close: () => closing ??= (async () => {
+  return { socketPath, toolNames: listedTools(context.tools).map(tool => tool.name), close: () => closing ??= (async () => {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
     if (directory) await rm(directory, { recursive: true, force: true });
@@ -72,6 +72,8 @@ const progressive = [
   { name: 'nia_call_tool', description: 'Call a platform tool by its exact name with arguments matching its schema.',
     inputSchema: { ...objectSchema({ name: { type: 'string' }, arguments: { type: 'object' } }), required: ['name', 'arguments'] } },
 ];
+const listedTools = (tools: BridgeTool[]) => [...tools.filter(tool => tool.deferLoading === false)
+  .map(({ name, inputSchema, description }) => ({ name, inputSchema, description })), ...progressive];
 const text = (value: string, isError?: boolean) => ({ content: [{ type: 'text', text: value }], ...(isError ? { isError } : {}) });
 const asRecord = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const toMcpResult = ({ content, isError }: ToolResult) => typeof content === 'string' ? text(content, isError) : { content, ...(isError ? { isError } : {}) };
@@ -108,8 +110,7 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
       if (method === 'initialize') result({ protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params.protocolVersion)) ? params.protocolVersion : '2024-11-05',
         capabilities: { tools: {} }, serverInfo: { name: 'nia', version: '0.4.0-next.0' } });
       else if (method === 'ping') result({});
-      else if (method === 'tools/list') result({ tools: [...(await tools()).filter(tool => tool.deferLoading === false)
-        .map(({ name, inputSchema, description }) => ({ name, inputSchema, description })), ...progressive] });
+      else if (method === 'tools/list') result({ tools: listedTools(await tools()) });
       else if (method === 'tools/call') {
         const args = params.arguments === undefined ? {} : asRecord(params.arguments);
         if (!args) { result(text('Unknown platform tool or invalid arguments', true)); return; }

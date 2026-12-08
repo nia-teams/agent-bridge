@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
-import type { SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
+import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
+import { createAgyApprovals } from './approval.mjs';
 import { buildAgentProfile } from './profile.js';
 import { createResidentRunner } from './resident.mjs';
 
@@ -13,9 +14,11 @@ export interface AgyAdapterOptions {
   agyHome?: string;
   scanMs?: number;
   dangerouslySkipPermissions?: boolean;
+  approvalTimeoutMs?: number;
+  credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
 }
 export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyAdapterOptions): Promise<SessionAdapter> {
-  const { sessionId, baseUrl, tokenFile, contract, uplink } = options;
+  const { sessionId, baseUrl, tokenFile, fetchImpl, contract, uplink } = options;
   const cwd = agy.cwd ?? process.cwd();
   const agyHome = agy.agyHome ?? join(homedir(), '.gemini', 'antigravity-cli');
   let runner: ReturnType<typeof createResidentRunner> | undefined;
@@ -24,8 +27,10 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     return runner.getTurnId();
   } });
   try {
+    const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
+      toolNames: mcp.toolNames, warn: (message: string) => console.warn(message) });
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
-      dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: buildAgentProfile(agyHome), logger: console, sqlite: undefined,
+      approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: buildAgentProfile(agyHome), logger: console, sqlite: undefined,
       mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,
@@ -38,6 +43,7 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     return {
       async dispatch(command, signal) { await resident.accept({ ...command, model: contract.model, systemPrompt: contract.systemPrompt }, signal); },
       cancel() { void resident.accept({ type: 'cancel', sessionId }); },
+      cardAction: approval.cardAction,
       isActive: resident.isActive,
       async close() { try { await resident.close(); } finally { await mcp.close(); } },
     };

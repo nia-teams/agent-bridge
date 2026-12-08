@@ -157,7 +157,7 @@ test('one unscoped SSE dispatches independently, uses contract cursor fallback a
     await waitFor(() => response);
     assert.deepEqual(supervisor.sessionIds, []);
     deliver('message', session, 'one', 4);
-    deliver('card_action', secondSession, 'two');
+    deliver('dispatch', secondSession, 'two');
     await waitFor(() => dispatches.length === 2); // Both entered before either can complete.
     release();
     await waitFor(() => posts.length === 2 && supervisor.sessionIds.length === 0);

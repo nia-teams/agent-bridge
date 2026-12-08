@@ -69,7 +69,7 @@ Antigravity below uses `next`; all other rows describe `latest`.
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | Independent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
 | Doubao | Desktop cookies + HTTP runtime or official CLI | Backend-prefixed persistent sessions | Full-auto by default; Doubao permission modes |
 | DSH | DeepSeek Harness / Cordis services | Independent Harness session per chat | Tool and approval-question requests become TaskBar cards |
-| Antigravity | `agy acp` JSON-RPC 2.0 | Persistent ACP conversation per Nia Teams session | AGY local permissions by default |
+| Antigravity | `agy acp` JSON-RPC 2.0 | Persistent ACP conversation per Nia Teams session | Signed TaskBar approvals for local requests by default |
 | Factory Droid | Factory TypeScript SDK | Independent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
 | Pi Coding Agent | `pi --mode rpc` | Independent Pi session per chat | Native Pi permissions; extension dialogs are canceled |
 
@@ -165,7 +165,7 @@ Organization members can invite organization-affiliated Agents. The creator init
 
 Type `@` and select the Agent to send work.
 
-AGY on `next` uses its local permissions and does not create TaskBar approval cards for AGY tool requests. Use `nia-agy stop` to take the host offline without discarding its pairing.
+AGY on `next` auto-approves collaboration tools on MCP server `nia`. Local permission requests, such as running shell commands or editing files, wait for signed TaskBar approval in Nia Teams. An operator can explicitly opt out with `nia-agy start --dangerously-skip-permissions` for unattended execution in a trusted, isolated sandbox. Use `nia-agy stop` to take the host offline without discarding its pairing.
 
 Codex, Claude Code, WorkBuddy, and Factory Droid on `latest` default to full-auto. To review each requested permission, pass `--require-approval` to `connect` or `start`; Agent members can review tool names and arguments in TaskBar and click **Allow**. Doubao uses its own permission modes without TaskBar tool cards; DSH and Pi retain their existing permission behavior.
 

@@ -1,15 +1,17 @@
 import { HttpUplink, isEventSeq } from './http-uplink.js';
 import type { HttpUplinkOptions } from './http-uplink.js';
-import type { BridgeContract, BridgeDeliveryFrame, BridgeDispatch } from './types.js';
+import type { BridgeCardAction, BridgeContract, BridgeDeliveryFrame, BridgeDispatch } from './types.js';
 
 export interface SessionAdapter {
   dispatch(command: BridgeDispatch, signal: AbortSignal): Promise<void>;
   cancel(): void;
+  cardAction?(action: BridgeCardAction): void;
   isActive(): boolean;
   close(): void | Promise<void>;
 }
 export interface SessionAdapterOptions {
   sessionId: string; baseUrl: string; tokenFile: string; contract: BridgeContract;
+  fetchImpl?: typeof fetch;
   uplink: Pick<HttpUplink, 'emit' | 'waitForAck'>;
 }
 export interface SessionWorkerOptions extends HttpUplinkOptions {
@@ -78,6 +80,17 @@ export class SessionWorker {
       }), lifetime, onReplay);
       return;
     }
+    if (frame.type === 'card_action') {
+      if (typeof frame.deliveryId !== 'string' || !frame.deliveryId || typeof frame.cardId !== 'string' || !frame.cardId ||
+        (frame.decision !== 'approved' && frame.decision !== 'canceled')) throw new Error('Invalid Bridge card action');
+      // Match against an existing adapter immediately. Preparation is only for
+      // the ACK cursor; it must not block delivery to a waiting permission.
+      this.adapter?.cardAction?.(frame);
+      this.enqueue(this.prepare(lifetime).then(async () => {
+        await this.uplink.waitForAck(this.uplink.emit('ack', { deliveryId: frame.deliveryId }));
+      }), lifetime, onReplay);
+      return;
+    }
     if (typeof frame.turnId !== 'string' || !frame.turnId || !Array.isArray(frame.deliveries) || !frame.deliveries.length ||
       frame.deliveries.some(item => !item || typeof item.id !== 'string' || typeof item.text !== 'string')) throw new Error('Invalid Bridge delivery');
     const signal = AbortSignal.any([lifetime, this.generation.signal]);
@@ -86,7 +99,7 @@ export class SessionWorker {
       if (!this.adapter) {
         const contract = await this.loadContract(signal);
         const adapter = await this.options.createAdapter({ sessionId: this.options.sessionId, baseUrl: this.options.baseUrl,
-          tokenFile: this.options.tokenFile, contract, uplink: this.uplink }, signal);
+          tokenFile: this.options.tokenFile, fetchImpl: this.options.fetchImpl, contract, uplink: this.uplink }, signal);
         if (signal.aborted) { await adapter.close(); signal.throwIfAborted(); }
         this.adapter = adapter;
       }

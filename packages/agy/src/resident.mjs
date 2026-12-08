@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { permissionOption } from './approval.mjs';
 import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
 function remember(ids, id) {
@@ -168,15 +169,19 @@ function terminateChild(child, signal = 'SIGTERM') {
 }
 
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy, profile,
-  stateDir, uplink, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000, orphanChildGraceMs = 30_000,
+  stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
+  approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000, orphanChildGraceMs = 30_000,
   sqlite = { readConversationStates, readRootConversation, readUsagePage, readUsageTail }, logger = console }) {
+  if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
+    throw new Error('Invalid AGY approval timeout');
+  }
   const conversationDir = join(agyHome, 'conversations');
   const cursor = join(stateDir, 'sessions', sessionId);
   const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredTurns = new Set();
   let child, runningToken, mainId, mainTurn, owningTurn, ready, model, watcher, scanTimer, scanWork;
   let discoverAfter = 0, lastStartSeq = 0, cancelGeneration = 0, lastMainId, rootStream = newStream();
-  const invocations = new Map();
-  let turnAbort, promptAdmission, stoppingChild, recoveringPrompt;
+  const invocations = new Map(), permissionTasks = new Set();
+  let turnAbort, turnSignal, groupChatId, promptAdmission, stoppingChild, recoveringPrompt;
   let mainIdx = -1, commands = Promise.resolve(), queuedCommands = 0, busy = false, closed = false;
   const heartbeat = setInterval(() => {
     if (busy && owningTurn) uplink?.emit('heartbeat', { turnId: owningTurn });
@@ -337,6 +342,47 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
 
   const isActiveChild = running => !closed && running && child === running && !running.retiring;
   function write(frame) { child?.process.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n'); }
+  function abortPermissions(running = child, sid) {
+    for (const item of running?.permissions.values() ?? []) if (sid === undefined || sid === item.sid) item.controller.abort();
+  }
+  function permission(running, { id, params }) {
+    if (running.permissions.has(id)) return;
+    const sid = params?.sessionId, call = params?.toolCall;
+    const sub = children.get(sid);
+    const ownsTurn = () => isActiveChild(running) && busy && typeof sid === 'string' && !!owningTurn && !turnSignal?.aborted &&
+      turnAbort?.turnId !== owningTurn && (sid === mainId ? !!mainTurn?.prompts.size : sub?.status === 'running' && sub.turnId === owningTurn);
+    const allow = permissionOption(params?.options, 'allow_once'), deny = permissionOption(params?.options, 'reject_once');
+    let replied = false;
+    const respond = accepted => {
+      if (replied) return;
+      replied = true;
+      if (child !== running || running.retiring) return;
+      const optionId = accepted && ownsTurn() ? allow : deny;
+      write({ id, result: { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } });
+    };
+    if (!ownsTurn() || !allow || !isInputRecord(call) || !clean(call.toolCallId, 256) || call.toolCallId.length > 256) return respond(false);
+    if (sid === mainId && promptAdmission && !promptAdmission.steer) {
+      mainTurn.progressed = true;
+      promptAdmission.confirm();
+    }
+    if (dangerouslySkipPermissions || approval?.isNiaTool(call)) return respond(true);
+    if (!approval) return respond(false);
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(approvalTimeoutMs);
+    const signal = AbortSignal.any([controller.signal, deadline, ...(turnSignal ? [turnSignal] : [])]);
+    const onAbort = () => respond(false);
+    signal.addEventListener('abort', onAbort, { once: true });
+    running.permissions.set(id, { sid, controller });
+    const task = approval.request(params, owningTurn, groupChatId, signal, respond).catch(() => {
+      respond(false);
+      warning('AGY approval handling failed');
+    }).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+      running.permissions.delete(id);
+      permissionTasks.delete(task);
+    });
+    permissionTasks.add(task);
+  }
   function request(method, params, id = randomUUID()) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { rpcs.delete(id); reject(new Error(`AGY ACP ${method} timed out`)); }, 15_000);
@@ -354,10 +400,11 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     atomicWrite(join(agyHome, 'agents', 'nia.md'), profile);
     runningToken = token;
     const acp = spawnAgy(['acp', ...(dangerouslySkipPermissions ? ['--dangerously-skip-permissions'] : []), '--agent', 'nia']);
-    const running = child = { process: acp, retiring: false };
+    const running = child = { process: acp, retiring: false, permissions: new Map() };
     function fail() {
       if (child !== running) return;
       child = ready = model = runningToken = undefined;
+      abortPermissions(running);
       lastMainId = mainId ?? lastMainId;
       mainId = undefined;
       if (!closed) {
@@ -416,7 +463,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           applyUpdate(childTurn.stream, sid, turnId, update, childTurn);
         } else if (sid === mainId && turnId === owningTurn) applyUpdate(rootStream, sid, turnId, update);
       } else if (frame.method && frame.id !== undefined) {
-        write({ id: frame.id, error: { code: -32601, message: 'Unsupported ACP client request' } });
+        if (frame.method === 'session/request_permission') permission(running, frame);
+        else write({ id: frame.id, error: { code: -32601, message: 'Unsupported ACP client request' } });
       } else if (rpcs.has(frame.id)) {
         const rpc = rpcs.get(frame.id);
         rpcs.delete(frame.id); clearTimeout(rpc.timer);
@@ -533,6 +581,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (sub.status !== 'running') return;
     if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true, task: clean(sub.prompt, 32_000) });
     sub.status = status;
+    abortPermissions(child, sub.id);
     closeOutput(sub.stream, (type, data) => emitChild(sub, type, data));
     if (status === 'error') emitChild(sub, 'error', { message: 'AGY subtask failed' });
     emitChild(sub, 'turn_end', { stopReason: status === 'complete' ? 'end_turn' : status });
@@ -578,7 +627,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     rootStream = newStream();
     invocations.clear();
     emit('idle', { turnId: owningTurn });
-    owningTurn = turnAbort = undefined;
+    abortPermissions();
+    owningTurn = turnAbort = turnSignal = groupChatId = undefined;
   }
   const poll = setInterval(() => { if (busy) void scan().then(maybeIdle); }, scanMs);
   poll.unref();
@@ -586,6 +636,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (stoppingChild || !child) return stoppingChild;
     // ACP may still flush stdout while its process is stopping. Revoke its
     // access to turn state before signaling it, even if it later fails to exit.
+    abortPermissions();
     child.retiring = true;
     const running = child.process;
     stoppingChild = new Promise((resolve, reject) => {
@@ -734,6 +785,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const reconciliation = reconcile(turn.outcome?.usage, turn);
     if (stopReason === 'cancelled') abortTurnChildren(turn.id, 'cancelled');
     else if (error || errorCode || stopReason === 'error') abortTurnChildren(turn.id, 'error');
+    abortPermissions(child, mainId);
     mainTurn = undefined;
     finishedAt = Date.now();
     endThinking(rootStream, type => emit(type, { turnId: turn.id }));
@@ -753,6 +805,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       commands = Promise.resolve();
       recoveringPrompt?.cancel();
       promptAdmission?.reject(new Error('AGY dispatch cancelled'));
+      abortPermissions();
       if (mainId) write({ method: 'session/cancel', params: { sessionId: mainId } });
       abortTurnChildren(owningTurn, 'cancelled');
       return;
@@ -825,10 +878,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (scanWork) await scanWork;
         if (recoveringPrompt) await recoveringPrompt.done;
         checkCurrent();
+        abortPermissions();
         rootStream = newStream();
         invocations.clear();
         mainTurn = undefined;
         owningTurn = cmd.turnId;
+        turnSignal = signal;
+        groupChatId = cmd.groupChatId;
         turnAbort = undefined;
         // Linux file birth timestamps can use a coarse clock.
         discoverAfter = Date.now() - 20;
@@ -992,12 +1048,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (!isActiveChild(running) || !busy || !mainId || owningTurn !== turnId || generation !== cancelGeneration || turnAbort?.turnId === turnId) throw new Error('No active AGY turn');
     return turnId;
   }
-  return { accept, getTurnId, scan, isActive: () => busy || queuedCommands > 0, close() {
+  return { accept, getTurnId, scan, isActive: () => busy || queuedCommands > 0 || permissionTasks.size > 0, async close() {
+    abortPermissions();
     closed = true;
     recoveringPrompt?.cancel();
     promptAdmission?.reject(new Error('AGY resident closed'));
     clearInterval(poll); clearInterval(heartbeat); clearTimeout(scanTimer);
     watcher?.close();
-    return stopForTokenRotation();
+    await Promise.all([stopForTokenRotation(), ...permissionTasks]);
   } };
 }

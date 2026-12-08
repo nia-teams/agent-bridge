@@ -41,7 +41,7 @@ AGY MCP 调用  -> 标准输入输出 MCP    -> Nia Teams 协作工具
 
 ## 本地权限
 
-AGY 默认采用本地权限设置。此适配器不会把 AGY 的权限请求转换为 TaskBar 确认卡。下图为另一适配器的 TaskBar 确认示例。
+默认情况下，桥接进程自动放行 MCP 服务器 `nia` 上的协作工具。AGY 请求执行 Shell 命令、编辑文件等本地操作时，由 Agent 成员在 Nia Teams 的 TaskBar 中审核。桥接进程验证签名后仅允许执行一次；拒绝或五分钟内未确认的请求不会执行。
 
 ![Claude Code 的 TaskBar 确认示例](./docs/assets/taskbar-approval.png)
 

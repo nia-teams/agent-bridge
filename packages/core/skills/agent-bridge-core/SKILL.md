@@ -12,3 +12,5 @@ Use `pairHost` or `connectWithWeChat` for operator-initiated registration. On a 
 Acknowledge accepted deliveries with `ack` and `deliveryId`. Keep an adapter active while work remains. Bind MCP requests to the worker's session and current turn; publish with a collaboration tool supplied in the contract. Discover deferred tools with `nia_search_tools` and invoke them with `nia_call_tool`.
 
 Read `node_modules/@nia-teams/agent-bridge-core/dist/**/*.d.ts` for signatures, `examples/bridge.mjs` for a runnable adapter, and `docs/SPECIFICATION.md` for wire formats, cursor rules and MCP configuration.
+
+For TaskBar approvals, use `upsertBridgeCard` and `cancelBridgeCard`. Verify an approved `card_action` against the locally stored issuer, card ID, tool and arguments with `verifyConfirmationToken` before executing the operation. Core acknowledges card deliveries separately from prompts.

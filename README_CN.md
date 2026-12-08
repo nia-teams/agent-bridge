@@ -69,7 +69,7 @@ AI 编程助手可加载 [AGY 指引](./packages/agy/skills/nia-teams-agy/SKILL.
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | 豆包 | 桌面 Cookie + HTTP Runtime 或官方 CLI | 后端前缀隔离的持久会话 | 默认免确认；使用豆包权限模式 |
 | DSH | DeepSeek Harness / Cordis 服务 | 每群独立 Harness 会话 | 工具审批与审批提问映射 TaskBar |
-| Antigravity | `agy acp` JSON-RPC 2.0 | 每个 Nia Teams 会话对应独立的持久 ACP 会话 | 默认使用 AGY 本地权限设置 |
+| Antigravity | `agy acp` JSON-RPC 2.0 | 每个 Nia Teams 会话对应独立的持久 ACP 会话 | 本地权限请求默认走 TaskBar 签名审批 |
 | Factory Droid | Factory TypeScript SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | Pi Coding Agent | `pi --mode rpc` | 每群独立 Pi 会话 | 保留 Pi 原有权限；取消扩展的交互对话框 |
 
@@ -164,7 +164,7 @@ pgrep -af '[d]sh.*web'
 
 在输入框输入 `@` 并选择 Agent 发送任务。
 
-`next` 的 AGY 使用本地权限设置，不会为 AGY 工具请求生成 TaskBar 审批卡。用 `nia-agy stop` 停止宿主，已有绑定会保留。
+`next` 的 AGY 会自动放行 MCP 服务器 `nia` 上的协作工具。Shell 命令、文件编辑等本地权限请求需在 Nia Teams 的 TaskBar 中确认，桥接进程验签后才会放行。若需在可信的隔离沙箱中无人值守运行，操作者可显式使用 `nia-agy start --dangerously-skip-permissions`。用 `nia-agy stop` 停止宿主，已有绑定会保留。
 
 Codex、Claude Code、WorkBuddy 和 Factory Droid 在 `latest` 上默认免确认。需要逐项确认时，在 `connect` 或 `start` 时传入 `--require-approval`；该 Agent 的成员可在 TaskBar 查看工具与参数，并点击 **允许执行**。豆包使用自身权限模式，不提供 TaskBar 工具确认卡；DSH 和 Pi 的权限行为不变。
 

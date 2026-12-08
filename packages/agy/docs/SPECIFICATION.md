@@ -6,7 +6,13 @@ AGY 1.5.20 is the minimum supported release. Its `session/prompt` waits for acti
 
 `createAgyAdapter(options, agy)` returns a core `SessionAdapter`. The resident ACP child belongs to one Nia Teams session. It runs `agy acp --agent nia` in the startup working directory or the embedding caller's `cwd`. The adapter installs the `nia` profile as `agents/nia.md` under the AGY home (default `~/.gemini/antigravity-cli`). It adds `--dangerously-skip-permissions` to ACP argv only when enabled by the operator.
 
-The adapter and AGY exchange LF-delimited JSON-RPC 2.0 on stdin/stdout. Replies are matched by request ID, and updates by ACP `sessionId` within the active child generation. Control requests use a 15-second deadline; `session/prompt` does not use that deadline. The adapter does not implement ACP permission requests or translate them to TaskBar approval cards; unsupported client requests receive JSON-RPC `-32601`.
+The adapter and AGY exchange LF-delimited JSON-RPC 2.0 on stdin/stdout. Replies are matched by request ID, and updates by ACP `sessionId` within the active child generation. Control requests use a 15-second deadline; `session/prompt` does not use that deadline. The adapter handles ACP `session/request_permission`; other unsupported client requests receive JSON-RPC `-32601`.
+
+## Local permissions
+
+The adapter approves only exact Nia MCP identities from structured ACP `toolCall` data. The tool name must match the injected MCP session’s advertised catalog. All direct names, including `nia/<tool>` and flattened names, require ACP `serverName: "nia"`; a tool name alone does not establish its server. The AGY `call_mcp_tool` wrapper must target `ServerName: "nia"` and an advertised `ToolName`. Titles and native tool inputs are not authority.
+
+Other requests create an `agent_bridge:<teamId>:<uuid>` card with verification tool `agy.approval` and arguments `{ agentThreadId, turnId, tool, input: { sessionId, toolCall, options } }`. `agentThreadId` is derived from the GroupChat and Team, `turnId` identifies the Bridge turn, and `input.sessionId` is the ACP conversation ID. Only a valid signed approval selects `allow_once`. Cancellation, absent or invalid proof, or a five-minute timeout selects `reject_once` (or `cancelled` if not offered). The adapter withdraws pending cards on rejection, turn end, child exit and shutdown. `--dangerously-skip-permissions` opts out of local review and is forwarded to ACP.
 
 ## Initialization and session setup
 

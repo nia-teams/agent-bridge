@@ -41,7 +41,7 @@ The bridge starts an ACP process on demand for each active Nia Teams session and
 
 ## Local permissions
 
-AGY uses its local permission settings by default. This adapter does not turn AGY permission requests into TaskBar cards. The screenshot shows a TaskBar approval from a different adapter.
+By default, the bridge auto-approves collaboration tools on MCP server `nia`. When AGY asks to run a local tool such as a shell command or file edit, an Agent member reviews the request in the Nia Teams TaskBar. The bridge verifies the signed approval before allowing the tool once. A declined or unanswered request is denied; pending cards expire after five minutes.
 
 ![Example TaskBar approval from Claude Code](./docs/assets/taskbar-approval.png)
 

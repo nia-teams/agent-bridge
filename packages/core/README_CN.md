@@ -48,6 +48,8 @@ Agent 的标准输入输出 MCP -> 本地目录与轮次查询 -> Nia Teams HTTP
 
 `createMcpSession({ tools, getTurnId })` 在本地套接字提供工具目录和当前轮次 ID。按 [MCP 配置](./docs/SPECIFICATION.md#stdio-mcp)使用 Node.js 启动 `mcpEntry`，或将 `StdioMcpOptions` 传给 `runStdioMcp`。`getTurnId` 只应返回正在运行的轮次；适配器退出时关闭套接字。用 `nia_search_tools` 查找延迟加载的工具，用 `nia_call_tool` 按目录中的名称和参数调用。
 
+使用 `upsertBridgeCard` 和 `cancelBridgeCard` 管理 TaskBar 审批卡。适配器可通过可选的 `cardAction` 回调处理 `card_action`；执行操作前，使用保存的审批绑定调用 `verifyConfirmationToken` 验签。
+
 ## 运行边界
 
 核心库负责 HTTP、凭证、投递路由和事件排序。适配器负责模型执行、工作区、工具权限和取消自身任务。事件确认只表示服务器已接收，不代表本地操作只执行一次。会话实例和事件队列保存在进程内存中。将投递文本视为不可信输入，签名密钥不要传给模型或 MCP 进程。

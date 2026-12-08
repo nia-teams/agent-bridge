@@ -16,7 +16,10 @@ const usage = `Usage:
   nia-agy pair [--server <url>]
   nia-agy start [--foreground] [--dangerously-skip-permissions] [--session <id>] [--token-file <path>] [--server <url>]
   nia-agy status
-  nia-agy stop`;
+  nia-agy stop
+
+By default, Nia MCP tools are auto-approved and local permission requests require signed TaskBar approval in Nia Teams.
+--dangerously-skip-permissions bypasses local approvals for unattended execution; use only in a trusted environment.`;
 
 export async function main(argv: string[]): Promise<void> {
   const [command, ...args] = argv;
@@ -75,7 +78,7 @@ export async function main(argv: string[]): Promise<void> {
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), onError,
-          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
+          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
         });
         const stop = () => { void supervisor.close().catch(onError); void refresher?.close().catch(onError); };
         signal.addEventListener('abort', stop, { once: true });

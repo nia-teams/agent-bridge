@@ -47,7 +47,8 @@ SSE uses UTF-8, LF or CRLF line endings, and a blank line terminates each event.
 
 | SSE event | JSON data |
 | --- | --- |
-| `dispatch`, `message`, `card_action` | `{ sessionId, turnId, deliveries: [{ id, text, messageId? }, …], eventSeq? }`. The worker presents all three to the adapter as `dispatch`. |
+| `dispatch`, `message` | `{ sessionId, turnId, deliveries: [{ id, text, messageId? }, …], eventSeq? }`. The worker presents both to the adapter as `dispatch`. |
+| `card_action` | `{ sessionId, cardId, deliveryId, decision, clickedBy?, _meta?, eventSeq? }`. The worker calls the existing adapter’s optional `cardAction` callback and ACKs the frame, including stale card actions. |
 | `cancel` | `{ sessionId, deliveryId, eventSeq? }`. The worker aborts pending dispatch work, calls adapter cancellation if available and acknowledges `deliveryId`. |
 | `supersede` | `{ sessionId? }`. Without an ID, or with the current scoped ID, the supervisor stops. On an unscoped stream with an ID, it retires that session's worker. |
 
@@ -61,7 +62,13 @@ data: {"sessionId":"0123456789abcdef01234567","turnId":"turn-1","eventSeq":4,"de
 
 ## Session contract
 
-`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, eventSeq? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events.
+`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, eventSeq?, issuer?, teamId?, groupChatId? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events.
+
+## TaskBar approval cards
+
+`upsertBridgeCard(http, req, signal)` posts to `/api/bridge/cards/upsert` with `{ sessionId, cardId, toolCallId, title, subtitle, description?, actionLabel?, verifyToolName, verifyArguments }` and requires `{ ok: true, cardId, status: "pending" }`. Use `agent_bridge:<teamId>:<uniqueId>` for `cardId`. `cancelBridgeCard(http, req, signal)` posts `{ sessionId, cardId }` to `/api/bridge/cards/cancel` and requires `{ ok: true, canceled: true }`.
+
+A `card_action` decision is `approved` or `canceled`. Only `verifyConfirmationToken(_meta, expected)` can authorize a local operation: it checks the RS256 `nia/confirmationToken` against the contract issuer’s `/oauth2/jwks`, audience `nia-teams-workload`, service identity, human confirmation, five-minute maximum lifetime and exact card, tool and canonical argument digest. The signed context is `agent-bridge` with destination `https://nia-teams.com/ws/agent-bridge`. The adapter retains the expected binding locally and treats unmatched actions as stale.
 
 ## Events uplink
 

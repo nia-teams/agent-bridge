@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { normalizeServerUrl, BridgeHttpError } from './http.js';
-import type { BridgeContract, BridgeEvent, BridgeFrame, ToolCall, ToolResult } from './types.js';
+import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
 export class BridgeHttp {
@@ -32,13 +32,29 @@ const signalWithTimeout = (ms: number, signal?: AbortSignal) => signal ? AbortSi
 export async function callBridgeTool(http: BridgeHttp, sessionId: string, call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
   const deadline = signalWithTimeout(120_000, signal);
   const body = { ...call, sessionId };
-  let response = await http.request('tool-call', deadline, body);
+  return postWithAuthRetry(http, 'tool-call', deadline, body);
+}
+
+async function postWithAuthRetry<T>(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<T> {
+  let response = await http.request(route, signal, body);
   // Only retry a definite authentication rejection. An ambiguous failure can have side effects.
   if (response.status === 401) {
     await response.body?.cancel();
-    response = await http.request('tool-call', deadline, body);
+    response = await http.request(route, signal, body);
   }
-  return responseJson(response, 'tool-call');
+  return responseJson(response, route);
+}
+
+export async function upsertBridgeCard(http: BridgeHttp, req: BridgeCardUpsertRequest, signal: AbortSignal) {
+  const result = await postWithAuthRetry<{ ok: true; cardId: string; status: 'pending' }>(http, 'cards/upsert', signal, req);
+  if (result?.ok !== true || result.cardId !== req.cardId || result.status !== 'pending') throw new Error('Invalid Bridge card acknowledgement');
+  return result;
+}
+
+export async function cancelBridgeCard(http: BridgeHttp, req: BridgeCardCancelRequest, signal: AbortSignal) {
+  const result = await postWithAuthRetry<{ ok: true; canceled: true }>(http, 'cards/cancel', signal, req);
+  if (result?.ok !== true || result.canceled !== true) throw new Error('Invalid Bridge card cancellation acknowledgement');
+  return result;
 }
 
 export async function* parseBridgeSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<BridgeFrame> {
