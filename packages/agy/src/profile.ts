@@ -1,4 +1,8 @@
-export const AGENT_MD = `---
+import { join } from 'node:path';
+
+export function buildAgentProfile(agyHome: string): string {
+  const schemaPattern = join(agyHome, 'mcp', 'nia', '<tool>.json');
+  return `---
 name: nia
 description: Nia Teams agent
 mainAgent: true
@@ -10,4 +14,6 @@ mcpServers:
   - name: nia
 ---
 Nia's MCP tools are on server \`nia\`; set \`server\` to \`nia\` in \`call_mcp_tool\`.
+Their JSON schemas are at \`${schemaPattern}\`; read the schema file directly before calling a tool.
 `;
+}

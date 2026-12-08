@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
 import type { SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
-import { AGENT_MD } from './profile.js';
+import { buildAgentProfile } from './profile.js';
 import { createResidentRunner } from './resident.mjs';
 
 export interface AgyAdapterOptions {
@@ -25,7 +25,7 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
   } });
   try {
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
-      dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: AGENT_MD, logger: console, sqlite: undefined,
+      dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: buildAgentProfile(agyHome), logger: console, sqlite: undefined,
       mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,
