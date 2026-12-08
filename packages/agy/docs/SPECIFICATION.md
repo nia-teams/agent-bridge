@@ -1,6 +1,6 @@
 # Antigravity ACP adapter contract
 
-AGY 1.5.20 is the minimum supported release. Its `session/prompt` waits for active subagents before returning `end_turn`. Use the [CLI guide](../README.md) for startup modes and permission settings. The core package's `docs/SPECIFICATION.md` defines the HTTP/SSE side of this contract.
+AGY 1.5.20 is the minimum supported release. The bridge handles subagents that outlive the root `session/prompt`. Use the [CLI guide](../README.md) for startup modes and permission settings. The core package's `docs/SPECIFICATION.md` defines the HTTP/SSE side of this contract.
 
 ## Process and framing
 
@@ -60,7 +60,7 @@ A message for the current turn can add another `session/prompt`. ACP progress or
 | Conversation usage, including subagents | `usage`; subagent events carry `subagentToolCallId` when attributed to an invocation |
 | Active or completed work | `heartbeat`, `turn_end`, `error` when applicable, and `idle` after pending activity settles |
 
-The adapter subscribes to observed subagent conversations with `session/load`. `sqlite3` reads AGY's local conversation databases in read-only mode for subagent state and per-request usage. Usage reports include `requestId`, `model`, `uncachedInput`, `cachedRead`, `output`, `thought` and `durationMs`. ACP text updates appear as session activity; chat publication is an explicit MCP action when the catalog supplies it.
+The adapter emits root `idle` once the root prompt ends and its final updates drain. It continues to subscribe to and poll subagent conversations with `session/load` and SQLite after root `idle`. Child events retain the child’s originating `turnId` and `subagentToolCallId`. Running children can still request TaskBar approvals and invoke MCP tools; when no root turn is busy, MCP uses a running child’s turn ID. `sqlite3` reads AGY's local conversation databases in read-only mode for subagent state and per-request usage. Usage reports include `requestId`, `model`, `uncachedInput`, `cachedRead`, `output`, `thought` and `durationMs`. ACP text updates appear as session activity; chat publication is an explicit MCP action when the catalog supplies it.
 
 ## Scoped MCP calls
 
@@ -68,4 +68,4 @@ The subprocess gets the tool catalog and current Nia Teams turn from the adapter
 
 ## Cancellation and shutdown
 
-On cancellation the adapter sends `session/cancel` notifications for the root and active subagents. The worker acknowledges the Nia Teams cancellation delivery. Adapter shutdown closes its watcher, ACP child and MCP socket. A later worker can resume the saved conversation. AGY model authentication is separate from the HTTP bearer token; when recovering interrupted work after an AGY credential or child change, the adapter may resume the existing conversation and ask AGY to continue unfinished work.
+On cancellation the adapter sends `session/cancel` notifications for the active root and running subagents, including when the root is idle, and withdraws pending approvals. The worker acknowledges the Nia Teams cancellation delivery. Adapter shutdown closes its watcher, ACP child and MCP socket. A later worker can resume the saved conversation. AGY model authentication is separate from the HTTP bearer token; when credential rotation restarts ACP and interrupts subagents, the adapter resumes the existing conversation and includes its continuation hint with the incoming prompt. A background subagent credential or quota failure reports `errorCode: "auth_invalid"` or `"quota_exhausted"` on the child’s `error` event so Nia Teams can refresh credentials and resume work.

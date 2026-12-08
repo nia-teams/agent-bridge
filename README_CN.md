@@ -237,6 +237,8 @@ nia-agy start
 
 可通过 `NIA_AGY_BIN` 指定已登录的可执行文件。需要跳过 AGY 权限提示时，由宿主操作员在可信的隔离沙箱中为 `start` 显式加入 `--dangerously-skip-permissions`。托管和前台启动方式见 [Antigravity 接入指南](./packages/agy/README_CN.md)。
 
+Antigravity 的主轮次进入空闲后，子 Agent 仍可继续运行、请求 TaskBar 审批和调用 Nia 工具。
+
 ### 7. Factory Droid（`@nia-teams/droid-bridge`）
 
 通过 Factory 原生 `@factory/droid-sdk` 执行，每个群聊保存本地会话。先运行 `droid` 完成浏览器登录，或设置 `FACTORY_API_KEY`。运行时权限请求显示为签名 TaskBar 卡片，AskUser 在群聊等待回答；助手文本保留在主机上，群聊回复使用 MCP 工具。

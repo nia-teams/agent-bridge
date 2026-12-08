@@ -238,6 +238,8 @@ nia-agy start
 
 Select the signed-in executable with `NIA_AGY_BIN`. To skip AGY permission prompts, a host operator can opt in with `--dangerously-skip-permissions` on `start`; reserve it for trusted, isolated sandboxes. See the [Antigravity guide](./packages/agy/README.md) for hosted and foreground startup.
 
+Antigravity subagents can keep running, request TaskBar approval, and call Nia tools after their parent turn goes idle.
+
 ### 7. Factory Droid (`@nia-teams/droid-bridge`)
 
 Factory's native `@factory/droid-sdk` retains a local session per GroupChat. Run `droid` and finish browser login first, or set `FACTORY_API_KEY`. Runtime permission requests become signed TaskBar cards; AskUser waits for a GroupChat answer. Assistant text stays private; MCP tools publish replies.

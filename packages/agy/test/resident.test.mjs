@@ -261,14 +261,19 @@ test('streams steers, late tool receipts and child activity; gates MCP access on
     }
     await waitFor(() => events.some(event => event.type === 'turn_end' && !event.data.subagentToolCallId));
     await waitFor(() => events.some(event => event.type === 'heartbeat'));
-    assert.ok(!events.some(event => event.type === 'idle'));
-    subIdle = true;
     await waitFor(() => events.some(event => event.type === 'idle'));
+    assert.ok(runner.isActive());
+    assert.ok(!events.some(event => event.type === 'turn_end' && event.data.subagentToolCallId));
+    text(sub, 'After root idle');
+    await waitFor(() => events.some(event => event.data.delta === 'After root idle'));
+    subIdle = true;
+    await waitFor(() => !runner.isActive());
     const childEvents = events.filter(event => event.data.subagentToolCallId === 'invoke-1');
-    assert.deepEqual(childEvents.map(event => event.type), ['turn_start', 'thinking_start', 'thinking_delta', 'thinking_end', 'text_delta', 'turn_end']);
+    assert.deepEqual(childEvents.map(event => event.type), ['turn_start', 'thinking_start', 'thinking_delta', 'thinking_end', 'text_delta', 'text_delta', 'turn_end']);
     assert.equal(childEvents[0].data.meta.task, 'Review imports');
     assert.equal(childEvents[4].data.delta, 'Child reply');
-    assert.equal(childEvents[5].data.stopReason, 'end_turn');
+    assert.equal(childEvents[5].data.delta, 'After root idle');
+    assert.equal(childEvents[6].data.stopReason, 'end_turn');
     assert.deepEqual(events.filter(event => event.type === 'text_delta' && !event.data.subagentToolCallId).map(event => event.data.delta), ['Before steer', 'Root reply']);
     assert.deepEqual(events.find(event => event.type === 'interleave_start').data.messageIds, ['msg-2']);
     assert.ok(events.some(event => event.type === 'tool_call_end' && event.data.output === 'Late result'));
@@ -423,12 +428,12 @@ function childUsageRecord(root, sub) {
 
 for (const [termination, expected] of [
   ['prompt-error', 'error'], ['cancel-command', 'cancelled'], ['ACP-cancelled', 'cancelled'],
-  ['async-child-inactive', 'end_turn'], ['child-inactive-during-orphan-grace', 'end_turn'],
+  ['async-child-inactive', 'end_turn'], ['child-inactive-after-root-idle', 'end_turn'],
   ['invocation-failed', 'error'], ['invocation-cancelled', 'cancelled'],
-  ['root-completed', 'error'], ['ACP-exit', 'error'],
-  ['root-steered-during-child-scan', 'end_turn'],
+  ['ACP-exit', 'error'], ['background-oauth-warning', 'error'], ['background-oauth-text', 'error'],
+  ['background-load-quota', 'error'],
 ]) {
-  test(`settles child cascades on ${termination}`, { timeout: 8_000 }, async t => {
+  test(`settles child cascades on ${termination}`, { timeout: 8_000 }, async () => {
     const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const late = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', sid = 'a'.repeat(24);
     const dir = mkdtempSync(join(tmpdir(), 'agy-abort-'));
@@ -438,27 +443,23 @@ for (const [termination, expected] of [
     }));
     const methods = [], events = [];
     const idle = new Map(), usageScans = new Map();
-    const completesDuringGrace = termination === 'child-inactive-during-orphan-grace';
-    const completesNormally = termination === 'async-child-inactive' || completesDuringGrace;
-    const completedDispatch = completesNormally || ['root-completed', 'ACP-exit'].includes(termination);
+    const completesAfterIdle = termination === 'child-inactive-after-root-idle';
+    const completesNormally = termination === 'async-child-inactive' || completesAfterIdle;
+    const backgroundAuth = termination.startsWith('background-');
+    const completedDispatch = completesNormally || backgroundAuth || termination === 'ACP-exit';
     const scanMs = 20;
-    const orphanChildGraceMs = ['root-completed', 'root-steered-during-child-scan'].includes(termination) ? 120 : undefined;
     const rejectedDispatch = ['invocation-failed', 'invocation-cancelled'].includes(termination);
-    let acp, resumeUsage, childUsage, blockUsage = false, missingUsage = false, missingSummary = false;
+    let acp, childUsage, missingUsage = false, missingSummary = false;
     const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
     const update = (sessionId, value) => send({ method: 'session/update', params: { sessionId, update: value } });
     const runner = createResidentRunner({ sessionId: sid, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
-      uplink: { emit: (type, data) => events.push({ type, data }) }, scanMs, orphanChildGraceMs,
+      uplink: { emit: (type, data) => events.push({ type, data }) }, scanMs,
       sqlite: { readUsageTail: async () => -1, readRootConversation: async () => root,
         readConversationStates: async () => { if (missingSummary) throw new Error('missing summary'); return idle; },
         readUsagePage: async (path, after) => {
           usageScans.set(basename(path), (usageScans.get(basename(path)) ?? 0) + 1);
           if (basename(path) === `${sub}.db`) {
             if (missingUsage) throw new Error('missing gen_metadata');
-            if (blockUsage) {
-              blockUsage = false;
-              await new Promise(resolve => { resumeUsage = resolve; });
-            }
             if (childUsage && after < 0) return [childUsage];
           }
           return [];
@@ -505,18 +506,18 @@ for (const [termination, expected] of [
         const load = methods.find(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub);
         send({ id: load.id, result: { sessionId: sub } });
         update(sub, { sessionUpdate: 'tool_call_update', toolCallId: 'pending', status: 'completed', rawOutput: 'Child read result' });
+        if (completesAfterIdle) {
+          send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+          await waitFor(idleEmitted);
+          assert.ok(runner.isActive());
+          assert.deepEqual(cancellations(), []);
+          writeFileSync(join(dir, 'conversations', `${late}.db`), '');
+          await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === late));
+          await waitFor(() => events.some(event => event.type === 'turn_start' && event.data.subagentToolCallId?.startsWith('agy-child-')));
+          idle.set(late, true);
+        }
         childUsage = { idx: 0, data: childUsageRecord(root, sub) };
         await waitFor(() => childEvents().some(event => event.type === 'usage'));
-        if (completesDuringGrace) {
-          let now = Date.now();
-          t.mock.method(Date, 'now', () => now);
-          send({ id: prompt.id, result: { stopReason: 'end_turn' } });
-          await waitFor(rootEnded);
-          now += 29_999; // Past the short root drain, just before the default orphan deadline.
-          await runner.scan();
-          assert.deepEqual(cancellations(), []);
-          assert.ok(!idleEmitted());
-        }
         update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Child final report' } });
         await waitFor(() => childEvents().some(event => event.type === 'text_delta'));
         assert.deepEqual(childEvents().map(event => event.type), [
@@ -526,42 +527,17 @@ for (const [termination, expected] of [
         assert.equal(childEvents()[4].data.output, 7);
         assert.equal(childEvents()[5].data.delta, 'Child final report');
         idle.set(sub, true);
-      } else if (termination === 'root-completed') {
-        missingUsage = missingSummary = true;
-        let now = Date.now();
-        t.mock.method(Date, 'now', () => now);
+      } else if (backgroundAuth) {
         send({ id: prompt.id, result: { stopReason: 'end_turn' } });
-        await waitFor(rootEnded);
-        now += orphanChildGraceMs - 1;
-        await runner.scan();
-        assert.deepEqual(cancellations(), []);
-        assert.ok(!childEvents().some(event => event.type === 'turn_end'));
-        assert.ok(!idleEmitted());
-        now += 2;
-      } else if (termination === 'root-steered-during-child-scan') {
-        // Advance the grace period only after the first root has ended and the
-        // next child scan is armed. The root may reopen before that scan returns.
-        let now = Date.now();
-        t.mock.method(Date, 'now', () => now);
-        send({ id: prompt.id, result: { stopReason: 'end_turn' } });
-        await waitFor(rootEnded);
-        blockUsage = true;
-        now += orphanChildGraceMs;
-        await waitFor(() => resumeUsage);
-        const draining = runner.scan();
-        const steering = runner.accept({ type: 'dispatch', sessionId: sid, turnId: 'turn1', model: 'agy-model', deliveries: [{ id: 'two', text: 'Steer' }] });
-        await waitFor(() => methods.filter(rpc => rpc.method === 'session/prompt').length === 2);
-        resumeUsage();
-        await draining;
-        assert.ok(!methods.some(rpc => rpc.method === 'session/cancel'));
-        assert.ok(!events.some(event => event.type === 'turn_end' && event.data.subagentToolCallId));
-        assert.ok(runner.isActive());
-        t.mock.restoreAll();
-        idle.set(sub, true);
-        update(sub, { sessionUpdate: 'tool_call_update', toolCallId: 'pending', status: 'failed' });
-        const resumed = methods.findLast(rpc => rpc.method === 'session/prompt');
-        send({ id: resumed.id, result: { stopReason: 'end_turn' } });
-        await steering;
+        await waitFor(idleEmitted);
+        if (termination === 'background-load-quota') {
+          const load = methods.find(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub);
+          send({ id: load.id, error: { code: -32603, message: 'Internal error', data: { status: 429 } } });
+        } else {
+          update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking whether the token expired' } });
+          update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text',
+            text: termination === 'background-oauth-warning' ? `${productionExpiryWarning}Final progress` : expiredMessage } });
+        }
       } else if (termination === 'ACP-exit') {
         missingUsage = missingSummary = true;
         rmSync(tokenPath);
@@ -575,14 +551,25 @@ for (const [termination, expected] of [
         assert.ok(childEvents().some(event => event.type === 'tool_call_end' && event.data.toolCallId === 'pending' && event.data.error));
       }
 
+      if (backgroundAuth) {
+        const [error] = childEvents().filter(event => event.type === 'error');
+        assert.equal(error.data.errorCode, termination === 'background-load-quota' ? 'quota_exhausted' : 'auth_invalid');
+        assert.equal(error.data.turnId, 'turn1');
+        assert.equal(events.filter(event => event.type === 'error').length, 1);
+        assert.deepEqual(childEvents().filter(event => event.type === 'text_delta').map(event => event.data.delta),
+          termination === 'background-load-quota' ? [] : ['Checking whether the token expired',
+            ...(termination === 'background-oauth-warning' ? ['\nFinal progress'] : [])]);
+        idle.set(sub, true);
+      }
+
       if (termination === 'async-child-inactive' || rejectedDispatch) {
         assert.ok(!rootEnded());
         send({ id: prompt.id, result: { stopReason: 'end_turn' } });
       }
-      if (completedDispatch || rejectedDispatch || termination === 'root-steered-during-child-scan') {
-        assert.deepEqual(cancellations(), termination === 'root-completed' ? [sub] : []);
+      if (completedDispatch || rejectedDispatch) {
+        assert.deepEqual(cancellations(), []);
         await waitFor(idleEmitted);
-        assert.ok(!runner.isActive());
+        await waitFor(() => !runner.isActive());
         return;
       }
       writeFileSync(join(dir, 'conversations', `${late}.db`), '');
@@ -590,7 +577,6 @@ for (const [termination, expected] of [
       assert.equal(terminalFor(late).data.stopReason, expected);
       assert.deepEqual(methods.filter(rpc => rpc.method === 'session/cancel').map(rpc => rpc.params.sessionId),
         termination === 'cancel-command' ? [root, sub, late] : [sub, late]);
-      assert.ok(!events.some(event => event.type === 'idle'));
       const reads = usageScans.get(`${sub}.db`);
       await waitFor(() => usageScans.get(`${sub}.db`) > reads);
 
@@ -600,7 +586,7 @@ for (const [termination, expected] of [
       await waitFor(() => events.some(event => event.type === 'idle'));
       assert.equal(terminalFor(sub).data.stopReason, expected);
       assert.equal(terminalFor(late).data.stopReason, expected);
-    } finally { resumeUsage?.(); await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+    } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
   });
 }
 
@@ -610,7 +596,7 @@ const rpcAuthFailure = { error: { code: -32603, message: 'Internal error', data:
 const errorProse = '⚠ 注意：error: foo\r\nerror: something\r\n⚠ error: something';
 const isContinuation = text => /^\[System\].*resumed history.*continue unfinished work/.test(text);
 for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFailure, warning, visibleText = '',
-  zeroProgress, staleUpdates, exit, missingCredential, cancel, failAfterRecovery, cancelOnResume, cancelOnStop, resumeError, loseTokenOnStop, earlierFailure, rotate = true } of [
+  zeroProgress, staleUpdates, backgroundChild, exit, missingCredential, cancel, failAfterRecovery, cancelOnResume, cancelOnStop, resumeError, loseTokenOnStop, earlierFailure, rotate = true } of [
   { name: 'zero-progress auth failure replays the original prompt', zeroProgress: true },
   { name: 'retiring and exited ACP text and tool updates cannot advance or admit a replacement prompt', zeroProgress: true, staleUpdates: true },
   { name: 'mid-turn auth failure continues once across subsequent steers', failAfterRecovery: 'steer' },
@@ -652,6 +638,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
   { name: 'expired in-memory token is replaced before a steer', expiryMs: -1_000, steer: true, preDispatch: true },
   { name: 'healthy in-flight steer with newer disk token', steer: true, preDispatch: true, rotate: false },
   { name: 'between-turn dispatch with newer disk token', preDispatch: true },
+  { name: 'between-turn rotation interrupts a background child', preDispatch: true, backgroundChild: true },
 ]) {
   test(`preserves the root conversation and settles killed children: ${name}`, { timeout: 8_000 }, async () => {
     const sessionId = 'b'.repeat(24), cascadeId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -663,7 +650,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
     }));
     writeToken('old-token', Date.now() + expiryMs);
     const writeFreshToken = () => writeToken('fresh-token', Date.now() + 3_600_000);
-    const events = [], calls = [], processes = [], tokensAtSpawn = [];
+    const events = [], calls = [], processes = [], tokensAtSpawn = [], states = new Map();
     const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
     const update = (acp, update) => send(acp, { method: 'session/update', params: { sessionId: cascadeId, update } });
     const emitStaleUpdates = acp => {
@@ -672,9 +659,9 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
       update(acp, { sessionUpdate: 'tool_call_update', toolCallId: 'stale-acp-tool', status: 'completed', rawOutput: 'Stale ACP result' });
     };
     const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
-      scanMs: 15, orphanChildGraceMs: 60,
+      scanMs: 15,
       uplink: { emit: (type, data) => events.push({ type, data }) },
-      sqlite: { readConversationStates: async () => new Map(), readUsageTail: async () => -1, readUsagePage: async () => [], readRootConversation: async () => cascadeId },
+      sqlite: { readConversationStates: async () => states, readUsageTail: async () => -1, readUsagePage: async () => [], readRootConversation: async () => cascadeId },
       spawnAgy() {
         if (warning) tokensAtSpawn.push(JSON.parse(readFileSync(tokenPath, 'utf8')).token.access_token);
         const acp = Object.assign(new EventEmitter(), {
@@ -724,15 +711,20 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
         ? assert.rejects(firstDispatch, /AGY dispatch cancelled/) : firstDispatch;
       await waitFor(() => prompts().length === 1);
       const acp = processes[0];
-      if (!zeroProgress && (steer || !preDispatch)) {
+      if (!zeroProgress && (steer || !preDispatch || backgroundChild)) {
         update(acp, { sessionUpdate: 'tool_call', toolCallId: 'child-call', title: 'Run invoke_subagent' });
         await first;
         writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
         await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'child-call'));
-      } else if (preDispatch) {
+      }
+      if (preDispatch && !steer) {
         end();
         await first;
         await waitFor(() => events.some(e => e.type === 'idle'));
+        if (backgroundChild) {
+          assert.ok(runner.isActive());
+          assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId));
+        }
       }
       if (earlierFailure) {
         const middle = deliver('middle');
@@ -808,7 +800,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
           } else end();
         }
       } else if (!interrupted) {
-        if (rotate && steer) {
+        if (rotate && (steer || backgroundChild)) {
           assert.ok(isContinuation(promptText(prompts().at(-1))));
           assert.ok(promptText(prompts().at(-1)).split('\n').includes('second'));
         }
@@ -825,7 +817,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
       assert.deepEqual(calls.filter(rpc => rpc.method === 'session/resume').map(rpc => rpc.params.sessionId), restarted ? [cascadeId] : []);
       assert.ok(prompts().every(rpc => rpc.params.sessionId === cascadeId));
       assert.equal(prompts().filter(rpc => isContinuation(promptText(rpc))).length,
-        (!zeroProgress || visibleText) && !interrupted && rotate && (steer || !preDispatch) ? 1 : 0);
+        (!zeroProgress || visibleText) && !interrupted && rotate && (steer || !preDispatch || backgroundChild) ? 1 : 0);
       const acknowledged = zeroProgress && (missingCredential || interrupted) ? [] : ['first'];
       if (earlierFailure) acknowledged.push('middle');
       if (second && !interrupted) acknowledged.push('second');
@@ -835,7 +827,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
         assert.deepEqual(rootTerminal.map(e => [e.type, e.data.stopReason]), [['turn_end', 'end_turn'], ['idle', undefined]]);
       }
       assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.data.deliveryId), acknowledged);
-      if (rotate && !zeroProgress && (steer || !preDispatch)) {
+      if (rotate && !zeroProgress && (steer || !preDispatch || backgroundChild)) {
         const childEvents = events.filter(e => e.data.subagentToolCallId === 'child-call');
         assert.deepEqual(childEvents.map(e => e.type), cancelOnStop ? ['turn_start', 'turn_end'] : ['turn_start', 'error', 'turn_end']);
         assert.equal(childEvents.at(-1).data.stopReason, cancelOnStop ? 'cancelled' : 'error');
@@ -880,7 +872,8 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
         assert.equal(text, visibleText);
         assert.deepEqual(tokensAtSpawn, rotate ? ['old-token', 'fresh-token'] : ['old-token']);
       }
-      assert.ok(!runner.isActive());
+      states.set(sub, true);
+      await waitFor(() => !runner.isActive());
     } finally {
       for (const acp of processes) acp.emit('exit', 0);
       await runner.close();

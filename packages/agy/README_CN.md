@@ -14,6 +14,8 @@ AI 编程助手可加载 [AGY 指引](./skills/nia-teams-agy/SKILL.md)。安装�
 
 需要 Node.js 20.3+、`agy` 1.5.20+，以及 `PATH` 中的 `sqlite3`，用于读取 AGY 对话和用量。用运行桥接进程的系统账户登录 Antigravity。Antigravity 登录和 Nia Teams 配对是两个步骤。
 
+主提示结束、更新发送完毕后，主轮次进入空闲。仍在运行的子 Agent 会继续上报活动和用量，可请求 TaskBar 审批与调用 Nia 工具，也可被取消。
+
 在 AGY 的工作目录中运行：
 
 ```sh

@@ -78,11 +78,13 @@ A `card_action` decision is `approved` or `canceled`. Only `verifyConfirmationTo
 {"sessionId":"0123456789abcdef01234567","events":[{"seq":5,"timestamp":1760000000000,"type":"ack","turnId":"turn-1","deliveryId":"delivery-1"}]}
 ```
 
+Subagent events carry `subagentToolCallId` and the originating `turnId`; they may continue after root `idle`. An `error` event can include `errorCode: "auth_invalid"` or `"quota_exhausted"`.
+
 A successful response is `{ "ok": true, "ackSeq": 5 }`. `ackSeq` is within the submitted batch. A queued suffix survives a partial acknowledgement; retries preserve event sequence numbers and payloads. Delivery receipt (`ack`) and batch acknowledgement (`ackSeq`) serve different directions. The uplink batches activity and expedites `ack`, `turn_start`, `turn_end`, `usage`, `idle` and `error`. It retries network failures and HTTP `401`, `408`, `429`, `500`, `502`, `503` and `504`; other HTTP rejections stop the uplink. Queued events are held in memory.
 
 ## HTTP tool calls
 
-`POST /api/bridge/tool-call` accepts `{ sessionId, turnId, toolCallId, name, arguments }`, where `arguments` is a JSON object. The response is `{ content, isError? }`, where `content` is a string or an array of content objects. The client uses a 120-second deadline and retries once after HTTP `401`, rereading the token from disk. It does not replay a call after an ambiguous failure.
+`POST /api/bridge/tool-call` accepts `{ sessionId, turnId, toolCallId, name, arguments }`, where `arguments` is a JSON object. A tool call requires active work in the session: a root run or a running subagent. The response is `{ content, isError? }`, where `content` is a string or an array of content objects. The client uses a 120-second deadline and retries once after HTTP `401`, rereading the token from disk. It does not replay a call after an ambiguous failure.
 
 ## Stdio MCP
 
@@ -90,7 +92,7 @@ The `nia-bridge-mcp` command takes its configuration from `NIA_BRIDGE_SESSION_ID
 
 - `tools/list` returns entries with `deferLoading: false` plus the two tools below.
 - `nia_search_tools({ query?, namespace? })` searches only entries with `deferLoading: true`. It filters by exact namespace if supplied and requires every whitespace-separated, case-insensitive query term to occur in the name, namespace or description. The first 25 matching full definitions are returned as JSON in an MCP text item. Search does not need an active turn.
-- `nia_call_tool({ name, arguments })` invokes an exact name from the catalog. Eager entries can also be called by name through `tools/call`. Both paths require an active turn; the stdio process supplies the session ID and turn ID and creates a fresh tool call ID. String results become MCP text items; content arrays pass through and a true `isError` is preserved.
+- `nia_call_tool({ name, arguments })` invokes an exact name from the catalog. Eager entries can also be called by name through `tools/call`. Both paths require a turn ID for an active root or subagent run; the stdio process supplies the session ID and turn ID and creates a fresh tool call ID. String results become MCP text items; content arrays pass through and a true `isError` is preserved.
 
 ## WeChat connect
 

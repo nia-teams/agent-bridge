@@ -14,6 +14,8 @@ AI coding assistants: load [the AGY skill](./skills/nia-teams-agy/SKILL.md) at `
 
 Requires Node.js 20.3+, `agy` 1.5.20+ and `sqlite3` on `PATH` for AGY conversation and usage reporting. Sign in to Antigravity under the account that will run the bridge. Antigravity login and Nia Teams pairing are separate.
 
+When the root prompt finishes and its updates drain, the root turn goes idle. Running subagents continue reporting activity and usage, can request TaskBar approvals and call Nia tools, and still respond to cancellation.
+
 From the directory AGY should work in:
 
 ```sh

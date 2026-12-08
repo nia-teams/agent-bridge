@@ -162,6 +162,22 @@ function authErrorCode(error) {
   if (/^(?:401|UNAUTHENTICATED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)401\b|\b(?:unauthenticated|unauthorized|authentication required|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
 }
 
+const bareOAuthExpiry = /^\s*oauth2:\s*token expired and refresh token is not set\b/i;
+function stripExecutorWarning(update, authOnly = false) {
+  const text = update?.content?.text;
+  if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || typeof text !== 'string') return {};
+  if (!authOnly && !text.includes('⚠')) return {};
+  let warning;
+  const remaining = text.replace(/[^\r\n\u2028\u2029]+(?:\r\n|[\r\n\u2028\u2029])?/g, line => {
+    if (!executorWarningLine.test(line) && !(authOnly && bareOAuthExpiry.test(line))) return line;
+    const code = authErrorCode(line);
+    if (authOnly && !code) return line;
+    if (!warning || code) warning = new Error(line.trim());
+    return '';
+  });
+  return { warning, remaining };
+}
+
 function terminateChild(child, signal = 'SIGTERM') {
   if (!child) return;
   if (child.pid) { try { process.kill(-child.pid, signal); return; } catch { /* Already stopped or no process group. */ } }
@@ -170,7 +186,7 @@ function terminateChild(child, signal = 'SIGTERM') {
 
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy, profile,
   stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
-  approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000, orphanChildGraceMs = 30_000,
+  approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readRootConversation, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
     throw new Error('Invalid AGY approval timeout');
@@ -182,6 +198,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   let discoverAfter = 0, lastStartSeq = 0, cancelGeneration = 0, lastMainId, rootStream = newStream();
   const invocations = new Map(), permissionTasks = new Set();
   let turnAbort, turnSignal, groupChatId, promptAdmission, stoppingChild, recoveringPrompt;
+  let interruptedChildren = false;
   let mainIdx = -1, commands = Promise.resolve(), queuedCommands = 0, busy = false, closed = false;
   const heartbeat = setInterval(() => {
     if (busy && owningTurn) uplink?.emit('heartbeat', { turnId: owningTurn });
@@ -194,15 +211,21 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   const terminal = status => ['completed', 'failed', 'cancelled'].includes(status);
   function emitChild(sub, type, data = {}) {
     const event = { timestamp: Date.now(), ...data, turnId: sub.turnId };
-    if (sub.link) emit(type, { ...event, subagentToolCallId: sub.link.toolCallId });
-    else sub.pending.push([type, event]);
+    if (sub.link) return emit(type, { ...event, subagentToolCallId: sub.link.toolCallId });
+    sub.pending.push([type, event]);
   }
   function linkChild(sub, link) {
     sub.link = link;
-    if (link.synthetic) emit('tool_call_start', { turnId: sub.turnId, toolCallId: link.toolCallId,
+    const rootReceipt = link.synthetic && busy && sub.turnId === owningTurn;
+    if (rootReceipt) emit('tool_call_start', { turnId: sub.turnId, toolCallId: link.toolCallId,
       name: 'subagent', input: { task: link.task ?? 'Subtask' } });
-    emitChild(sub, 'turn_start', { deliveryIds: [], model, meta: { task: link.task, title: link.title, mode: link.mode } });
+    sub.startSeq = emitChild(sub, 'turn_start', { deliveryIds: [], model, meta: { task: link.task, title: link.title, mode: link.mode } });
     for (const [type, data] of sub.pending.splice(0)) emitChild(sub, type, data);
+    // Like a real invoke_subagent receipt, this describes the dispatch, not completion.
+    if (rootReceipt) emit('tool_call_end', { turnId: sub.turnId, toolCallId: link.toolCallId });
+  }
+  function ensureChildLink(sub) {
+    if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true, task: clean(sub.prompt, 32_000) });
   }
   function endThinking(state, publish) {
     if (!state.thinking) return;
@@ -349,8 +372,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (running.permissions.has(id)) return;
     const sid = params?.sessionId, call = params?.toolCall;
     const sub = children.get(sid);
-    const ownsTurn = () => isActiveChild(running) && busy && typeof sid === 'string' && !!owningTurn && !turnSignal?.aborted &&
-      turnAbort?.turnId !== owningTurn && (sid === mainId ? !!mainTurn?.prompts.size : sub?.status === 'running' && sub.turnId === owningTurn);
+    const ownsTurn = () => isActiveChild(running) && typeof sid === 'string' && (sid === mainId
+      ? busy && !!owningTurn && !turnSignal?.aborted && turnAbort?.turnId !== owningTurn && !!mainTurn?.prompts.size
+      : sub?.status === 'running' && turnAbort?.turnId !== sub.turnId);
     const allow = permissionOption(params?.options, 'allow_once'), deny = permissionOption(params?.options, 'reject_once');
     let replied = false;
     const respond = accepted => {
@@ -369,11 +393,11 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (!approval) return respond(false);
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(approvalTimeoutMs);
-    const signal = AbortSignal.any([controller.signal, deadline, ...(turnSignal ? [turnSignal] : [])]);
+    const signal = AbortSignal.any([controller.signal, deadline, ...(!sub && turnSignal ? [turnSignal] : [])]);
     const onAbort = () => respond(false);
     signal.addEventListener('abort', onAbort, { once: true });
     running.permissions.set(id, { sid, controller });
-    const task = approval.request(params, owningTurn, groupChatId, signal, respond).catch(() => {
+    const task = approval.request(params, sub?.turnId ?? owningTurn, sub?.groupChatId ?? groupChatId, signal, respond).catch(() => {
       respond(false);
       warning('AGY approval handling failed');
     }).finally(() => {
@@ -429,22 +453,15 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         const sid = frame.params?.sessionId;
         let update = frame.params?.update;
         const childTurn = children.get(sid);
-        const lateRootReceipt = toolUpdates.has(update?.sessionUpdate) && rootStream.calls.has(update.toolCallId);
+        const lateRootReceipt = busy && toolUpdates.has(update?.sessionUpdate) && rootStream.calls.has(update.toolCallId);
         // AGY can include diagnostics in a text update and then return end_turn.
         // Strip only diagnostic lines; surrounding model text counts as progress.
-        if (sid === mainId && mainTurn?.prompts.size && update?.sessionUpdate === 'agent_message_chunk'
-          && update.content?.type === 'text' && typeof update.content.text === 'string' && update.content.text.includes('⚠')) {
-          let warning;
-          const text = update.content.text.replace(/[^\r\n\u2028\u2029]+(?:\r\n|[\r\n\u2028\u2029])?/g, line => {
-            if (!executorWarningLine.test(line)) return line;
-            const message = line.trim();
-            if (!warning || authErrorCode(message)) warning = new Error(message);
-            return '';
-          });
+        if (sid === mainId && mainTurn?.prompts.size) {
+          const { warning, remaining } = stripExecutorWarning(update);
           if (warning) {
             mainTurn.promptWarning = warning;
-            if (!text.trim()) return;
-            update = { ...update, content: { ...update.content, text } };
+            if (!remaining.trim()) return;
+            update = { ...update, content: { ...update.content, text: remaining } };
           }
         }
         if (sid === mainId && mainTurn?.prompts.size && !lateRootReceipt && updates.has(update?.sessionUpdate)) {
@@ -460,6 +477,12 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (childTurn && childTurn.status === 'running') {
           childTurn.parentToolCallId ??= clean(update._meta?.parentToolCallId ?? frame.params?._meta?.parentToolCallId, 256);
           if (childTurn.parentToolCallId && !childTurn.link) attachChildren();
+          if (!mainTurn) {
+            const { warning, remaining } = stripExecutorWarning(update, true);
+            if (warning && remaining.trim()) applyUpdate(childTurn.stream, sid, turnId,
+              { ...update, content: { ...update.content, text: remaining } }, childTurn);
+            if (failChildAuth(childTurn, warning)) return;
+          }
           applyUpdate(childTurn.stream, sid, turnId, update, childTurn);
         } else if (sid === mainId && turnId === owningTurn) applyUpdate(rootStream, sid, turnId, update);
       } else if (frame.method && frame.id !== undefined) {
@@ -497,8 +520,18 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       if (page.length < 8) return;
     }
   }
+  function subscribeChild(sub) {
+    const running = child;
+    sub.loading = true;
+    void request('session/load', { sessionId: sub.id, ...baseParams() }).then(() => { sub.loaded = true; }, error => {
+      if (isActiveChild(running) && sub.status === 'running' && !failChildAuth(sub, error)) {
+        warning('AGY session/load failed; will retry child subscription');
+      }
+    }).finally(() => { sub.loading = false; });
+  }
+  const hasWork = () => busy || children.size > 0;
   function scan() {
-    if (!busy || !(mainId || lastMainId) || closed) return Promise.resolve();
+    if (!hasWork() || !(mainId || lastMainId) || closed) return Promise.resolve();
     return scanWork ??= (async () => {
       const current = mainTurn;
       const rootId = mainId || lastMainId;
@@ -526,17 +559,18 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (child !== scanningChild) return;
         if (!parent) continue;
         if (parent !== rootId) { remember(seen, sid); continue; }
-        const sub = { id: sid, rootId, turnId: current?.id ?? owningTurn, idx: -1, loading: true, loaded: false, status: 'running',
+        const sub = { id: sid, rootId, turnId: owningTurn, groupChatId, idx: -1, status: 'running',
           stream: newStream(), pending: [], syntheticToolCallId: `agy-child-${randomUUID()}` };
         children.set(sid, sub);
         if (current && mainTurn === current) current.progressed = true;
-        if (!mainId || !isActiveChild(child)) { sub.loading = false; sub.detached = true; continue; }
-        void request('session/load', { sessionId: sid, ...baseParams() }).then(() => { sub.loaded = true; }, () => {
-          warning('AGY session/load failed; will retry child subscription');
-        }).finally(() => { sub.loading = false; });
+        if (!mainId || !isActiveChild(child)) { sub.detached = true; continue; }
+        subscribeChild(sub);
       }
       attachChildren();
-      for (const sub of children.values()) reconcileAbortedChild(sub);
+      for (const sub of children.values()) {
+        reconcileAbortedChild(sub);
+        if (!busy || sub.turnId !== owningTurn) ensureChildLink(sub);
+      }
       if (current && mainTurn === current) {
         try { await scanUsage(rootId, current, current.id); }
         catch { current.schemaError = true; warning('AGY main gen_metadata read/schema error; retrying'); }
@@ -547,24 +581,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       for (const [id, sub] of children) {
         try { await scanUsage(id, sub, sub.turnId); }
         catch { warning('AGY child gen_metadata read/schema error'); }
-        // A steer can reopen the root while a child usage read is pending.
-        // Evaluate terminal evidence against the live turn after the last await.
         const state = inactive.get(id);
         const invocation = sub.invocation?.status;
-        const orphanTimedOut = orphanChildTimedOut();
         // A completed invoke_subagent only dispatched the child; SQLite tracks its lifecycle.
         const dispatchFailed = invocation === 'failed' || invocation === 'cancelled';
-        const done = sub.detached || dispatchFailed || Boolean(state) || orphanTimedOut;
+        const done = sub.detached || dispatchFailed || Boolean(state);
         if (!done) {
-          if (mainId && isActiveChild(child) && !sub.loaded && !sub.loading) {
-            sub.loading = true;
-            void request('session/load', { sessionId: id, ...baseParams() }).then(() => { sub.loaded = true; }, () => {}).finally(() => { sub.loading = false; });
-          }
+          if (mainId && isActiveChild(child) && sub.status === 'running' && !sub.loaded && !sub.loading) subscribeChild(sub);
           continue;
-        }
-        if (!sub.link && mainTurn && !sub.detached) continue;
-        if (orphanTimedOut && !sub.detached && !dispatchFailed && !state && sub.status === 'running') {
-          write({ method: 'session/cancel', params: { sessionId: sub.id } });
         }
         settleChild(sub, childStatus(sub, state));
         children.delete(id); remember(seen, id);
@@ -577,16 +601,21 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (invocation === 'failed') return 'error';
     return state ? 'complete' : 'error';
   }
-  function settleChild(sub, status) {
+  function failChildAuth(sub, error) {
+    const errorCode = !mainTurn && authErrorCode(error);
+    if (!errorCode) return false;
+    settleChild(sub, 'error', errorCode);
+    wakeScan();
+    return true;
+  }
+  function settleChild(sub, status, errorCode) {
     if (sub.status !== 'running') return;
-    if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true, task: clean(sub.prompt, 32_000) });
+    ensureChildLink(sub);
     sub.status = status;
     abortPermissions(child, sub.id);
     closeOutput(sub.stream, (type, data) => emitChild(sub, type, data));
-    if (status === 'error') emitChild(sub, 'error', { message: 'AGY subtask failed' });
+    if (status === 'error') emitChild(sub, 'error', { message: 'AGY subtask failed', ...(errorCode && { errorCode }) });
     emitChild(sub, 'turn_end', { stopReason: status === 'complete' ? 'end_turn' : status });
-    if (sub.link.synthetic) emit('tool_call_end', { turnId: sub.turnId, toolCallId: sub.link.toolCallId,
-      ...(status !== 'complete' ? { error: status } : {}) });
   }
   function closeOutput(state, publish) {
     endThinking(state, publish);
@@ -596,11 +625,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     }
   }
   function reconcileAbortedChild(sub) {
-    if (turnAbort?.turnId !== sub.turnId || sub.status !== 'running') return;
+    if (turnAbort?.turnId === sub.turnId) cancelChild(sub, turnAbort.status);
+  }
+  function cancelChild(sub, status) {
+    if (sub.status !== 'running') return;
     write({ method: 'session/cancel', params: { sessionId: sub.id } });
     // Settle the UI immediately; keep tracking the SQLite cursor until ACP is
     // idle, so usage committed during cancellation still bills normally.
-    settleChild(sub, turnAbort.status);
+    settleChild(sub, status);
   }
   function abortTurnChildren(turnId, status) {
     if (!turnId) return;
@@ -610,27 +642,30 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     wakeScan();
   }
   function wakeScan() {
-    if (!busy || scanTimer) return;
-    scanTimer = setTimeout(() => { scanTimer = undefined; void scan().then(maybeIdle); }, 120);
+    if (!hasWork() || scanTimer) return;
+    scanTimer = setTimeout(() => { scanTimer = undefined; pollWork(); }, 120);
     scanTimer.unref();
   }
   let finishedAt;
   const rootFinishedFor = ms => !mainTurn && finishedAt !== undefined && Date.now() - finishedAt >= ms;
   // Two polling intervals allow final receipts and usage to arrive before idle.
   const rootDrainElapsed = () => rootFinishedFor(scanMs * 2);
-  // Children can outlive the root prompt; give them time to finish on their own.
-  const orphanChildTimedOut = () => rootFinishedFor(orphanChildGraceMs);
   function maybeIdle() {
-    if (!busy || children.size || !rootDrainElapsed()) return;
+    if (!busy || !rootDrainElapsed()) return;
+    attachChildren();
+    for (const sub of children.values()) ensureChildLink(sub);
     busy = false;
     closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
     rootStream = newStream();
-    invocations.clear();
     emit('idle', { turnId: owningTurn });
-    abortPermissions();
-    owningTurn = turnAbort = turnSignal = groupChatId = undefined;
+    // Keep discovery attribution until a new root turn takes ownership.
+    turnSignal = undefined;
   }
-  const poll = setInterval(() => { if (busy) void scan().then(maybeIdle); }, scanMs);
+  function pollWork() {
+    if (hasWork()) void scan();
+    maybeIdle();
+  }
+  const poll = setInterval(pollWork, scanMs);
   poll.unref();
   function stopForTokenRotation() {
     if (stoppingChild || !child) return stoppingChild;
@@ -661,6 +696,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     return stoppingChild;
   }
   async function rotateSession(cmd, checkCurrent, resumeId, requiresToken) {
+    if (isActiveChild(child)) {
+      for (const sub of children.values()) if (sub.status === 'running') { interruptedChildren = true; break; }
+    }
     await stopForTokenRotation();
     if (scanWork) await scanWork;
     await scan();
@@ -785,7 +823,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const reconciliation = reconcile(turn.outcome?.usage, turn);
     if (stopReason === 'cancelled') abortTurnChildren(turn.id, 'cancelled');
     else if (error || errorCode || stopReason === 'error') abortTurnChildren(turn.id, 'error');
-    abortPermissions(child, mainId);
+    if (mainId) abortPermissions(child, mainId);
     mainTurn = undefined;
     finishedAt = Date.now();
     endThinking(rootStream, type => emit(type, { turnId: turn.id }));
@@ -805,9 +843,11 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       commands = Promise.resolve();
       recoveringPrompt?.cancel();
       promptAdmission?.reject(new Error('AGY dispatch cancelled'));
+      interruptedChildren = false;
       abortPermissions();
-      if (mainId) write({ method: 'session/cancel', params: { sessionId: mainId } });
+      if (busy && mainId) write({ method: 'session/cancel', params: { sessionId: mainId } });
       abortTurnChildren(owningTurn, 'cancelled');
+      for (const sub of children.values()) cancelChild(sub, 'cancelled');
       return;
     }
     if (cmd.type !== 'dispatch') throw new Error('Invalid resident command');
@@ -878,7 +918,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (scanWork) await scanWork;
         if (recoveringPrompt) await recoveringPrompt.done;
         checkCurrent();
-        abortPermissions();
+        if (mainId) abortPermissions(child, mainId);
+        attachChildren();
+        for (const sub of children.values()) ensureChildLink(sub);
         rootStream = newStream();
         invocations.clear();
         mainTurn = undefined;
@@ -893,12 +935,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         usage: { uncachedInput: 0, cachedRead: 0, output: 0, thought: 0 } };
       busy = true;
       const originalText = unhandled.map(item => item.text).join('\n\n');
-      let initialText = originalText;
       const turnCancelled = () => cancelled() || (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled');
-      if (interrupted === turn && turn.progressed && !turnCancelled() && !recoveredTurns.has(turn.id)) {
-        remember(recoveredTurns, turn.id);
-        initialText = `${continuationPrompt}\n\n${originalText}`;
-      }
+      const resumeRoot = interrupted === turn && turn.progressed && !turnCancelled() && !recoveredTurns.has(turn.id);
+      if (resumeRoot) remember(recoveredTurns, turn.id);
       // Progress or a successful reply proves admission. AGY can answer a
       // prompt it interleaves before the underlying model turn has ended.
       const admitted = new Promise((resolve, reject) => {
@@ -930,7 +969,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           },
         };
         let pending, id;
-        const sendPrompt = (text, owner = admission) => {
+        const sendPrompt = (text, owner = admission, resume = false) => {
+          owner.resumed = resume || interruptedChildren;
+          if (owner.resumed) text = text ? `${continuationPrompt}\n\n${text}` : continuationPrompt;
+          interruptedChildren = false;
           pending = owner.promptSet = turn.prompts;
           id = randomUUID();
           pending.add(id);
@@ -979,7 +1021,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         const prompt = async () => {
           const token = runningToken;
           const resumeId = mainId;
-          let { result, error } = await sendPrompt(initialText);
+          let { result, error } = await sendPrompt(originalText, admission, resumeRoot);
           if (!ownsPrompt()) return;
           const warning = takeWarning();
           error ??= warning;
@@ -1008,8 +1050,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
               }, () => {
                 // Preserve a new steer whose delivery was not yet admitted,
                 // while relying on resumed history for work already started.
-                const continuation = owner.steer && owner.isPending() ? `${continuationPrompt}\n\n${owner.originalText}` : continuationPrompt;
-                retry = sendPrompt(turn.progressed ? continuation : owner.originalText, owner);
+                const text = !turn.progressed || (owner.steer && owner.isPending()) ? owner.originalText : '';
+                retry = sendPrompt(text, owner, turn.progressed || owner.resumed);
               });
               if (failure) return;
               ({ result, error } = await retry);
@@ -1035,8 +1077,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
 
   async function getTurnId() {
     const running = child;
-    if (!isActiveChild(running) || !busy || !mainId || !owningTurn || turnAbort?.turnId === owningTurn) throw new Error('No active AGY turn');
-    const turnId = owningTurn;
+    const rootActive = () => busy && owningTurn && turnAbort?.turnId !== owningTurn;
+    const sub = !busy && [...children.values()].find(item => item.status === 'running');
+    if (!isActiveChild(running) || !mainId || (!rootActive() && !sub)) throw new Error('No active AGY turn');
+    const turnId = sub ? sub.turnId : owningTurn;
     const generation = cancelGeneration;
     // The MCP process validates the invocation before requesting the current turn.
     // A tool request does not prove admission for a steer or a pending resume.
@@ -1044,11 +1088,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       if (promptAdmission && !promptAdmission.steer) promptAdmission.confirm();
       mainTurn.progressed = true;
     }
-    await uplink.waitForAck(lastStartSeq);
-    if (!isActiveChild(running) || !busy || !mainId || owningTurn !== turnId || generation !== cancelGeneration || turnAbort?.turnId === turnId) throw new Error('No active AGY turn');
+    if (sub) ensureChildLink(sub);
+    await uplink.waitForAck(sub ? sub.startSeq : lastStartSeq);
+    const stillActive = sub ? sub.status === 'running' : rootActive() && owningTurn === turnId;
+    if (!isActiveChild(running) || !stillActive || generation !== cancelGeneration) throw new Error('No active AGY turn');
     return turnId;
   }
-  return { accept, getTurnId, scan, isActive: () => busy || queuedCommands > 0 || permissionTasks.size > 0, async close() {
+  return { accept, getTurnId, scan, isActive: () => hasWork() || queuedCommands > 0 || permissionTasks.size > 0, async close() {
     abortPermissions();
     closed = true;
     recoveringPrompt?.cancel();
