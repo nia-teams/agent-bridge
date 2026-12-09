@@ -171,6 +171,33 @@ test('one unscoped SSE dispatches independently, uses contract cursor fallback a
   } finally { release(); await supervisor.close(); await running; }
 });
 
+test('supervisor reports the sanitized delivery rejection and reconnects for replay', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'bearer');
+  const errors = [], connections = [];
+  const baseUrl = await server(t, (_req, res, url) => {
+    if (url.pathname === '/api/bridge/contract') return json(res, { tools: [], systemPrompt: '' });
+    assert.equal(url.pathname, '/api/bridge/stream');
+    connections.push(res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+    if (connections.length === 1) res.write(sse('dispatch', {
+      sessionId: session, eventSeq: 0, turnId: 'turn', deliveries: [{ id: 'one', text: 'test' }],
+    }));
+  });
+  const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, reconnectMs: 10,
+    onError: error => errors.push(error.message),
+    createAdapter: () => ({
+      async dispatch() { throw new Error('ACP rejected the prompt\n token=private-token'); },
+      cancel() {}, isActive: () => false, close() {},
+    }),
+  });
+  const running = supervisor.start();
+  try {
+    await waitFor(() => connections.length === 2);
+    assert.deepEqual(errors, ['Bridge session delivery failed; reconnecting for replay: ACP rejected the prompt token=[redacted]']);
+  } finally { await supervisor.close(); await running; }
+});
+
 for (const seedFromHeader of [true, false]) test(`scoped SSE reconnects with file token, filters frames and seeds from ${seedFromHeader ? 'header' : 'payload'}`, async t => {
   const tokenFile = join(await temp(t), 'token');
   await writeFile(tokenFile, 'bearer');

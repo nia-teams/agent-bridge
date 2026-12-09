@@ -41,8 +41,8 @@ export class SessionWorker {
     if (this.tasks.size || this.adapter?.isActive() || this.uplink.hasPending()) this.lastActivity = now;
     return now - this.lastActivity;
   }
-  private enqueue(task: Promise<void>, signal: AbortSignal, onReplay: () => void): Promise<void> {
-    const handled = task.catch(() => { if (!signal.aborted && !this.failed) onReplay(); });
+  private enqueue(task: Promise<void>, signal: AbortSignal, onReplay: (error: unknown) => void): Promise<void> {
+    const handled = task.catch(error => { if (!signal.aborted && !this.failed) onReplay(error); });
     this.tasks.add(handled);
     void handled.then(() => { this.lastActivity = Date.now(); this.tasks.delete(handled); });
     return handled;
@@ -63,7 +63,7 @@ export class SessionWorker {
       this.seedCursor(contract.eventSeq);
     }
   }
-  receive(frame: BridgeDeliveryFrame, cursor: number | undefined, onReplay: () => void): void {
+  receive(frame: BridgeDeliveryFrame, cursor: number | undefined, onReplay: (error: unknown) => void): void {
     const lifetime = this.lifetime.signal;
     if (lifetime.aborted || this.failed || frame.sessionId !== this.options.sessionId) return;
     this.lastActivity = Date.now();

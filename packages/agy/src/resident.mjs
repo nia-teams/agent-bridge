@@ -195,11 +195,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   const cursor = join(stateDir, 'sessions', sessionId);
   const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredTurns = new Set();
   let child, runningToken, mainId, mainTurn, owningTurn, ready, model, watcher, scanTimer, scanWork;
-  let discoverAfter = 0, lastStartSeq = 0, cancelGeneration = 0, lastMainId, rootStream = newStream();
-  const invocations = new Map(), permissionTasks = new Set();
+  let discoverAfter = 0, lastStartSeq = 0, lastMainId, rootStream = newStream();
+  const invocations = new Map(), permissionTasks = new Map();
+  const newDispatchGeneration = () => ({ controller: new AbortController(), queued: 0 });
+  let dispatchGeneration = newDispatchGeneration();
   let turnAbort, turnSignal, groupChatId, promptAdmission, stoppingChild, recoveringPrompt;
   let interruptedChildren = false;
-  let mainIdx = -1, commands = Promise.resolve(), queuedCommands = 0, busy = false, closed = false;
+  let mainIdx = -1, commands = Promise.resolve(), busy = false, closed = false;
   const heartbeat = setInterval(() => {
     if (busy && owningTurn) uplink?.emit('heartbeat', { turnId: owningTurn });
   }, heartbeatMs);
@@ -372,6 +374,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (running.permissions.has(id)) return;
     const sid = params?.sessionId, call = params?.toolCall;
     const sub = children.get(sid);
+    const root = sid === mainId ? mainTurn : undefined;
     const ownsTurn = () => isActiveChild(running) && typeof sid === 'string' && (sid === mainId
       ? busy && !!owningTurn && !turnSignal?.aborted && turnAbort?.turnId !== owningTurn && !!mainTurn?.prompts.size
       : sub?.status === 'running' && turnAbort?.turnId !== sub.turnId);
@@ -394,18 +397,24 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(approvalTimeoutMs);
     const signal = AbortSignal.any([controller.signal, deadline, ...(!sub && turnSignal ? [turnSignal] : [])]);
-    const onAbort = () => respond(false);
+    const settle = accepted => {
+      // A rejection can end the root prompt asynchronously. Don't interleave
+      // into that transition; wait for the root result before using its lease.
+      if (!replied && !accepted && root && mainTurn === root && !controller.signal.aborted && ownsTurn()) root.approvalDenied = true;
+      respond(accepted);
+    };
+    const onAbort = () => settle(false);
     signal.addEventListener('abort', onAbort, { once: true });
     running.permissions.set(id, { sid, controller });
-    const task = approval.request(params, sub?.turnId ?? owningTurn, sub?.groupChatId ?? groupChatId, signal, respond).catch(() => {
-      respond(false);
+    const task = approval.request(params, sub?.turnId ?? owningTurn, sub?.groupChatId ?? groupChatId, signal, settle).catch(() => {
+      settle(false);
       warning('AGY approval handling failed');
     }).finally(() => {
       signal.removeEventListener('abort', onAbort);
       running.permissions.delete(id);
       permissionTasks.delete(task);
     });
-    permissionTasks.add(task);
+    permissionTasks.set(task, { running, root });
   }
   function request(method, params, id = randomUUID()) {
     return new Promise((resolve, reject) => {
@@ -646,18 +655,19 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     scanTimer = setTimeout(() => { scanTimer = undefined; pollWork(); }, 120);
     scanTimer.unref();
   }
-  let finishedAt;
+  let finishedAt, idleSeq;
   const rootFinishedFor = ms => !mainTurn && finishedAt !== undefined && Date.now() - finishedAt >= ms;
   // Two polling intervals allow final receipts and usage to arrive before idle.
   const rootDrainElapsed = () => rootFinishedFor(scanMs * 2);
   function maybeIdle() {
-    if (!busy || !rootDrainElapsed()) return;
+    // Keep heartbeating the lease while queued deliveries can still use it.
+    if (!busy || dispatchGeneration.queued || !rootDrainElapsed()) return;
     attachChildren();
     for (const sub of children.values()) ensureChildLink(sub);
     busy = false;
     closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
     rootStream = newStream();
-    emit('idle', { turnId: owningTurn });
+    idleSeq = emit('idle', { turnId: owningTurn });
     // Keep discovery attribution until a new root turn takes ownership.
     turnSignal = undefined;
   }
@@ -832,12 +842,24 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     });
     emit('turn_end', { turnId: turn.id, stopReason: error || errorCode ? 'error' : stopReason, model, inputTokens: turn.inputTokens,
       ...(reconciliation ? { meta: { reconciliation } } : {}) });
+    turn.resolveFinished();
     wakeScan();
+  }
+  async function waitForDispatch(work, signal) {
+    signal.throwIfAborted();
+    let onAbort;
+    const abort = new Promise((_, reject) => {
+      onAbort = () => reject(new Error('AGY dispatch cancelled'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try { await Promise.race([work, abort]); }
+    finally { signal.removeEventListener('abort', onAbort); }
   }
   function accept(cmd, signal) {
     if (closed || cmd.sessionId !== sessionId) throw new Error('Invalid resident session');
     if (cmd.type === 'cancel') {
-      cancelGeneration++;
+      dispatchGeneration.controller.abort();
+      dispatchGeneration = newDispatchGeneration();
       // Future dispatches must not wait for an abandoned initialization to
       // settle. checkCurrent fences its continuation before it can publish.
       commands = Promise.resolve();
@@ -851,22 +873,48 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       return;
     }
     if (cmd.type !== 'dispatch') throw new Error('Invalid resident command');
-    const generation = cancelGeneration;
-    queuedCommands++;
-    const cancelled = () => closed || generation !== cancelGeneration || signal?.aborted;
+    const generation = dispatchGeneration;
+    const generationSignal = generation.controller.signal;
+    generation.queued++;
+    const cancelled = () => closed || generationSignal.aborted || signal?.aborted;
     const checkCurrent = () => {
       if (cancelled()) throw new Error('AGY dispatch cancelled');
     };
     const dispatch = commands.then(async () => {
       if (recoveringPrompt) await recoveringPrompt.done;
       checkCurrent();
-      const steer = busy && owningTurn === cmd.turnId;
+      // Ignore only a known pre-idle frame. A redispatch can use the same
+      // turn ID after lease renewal, and legacy frames may omit the cursor.
+      if (!busy && cmd.turnId === owningTurn && typeof cmd.eventSeq === 'number' && cmd.eventSeq < idleSeq) return;
       const key = id => `${cmd.turnId}:${id}`;
       const unhandled = cmd.deliveries.filter(({ id }) => !deliveries.has(key(id)));
       if (!unhandled.length) return;
       const deliveryIds = unhandled.map(({ id }) => id);
       const messageIds = [...new Set(unhandled.flatMap(({ messageId }) => messageId ? [messageId] : []))];
-      let interrupted;
+      let interrupted, waitedForApproval = false;
+      const dispatchSignal = signal ? AbortSignal.any([generationSignal, signal]) : generationSignal;
+      const approvalBarrier = () => {
+        if (recoveringPrompt) return recoveringPrompt.done;
+        const root = mainTurn;
+        if (!root) return;
+        const pending = [...permissionTasks].filter(([, owner]) => owner.root === root && owner.running === child).map(([task]) => task);
+        if (pending.length) {
+          waitedForApproval = true;
+          // Card withdrawal can outlive the prompt. It must not delay the
+          // next prompt once the owner of those permission RPCs has finished.
+          return Promise.race([Promise.all(pending), root.finished]);
+        }
+        if (root.approvalDenied || (waitedForApproval && !root.prompts.size)) {
+          waitedForApproval = true;
+          return root.finished;
+        }
+      };
+      // Wait before setup can rotate the ACP process, and recheck after its
+      // asynchronous RPCs. No await between the final check and sending.
+      for (let barrier; (barrier = approvalBarrier());) {
+        await waitForDispatch(barrier, dispatchSignal);
+        checkCurrent();
+      }
       try {
         if (!child && lastMainId && busy) {
           if (scanWork) await scanWork;
@@ -910,14 +958,17 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         emit('idle', { turnId: cmd.turnId });
         return;
       }
-      if (recoveringPrompt) await recoveringPrompt.done;
       checkCurrent();
-      if (steer && (!busy || cmd.turnId !== owningTurn)) throw new Error('AGY turn is no longer active');
-      if (!busy || owningTurn !== cmd.turnId) {
+      const isSteer = () => busy && owningTurn === cmd.turnId && (!waitedForApproval || !!mainTurn);
+      while (true) {
         // Finish reporting the old turn before rebinding the resident ACP session.
-        if (scanWork) await scanWork;
-        if (recoveringPrompt) await recoveringPrompt.done;
+        const barrier = approvalBarrier() ?? (!isSteer() && scanWork);
+        if (!barrier) break;
+        await waitForDispatch(barrier, dispatchSignal);
         checkCurrent();
+      }
+      const steer = isSteer();
+      if (!steer) {
         if (mainId) abortPermissions(child, mainId);
         attachChildren();
         for (const sub of children.values()) ensureChildLink(sub);
@@ -931,8 +982,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         // Linux file birth timestamps can use a coarse clock.
         discoverAfter = Date.now() - 20;
       }
-      const turn = mainTurn ??= { id: cmd.turnId, idx: mainIdx, prompts: new Set(),
-        usage: { uncachedInput: 0, cachedRead: 0, output: 0, thought: 0 } };
+      if (!mainTurn) {
+        let resolveFinished;
+        const finished = new Promise(resolve => { resolveFinished = resolve; });
+        mainTurn = { id: cmd.turnId, idx: mainIdx, prompts: new Set(), finished, resolveFinished,
+          usage: { uncachedInput: 0, cachedRead: 0, output: 0, thought: 0 } };
+      }
+      const turn = mainTurn;
       busy = true;
       const originalText = unhandled.map(item => item.text).join('\n\n');
       const turnCancelled = () => cancelled() || (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled');
@@ -1068,7 +1124,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       });
       wakeScan();
       await admitted;
-    }).finally(() => { queuedCommands--; });
+    }).finally(() => { generation.queued--; });
     // The team stream reconnects and replays unacknowledged work on failure;
     // later resident commands must still be able to use this queue.
     commands = dispatch.catch(() => {});
@@ -1081,7 +1137,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const sub = !busy && [...children.values()].find(item => item.status === 'running');
     if (!isActiveChild(running) || !mainId || (!rootActive() && !sub)) throw new Error('No active AGY turn');
     const turnId = sub ? sub.turnId : owningTurn;
-    const generation = cancelGeneration;
+    const generation = dispatchGeneration.controller.signal;
     // The MCP process validates the invocation before requesting the current turn.
     // A tool request does not prove admission for a steer or a pending resume.
     if (mainTurn?.prompts.size) {
@@ -1091,16 +1147,17 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (sub) ensureChildLink(sub);
     await uplink.waitForAck(sub ? sub.startSeq : lastStartSeq);
     const stillActive = sub ? sub.status === 'running' : rootActive() && owningTurn === turnId;
-    if (!isActiveChild(running) || !stillActive || generation !== cancelGeneration) throw new Error('No active AGY turn');
+    if (!isActiveChild(running) || !stillActive || generation.aborted) throw new Error('No active AGY turn');
     return turnId;
   }
-  return { accept, getTurnId, scan, isActive: () => hasWork() || queuedCommands > 0 || permissionTasks.size > 0, async close() {
+  return { accept, getTurnId, scan, isActive: () => hasWork() || dispatchGeneration.queued > 0 || permissionTasks.size > 0, async close() {
     abortPermissions();
     closed = true;
+    dispatchGeneration.controller.abort();
     recoveringPrompt?.cancel();
     promptAdmission?.reject(new Error('AGY resident closed'));
     clearInterval(poll); clearInterval(heartbeat); clearTimeout(scanTimer);
     watcher?.close();
-    await Promise.all([stopForTokenRotation(), ...permissionTasks]);
+    await Promise.all([stopForTokenRotation(), ...permissionTasks.keys()]);
   } };
 }

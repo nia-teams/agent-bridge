@@ -12,14 +12,14 @@ import { json, readJson, secondSession, server, session, sse, temp, waitFor } fr
 const expectedTool = 'agy.approval', teamId = 'd'.repeat(24), groupChatId = 'e'.repeat(24);
 const binary = fileURLToPath(new URL('./mock-approval-acp.mjs', import.meta.url));
 
-async function setup(t, approvalTimeoutMs, background = false) {
+async function setup(t, approvalTimeoutMs, background = false, holdWithdrawal = false) {
   let close;
   t.after(() => close?.());
   const dir = await temp(t), tokenFile = join(dir, 'token');
   await writeFile(tokenFile, 'bridge-token');
   const events = new Map(), adapters = [], upserts = [], withdrawals = [], errors = [];
-  const signer = confirmationFixture(), abortedUpserts = new Set(), toolCalls = [];
-  let stream, jwksRequests = 0;
+  const signer = confirmationFixture(), abortedUpserts = new Set(), toolCalls = [], dispatches = [];
+  let stream, jwksRequests = 0, streamCount = 0, releaseWithdrawal;
   const baseUrl = await server(t, async (req, res, url) => {
     if (url.pathname !== '/api/bridge/stream') res.setHeader('Connection', 'close');
     if (url.pathname === '/oauth2/jwks') {
@@ -30,6 +30,7 @@ async function setup(t, approvalTimeoutMs, background = false) {
     assert.equal(req.headers.authorization, 'Bearer bridge-token');
     switch (url.pathname) {
       case '/api/bridge/stream':
+        streamCount++;
         stream = res;
         return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).flushHeaders();
       case '/api/bridge/contract':
@@ -71,19 +72,27 @@ async function setup(t, approvalTimeoutMs, background = false) {
       }
       case '/api/bridge/cards/cancel':
         withdrawals.push(await readJson(req));
+        if (holdWithdrawal) await new Promise(resolve => { releaseWithdrawal = resolve; });
         return json(res, { ok: true, canceled: true });
       default: assert.fail(`Unexpected path ${url.pathname}`);
     }
   });
   const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, batchMs: 5, reconnectMs: 20,
     onError: error => errors.push(error.message),
-    createAdapter(options) {
+    async createAdapter(options) {
       adapters.push(options.sessionId);
-      return createAgyAdapter(options, { binary, cwd: dir, stateDir: dir, agyHome: dir, scanMs: 100, approvalTimeoutMs });
+      const adapter = await createAgyAdapter(options, { binary, cwd: dir, stateDir: dir, agyHome: dir, scanMs: 100, approvalTimeoutMs });
+      return { ...adapter, async dispatch(frame, signal) {
+        const delivery = { frame, done: false };
+        dispatches.push(delivery);
+        try { await adapter.dispatch(frame, signal); }
+        finally { delivery.done = true; }
+      } };
     },
   });
   const running = supervisor.start();
   close = async () => {
+    releaseWithdrawal?.();
     const closing = supervisor.close();
     stream?.end();
     await closing;
@@ -97,7 +106,8 @@ async function setup(t, approvalTimeoutMs, background = false) {
   const ack = (id, sid = session) => waitFor(() => events.get(sid)?.some(event => event.type === 'ack' && event.deliveryId === id));
   const withdrawal = id => waitFor(() => withdrawals.find(item => item.cardId === id));
   const token = (card, changes) => signer.token({ issuer: baseUrl, cardId: card.cardId, tool: card.verifyToolName, arguments: card.verifyArguments }, changes);
-  return { close, send, dispatch, outcome, card, ack, withdrawal, token, adapters, upserts, abortedUpserts, withdrawals, errors, dir, events, toolCalls, jwksRequests: () => jwksRequests };
+  return { close, send, dispatch, outcome, card, ack, withdrawal, token, adapters, upserts, abortedUpserts, withdrawals, errors, dir, events, toolCalls, dispatches,
+    releaseWithdrawal: () => releaseWithdrawal(), streamCount: () => streamCount, jwksRequests: () => jwksRequests };
 }
 
 test('AGY auto-approves only injected Nia MCP tools and handles signed, canceled, invalid and stale card actions', { timeout: 15_000 }, async t => {
@@ -137,6 +147,157 @@ test('AGY auto-approves only injected Nia MCP tools and handles signed, canceled
   assert.equal(h.jwksRequests(), 1);
   assert.deepEqual(h.adapters, [session]);
   assert.equal(h.withdrawals.length, 2);
+  assert.deepEqual(h.errors, []);
+});
+
+for (const [decision, sameTurn] of [
+  ['approved', true], ['approved-end', true], ['canceled', true], ['canceled', false], ['timeout', true], ['cancel', true],
+]) {
+  test(`AGY holds ${sameTurn ? 'a same-turn steer' : 'a new turn'} during root approval (${decision}) without reconnecting`,
+    { timeout: 10_000 }, async t => {
+      const timeout = decision === 'timeout';
+      const h = await setup(t, timeout ? 1200 : 6000, false, timeout || decision === 'cancel');
+      const mode = `steer-${decision}`, root = `turn-${mode}`, follow = { id: 'follow-up', text: 'follow-up', messageId: 'user-follow-up' };
+      const events = () => h.events.get(session) ?? [];
+      h.dispatch(mode);
+      const card = await h.card(mode);
+      const firstTurn = sameTurn ? root : 'new-turn';
+      h.send('dispatch', { turnId: firstTurn, deliveries: [follow] });
+      const waiting = await waitFor(() => h.dispatches.find(({ frame }) => frame.deliveries[0].id === follow.id));
+      assert.equal(waiting.done, false);
+      assert.equal(h.streamCount(), 1);
+      if (decision === 'cancel') h.send('cancel', { deliveryId: 'decision' });
+      else if (!timeout) {
+        const approved = decision.startsWith('approved');
+        h.send('card_action', { cardId: card.cardId, deliveryId: 'decision', decision: approved ? 'approved' : 'canceled',
+          ...(approved && { _meta: { 'nia/confirmationToken': h.token(card) } }) });
+      }
+      if (!timeout) await h.ack('decision');
+      const outcome = `approval-${mode}:${decision.startsWith('approved') ? 'allow' : 'deny'}`;
+      assert.ok((await waitFor(() => h.outcome(mode))).startsWith(outcome));
+      if (timeout) {
+        await h.withdrawal(card.cardId);
+        // A card withdrawal can outlive its ACP prompt. The original lease
+        // stays usable and the steer is admitted even with the HTTP call held.
+        await h.ack(follow.id);
+        const ack = events().find(event => event.type === 'ack' && event.deliveryId === follow.id);
+        assert.ok(!events().some(event => event.type === 'idle' && event.turnId === root && event.seq < ack.seq));
+        h.releaseWithdrawal();
+      }
+      if (decision === 'cancel') {
+        await h.withdrawal(card.cardId);
+        await waitFor(() => waiting.done);
+        h.releaseWithdrawal();
+        assert.ok(!events().some(event => event.type === 'ack' && event.deliveryId === follow.id));
+        h.send('dispatch', { turnId: 'fresh-turn', deliveries: [{ ...follow, id: 'fresh' }] });
+        await h.ack('fresh');
+      } else {
+        await h.ack(follow.id);
+        const turnId = firstTurn;
+        await waitFor(() => events().some(event => event.type === 'text_delta' && event.turnId === turnId && event.delta.endsWith('follow-up processed')));
+        if (decision === 'approved') {
+          assert.ok(events().some(event => event.type === 'interleave_start' && event.turnId === root));
+        }
+        if (decision === 'canceled' || timeout) {
+          const ended = events().findIndex(event => event.type === 'turn_end' && event.turnId === root && event.stopReason === 'cancelled');
+          const admitted = events().findIndex(event => event.type === 'turn_start' && event.deliveryIds.includes(follow.id));
+          assert.ok(ended >= 0 && ended < admitted, 'the denied prompt ends before the follow-up is admitted');
+        }
+      }
+      assert.equal(h.streamCount(), 1);
+      assert.deepEqual(h.errors, []);
+    });
+}
+
+test('AGY rechecks for a second root approval that arrives after a steer starts waiting', { timeout: 10_000 }, async t => {
+  const h = await setup(t, 6000);
+  h.dispatch('steer-multiple');
+  const first = await h.card('steer-multiple');
+  const deliveries = [{ id: 'follow-up', text: 'follow-up' }];
+  h.send('dispatch', { turnId: 'turn-steer-multiple', deliveries });
+  const waiting = await waitFor(() => h.dispatches.find(({ frame }) => frame.deliveries[0].id === 'follow-up'));
+  await writeFile(join(h.dir, 'request-second-permission'), '');
+  const second = await h.card('steer-multiple-second');
+  const approve = (card, deliveryId) => h.send('card_action', { cardId: card.cardId, deliveryId, decision: 'approved',
+    _meta: { 'nia/confirmationToken': h.token(card) } });
+  approve(first, 'approve-first');
+  await h.ack('approve-first');
+  await waitFor(() => h.outcome('steer-multiple')?.includes('approval-steer-multiple:allow'));
+  assert.equal(waiting.done, false);
+  approve(second, 'approve-second');
+  await h.ack('approve-second');
+  await h.ack('follow-up');
+  assert.equal(h.streamCount(), 1);
+  assert.deepEqual(h.errors, []);
+});
+
+test('AGY closes cleanly while a steer is waiting on root approval', { timeout: 10_000 }, async t => {
+  const h = await setup(t, 6000);
+  h.dispatch('steer-close');
+  const card = await h.card('steer-close');
+  h.send('dispatch', { turnId: 'turn-steer-close', deliveries: [{ id: 'follow-up', text: 'follow-up' }] });
+  const waiting = await waitFor(() => h.dispatches.find(({ frame }) => frame.deliveries[0].id === 'follow-up'));
+  assert.equal(waiting.done, false);
+  await h.close();
+  await h.withdrawal(card.cardId);
+  assert.equal(waiting.done, true);
+  assert.equal(h.streamCount(), 1);
+  assert.deepEqual(h.errors, []);
+});
+
+test('a pending child approval does not block a new AGY root prompt or its steer', { timeout: 10_000 }, async t => {
+  const h = await setup(t, 6000, true);
+  h.dispatch('background');
+  await waitFor(() => h.events.get(session)?.some(event => event.type === 'idle'));
+  await waitFor(() => h.events.get(session)?.some(event => event.type === 'turn_start' && event.subagentToolCallId === 'background-call'));
+  await writeFile(join(h.dir, 'request-background-permission'), '');
+  const card = await h.card('background');
+  h.dispatch('hold-root');
+  await h.ack('msg-hold-root');
+  h.send('dispatch', { turnId: 'turn-hold-root', deliveries: [{ id: 'follow-up', text: 'follow-up' }] });
+  await h.ack('follow-up');
+  assert.ok(h.events.get(session).some(event => event.type === 'interleave_start' && event.turnId === 'turn-hold-root'));
+  assert.deepEqual(h.withdrawals, []);
+  await waitFor(() => h.events.get(session)?.some(event => event.type === 'idle' && event.turnId === 'turn-hold-root'));
+  h.send('card_action', { cardId: card.cardId, deliveryId: 'approve-child', decision: 'approved',
+    _meta: { 'nia/confirmationToken': h.token(card) } });
+  await h.ack('approve-child');
+  await waitFor(() => h.toolCalls.length === 1);
+  assert.equal(h.streamCount(), 1);
+  assert.deepEqual(h.errors, []);
+});
+
+test('AGY accepts a same-ID redispatch after idle when the server has renewed an expired lease', { timeout: 10_000 }, async t => {
+  const h = await setup(t, 6000);
+  h.dispatch('nia-wrapper');
+  const turnId = 'turn-nia-wrapper';
+  const idle = await waitFor(() => h.events.get(session)?.find(event => event.type === 'idle' && event.turnId === turnId));
+  const deliveries = [{ id: 'follow-up', text: 'follow-up' }];
+  h.send('dispatch', { turnId, deliveries, eventSeq: idle.seq - 1 });
+  const stale = await waitFor(() => h.dispatches.find(({ frame }) => frame.deliveries[0].id === 'follow-up'));
+  assert.equal(stale.done, true);
+  h.send('dispatch', { turnId, deliveries, eventSeq: idle.seq });
+  await h.ack('follow-up');
+  const starts = h.events.get(session).filter(event => event.type === 'turn_start' && event.deliveryIds.includes('follow-up'));
+  assert.equal(starts.length, 1);
+  assert.ok(starts[0].seq > idle.seq);
+  assert.equal(h.streamCount(), 1);
+  assert.deepEqual(h.errors, []);
+});
+
+test('AGY accepts a fresh post-idle same-ID dispatch without an event cursor', { timeout: 10_000 }, async t => {
+  const h = await setup(t, 6000);
+  h.dispatch('nia-wrapper');
+  const turnId = 'turn-nia-wrapper';
+  const events = () => h.events.get(session) ?? [];
+  const idle = await waitFor(() => events().find(event => event.type === 'idle' && event.turnId === turnId));
+  h.send('dispatch', { turnId, deliveries: [{ id: 'follow-up', text: 'follow-up' }] });
+  await h.ack('follow-up');
+  const start = events().find(event => event.type === 'turn_start' && event.deliveryIds.includes('follow-up'));
+  assert.ok(start && start.seq > idle.seq);
+  assert.equal(start.turnId, turnId);
+  assert.ok(!events().some(event => event.type === 'interleave_start' && event.seq > idle.seq));
+  assert.equal(h.streamCount(), 1);
   assert.deepEqual(h.errors, []);
 });
 

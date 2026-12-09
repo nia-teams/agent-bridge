@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { BridgeHttp, isEventSeq, readBridgeStream } from './http-uplink.js';
+import { formatError } from './errors.js';
 import { isBridgeSessionId, SessionWorker } from './session-worker.js';
 import type { SessionWorkerOptions } from './session-worker.js';
 
@@ -73,9 +74,9 @@ export class BridgeSupervisor {
             if (frame.eventSeq !== undefined && !isEventSeq(frame.eventSeq)) throw new Error('Invalid Bridge event cursor');
             delay = this.options.reconnectMs ?? 1_000;
             const cursor = this.scopedCursor === undefined ? frame.eventSeq : Math.max(this.scopedCursor, frame.eventSeq ?? 0);
-            this.getWorker(frame.sessionId).receive(frame, cursor, () => {
+            this.getWorker(frame.sessionId).receive(frame, cursor, error => {
               if (!streamSignal.aborted) {
-                this.options.onError?.(new Error('Bridge session delivery failed; reconnecting for replay'));
+                this.options.onError?.(new Error(`Bridge session delivery failed; reconnecting for replay: ${formatError(error)}`));
                 attempt.abort();
               }
             });
