@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { diagnosticText } from '@nia-teams/agent-bridge-core';
 import { permissionOption } from './approval.mjs';
 import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
@@ -162,7 +163,82 @@ function authErrorCode(error) {
   if (/^(?:401|UNAUTHENTICATED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)401\b|\b(?:unauthenticated|unauthorized|authentication required|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
 }
 
+const MAX_ERROR_DETAIL = 500;
+const modelNotFoundPattern = /\bunknown model key\b[^\n]*:\s*model not found\b/i;
+
+function rawErrorParts(value) {
+  if (!value) return [];
+  if (typeof value === 'string') return [value];
+  if (typeof value !== 'object') return [String(value)];
+  const parts = [];
+  if (typeof value.message === 'string') parts.push(value.message);
+  if (typeof value.details === 'string') parts.push(value.details);
+  if (typeof value.data === 'string') parts.push(value.data);
+  else if (value.data && typeof value.data === 'object') {
+    const before = parts.length;
+    if (typeof value.data.details === 'string') parts.push(value.data.details);
+    if (typeof value.data.message === 'string') parts.push(value.data.message);
+    if (parts.length === before) {
+      try {
+        const serialized = JSON.stringify(value.data);
+        if (serialized && serialized !== '{}') parts.push(serialized);
+      } catch { /* ignore */ }
+    }
+  }
+  return parts;
+}
+
+function sanitizeErrorText(text) {
+  return diagnosticText(text)
+    .replace(/\bya29\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, '[redacted]')
+    .replace(/(\bkey["']?\s*=\s*)(?:\[redacted\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&})\]]+)/gi, '$1[redacted]');
+}
+
+export function formatErrorDetail(...sources) {
+  const parts = [];
+  for (const source of sources) {
+    for (const raw of rawErrorParts(source)) {
+      const text = sanitizeErrorText(raw);
+      if (!text) continue;
+      const lower = text.toLowerCase();
+      if (parts.some(existing => existing.toLowerCase().includes(lower))) continue;
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const existingLower = parts[i].toLowerCase();
+        if (lower.startsWith(`${existingLower}:`) || lower.startsWith(`${existingLower} `)) parts.splice(i, 1);
+      }
+      parts.push(text);
+    }
+  }
+  const joined = parts.join(': ');
+  return joined.length > MAX_ERROR_DETAIL ? `${joined.slice(0, MAX_ERROR_DETAIL - 1)}…` : joined;
+}
+
+export function isModelNotFoundError(error, result = undefined, promptWarning = undefined) {
+  const text = [...rawErrorParts(error), ...rawErrorParts(result?.error), ...rawErrorParts(promptWarning)].join('\n');
+  return modelNotFoundPattern.test(text);
+}
+
+function asPromptError(value) {
+  if (value instanceof Error) return value;
+  if (typeof value === 'string') return new Error(value.trim() || 'AGY returned a prompt error');
+  if (value && typeof value === 'object') {
+    const message = typeof value.message === 'string' && value.message.trim()
+      ? value.message.trim()
+      : typeof value.details === 'string' && value.details.trim()
+        ? value.details.trim()
+        : 'AGY returned a prompt error';
+    return Object.assign(new Error(message), {
+      ...(value.code !== undefined ? { code: value.code } : {}),
+      ...(value.status !== undefined ? { status: value.status } : {}),
+      ...(value.data !== undefined ? { data: value.data } : {}),
+      ...(value.details !== undefined ? { details: value.details } : {}),
+    });
+  }
+  return new Error('AGY returned a prompt error');
+}
+
 const bareOAuthExpiry = /^\s*oauth2:\s*token expired and refresh token is not set\b/i;
+const warningPriority = value => !value ? 0 : authErrorCode(value) ? 3 : isModelNotFoundError(value) ? 2 : 1;
 function stripExecutorWarning(update, authOnly = false) {
   const text = update?.content?.text;
   if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || typeof text !== 'string') return {};
@@ -172,7 +248,8 @@ function stripExecutorWarning(update, authOnly = false) {
     if (!executorWarningLine.test(line) && !(authOnly && bareOAuthExpiry.test(line))) return line;
     const code = authErrorCode(line);
     if (authOnly && !code) return line;
-    if (!warning || code) warning = new Error(line.trim());
+    const candidate = new Error(line.trim());
+    if (!warning || warningPriority(candidate) > warningPriority(warning)) warning = candidate;
     return '';
   });
   return { warning, remaining };
@@ -516,7 +593,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (sid === mainId && mainTurn?.prompts.size) {
           const { warning, remaining } = stripExecutorWarning(update);
           if (warning) {
-            mainTurn.promptWarning = warning;
+            if (warningPriority(warning) >= warningPriority(mainTurn.promptWarning)) mainTurn.promptWarning = warning;
             if (!remaining.trim()) return;
             update = { ...update, content: { ...update.content, text: remaining } };
           }
@@ -670,17 +747,22 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   function failChildAuth(sub, error) {
     const errorCode = !mainTurn && authErrorCode(error);
     if (!errorCode) return false;
-    settleChild(sub, 'error', errorCode);
+    settleChild(sub, 'error', errorCode, error);
     wakeScan();
     return true;
   }
-  function settleChild(sub, status, errorCode) {
+  function settleChild(sub, status, errorCode, error) {
     if (sub.status !== 'running') return;
     ensureChildLink(sub);
     sub.status = status;
     abortPermissions(child, sub.id);
     closeOutput(sub.stream, (type, data) => emitChild(sub, type, data));
-    if (status === 'error') emitChild(sub, 'error', { message: 'AGY subtask failed', ...(errorCode && { errorCode }) });
+    if (status === 'error') {
+      const detail = formatErrorDetail(error);
+      const message = detail ? `AGY subtask failed: ${detail}` : 'AGY subtask failed';
+      if (detail) warning(message);
+      emitChild(sub, 'error', { message, ...(errorCode && { errorCode }) });
+    }
     emitChild(sub, 'turn_end', { stopReason: status === 'complete' ? 'end_turn' : status });
   }
   function closeOutput(state, publish) {
@@ -718,7 +800,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   const rootDrainElapsed = () => rootFinishedFor(scanMs * 2);
   function maybeIdle() {
     // Keep heartbeating the lease while queued deliveries can still use it.
-    if (!busy || dispatchGeneration.queued || !rootDrainElapsed()) return;
+    const cancelledTurn = Boolean(owningTurn && turnAbort?.turnId === owningTurn && turnAbort.status === 'cancelled');
+    if (!busy || dispatchGeneration.queued || (stoppingChild && !cancelledTurn) || !rootDrainElapsed()) return;
     attachChildren();
     for (const sub of children.values()) ensureChildLink(sub);
     busy = false;
@@ -734,7 +817,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   const poll = setInterval(pollWork, scanMs);
   poll.unref();
-  function stopForTokenRotation() {
+  function stopChild(reason = 'credential rotation', target = child) {
+    if (target && child !== target) return Promise.resolve();
     if (stoppingChild || !child) return stoppingChild;
     // ACP may still flush stdout while its process is stopping. Revoke its
     // access to turn state before signaling it, even if it later fails to exit.
@@ -751,7 +835,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         else resolve();
       };
       const exited = () => settle();
-      const failed = () => settle(new Error('AGY ACP did not stop for credential rotation'));
+      const failed = () => settle(new Error(`AGY ACP did not stop for ${reason}`));
       running.once('exit', exited);
       running.once('error', failed);
       function signalChild(signal, waitMs, onTimeout) {
@@ -759,14 +843,17 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         try { terminateChild(running, signal); } catch { failed(); }
       }
       signalChild('SIGTERM', 5_000, () => signalChild('SIGKILL', 1_000, failed));
-    }).finally(() => { stoppingChild = undefined; });
+    }).finally(() => {
+      stoppingChild = undefined;
+      if (!closed) wakeScan();
+    });
     return stoppingChild;
   }
   async function rotateSession(cmd, checkCurrent, resumeId, requiresToken) {
     if (isActiveChild(child)) {
       for (const sub of children.values()) if (sub.status === 'running') { interruptedChildren = true; break; }
     }
-    await stopForTokenRotation();
+    await stopChild();
     if (scanWork) await scanWork;
     await scan();
     checkCurrent();
@@ -809,7 +896,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   async function ensureSession(cmd, checkCurrent, resumeId, requiresToken) {
     if (stoppingChild || child?.retiring) {
-      await stopForTokenRotation();
+      await stopChild();
       checkCurrent();
     }
     if (!child) {
@@ -859,7 +946,21 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       // An in-flight model change invalidates the cached value even if its
       // dispatch is canceled before ACP replies.
       model = undefined;
-      await request('session/set_model', { sessionId: mainId, modelId: cliModel });
+      const running = child;
+      try {
+        await request('session/set_model', { sessionId: mainId, modelId: cliModel });
+      } catch (error) {
+        if (isModelNotFoundError(error)) {
+          const detail = formatErrorDetail(error);
+          warning(detail ? `AGY session/set_model failed; stopping ACP child: ${detail}` : 'AGY session/set_model failed; stopping ACP child');
+          if (mainTurn && running === child) {
+            mainTurn.modelNotFound = true;
+            mainTurn.poisonedChild ??= running;
+          }
+          await stopChild('stale model', running)?.catch(() => warning('AGY ACP did not stop after stale model error'));
+        }
+        throw error;
+      }
       checkCurrent();
       model = cliModel;
     }
@@ -874,7 +975,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       && (inputTokens === sqlite.uncachedInput || inputTokens === sqlite.uncachedInput + sqlite.cachedRead);
     return { acp, sqlite, matches, schemaError: !!turn.schemaError };
   }
-  async function finish(turn, pending, { stopReason, error, errorCode, deliveryIds }) {
+  async function finish(turn, pending, { stopReason, error, errorCode, promptWarning, deliveryIds }) {
     const ownsPrompt = () => !closed && mainTurn === turn && turn.prompts === pending && !pending.size;
     if (!ownsPrompt()) return;
     await scan();
@@ -885,20 +986,28 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (!ownsPrompt()) return;
     if (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled') {
       stopReason = 'cancelled';
-      error = errorCode = undefined;
+      error = errorCode = promptWarning = undefined;
     }
     const reconciliation = reconcile(turn.outcome?.usage, turn);
     if (stopReason === 'cancelled') abortTurnChildren(turn.id, 'cancelled');
     else if (error || errorCode || stopReason === 'error') abortTurnChildren(turn.id, 'error');
     if (mainId) abortPermissions(child, mainId);
     mainTurn = undefined;
-    finishedAt = Date.now();
+    finishedAt = undefined;
     endThinking(rootStream, type => emit(type, { turnId: turn.id }));
-    if (error || errorCode || stopReason === 'error') emit('error', { turnId: turn.id, message: 'AGY prompt failed',
-      ...(errorCode ? { errorCode } : {}), ...(deliveryIds ? { deliveryIds } : {}),
-    });
+    if (error || errorCode || stopReason === 'error') {
+      const detail = formatErrorDetail(error, promptWarning);
+      const message = detail ? `AGY prompt failed: ${detail}` : 'AGY prompt failed';
+      warning(message);
+      emit('error', { turnId: turn.id, message,
+        ...(errorCode ? { errorCode } : {}), ...(deliveryIds ? { deliveryIds } : {}),
+      });
+    }
     emit('turn_end', { turnId: turn.id, stopReason: error || errorCode ? 'error' : stopReason, model, inputTokens: turn.inputTokens,
       ...(reconciliation ? { meta: { reconciliation } } : {}) });
+    const stop = turn.modelNotFound && turn.poisonedChild ? stopChild('stale model', turn.poisonedChild) : undefined;
+    if (stop) await stop.catch(() => warning('AGY ACP did not stop after stale model error'));
+    if (owningTurn === turn.id && !mainTurn) finishedAt = Date.now();
     turn.resolveFinished();
     wakeScan();
   }
@@ -1007,12 +1116,35 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         } else await ensureSession(cmd, checkCurrent);
       } catch (error) {
         checkCurrent();
-        const errorCode = !busy ? authErrorCode(error) : undefined;
-        if (!errorCode) throw error;
+        const modelNotFound = isModelNotFoundError(error);
+        if (modelNotFound && mainTurn?.modelNotFound) {
+          await waitForDispatch(mainTurn.finished, dispatchSignal);
+          checkCurrent();
+        }
+        const canSettleSetup = !busy || !mainTurn;
+        const errorCode = canSettleSetup ? authErrorCode(error) : undefined;
+        const terminalSetup = canSettleSetup && Boolean(errorCode || modelNotFound);
+        if (!terminalSetup) throw error;
+        if (busy) {
+          if (mainId) abortPermissions(child, mainId);
+          attachChildren();
+          for (const sub of children.values()) ensureChildLink(sub);
+          busy = false;
+          closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
+          rootStream = newStream();
+          invocations.clear();
+          turnSignal = undefined;
+          turnAbort = undefined;
+          finishedAt = undefined;
+        }
         for (const deliveryId of deliveryIds) remember(deliveries, key(deliveryId));
-        emit('error', { turnId: cmd.turnId, message: 'AGY session setup failed', errorCode, deliveryIds });
+        const detail = formatErrorDetail(error);
+        const message = detail ? `AGY session setup failed: ${detail}` : 'AGY session setup failed';
+        warning(message);
+        owningTurn = cmd.turnId;
+        emit('error', { turnId: cmd.turnId, message, ...(errorCode ? { errorCode } : {}), deliveryIds });
         emit('turn_end', { turnId: cmd.turnId, stopReason: 'error' });
-        emit('idle', { turnId: cmd.turnId });
+        idleSeq = emit('idle', { turnId: cmd.turnId });
         return;
       }
       checkCurrent();
@@ -1097,26 +1229,32 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         const classify = (failure, response) => {
           if (failure || response?.error || response?.stopReason === 'error') return authErrorCode(failure ?? response.error ?? response);
         };
-        const settle = async (owner, result, error, errorCode, terminalRestart) => {
+        const settle = async (owner, result, error, errorCode, terminalRestart, extra) => {
           if (!ownsPrompt() || owner.promptSet !== pending) return;
           const aborted = owner.turnCancelled();
           const stopReason = aborted ? 'cancelled' : result?.stopReason;
-          if (aborted) error = errorCode = undefined;
-          else if (result?.error && !error) error = new Error('AGY returned a prompt error');
+          let promptWarning = extra?.promptWarning;
+          if (aborted) error = errorCode = promptWarning = undefined;
+          else if (result?.error && !error) error = asPromptError(result.error);
+          const modelNotFound = Boolean(extra?.modelNotFound);
+          if (modelNotFound) {
+            turn.modelNotFound = true;
+            turn.poisonedChild ??= extra?.promptChild;
+          }
           const failed = error || errorCode || stopReason === 'error';
           const cancelled = stopReason === 'cancelled';
           if (!failed && !cancelled) owner.confirm();
           // Stop reason and usage have independent sources: an error or
           // cancellation can supersede a successful reply without replacing its usage.
-          const rank = cancelled ? 4 : failed ? 3 : result?.usage ? 2 : stopReason && stopReason !== 'end_turn' ? 1 : 0;
+          const rank = cancelled ? 6 : failed ? (errorCode ? 5 : modelNotFound ? 4 : 3) : result?.usage ? 2 : stopReason && stopReason !== 'end_turn' ? 1 : 0;
           const outcome = turn.outcome ??= { rank: -1 };
-          if (rank >= outcome.rank) Object.assign(outcome, { rank, stopReason, error, errorCode });
+          if (rank >= outcome.rank) Object.assign(outcome, { rank, stopReason, error, errorCode, promptWarning });
           if (result?.usage) outcome.usage = result.usage;
           let rejection;
           if (owner.isPending()) {
             // A terminal restart failure must not replay an unadmitted delivery on SSE reconnect.
             rejection = owner.fail(error ?? new Error(aborted ? 'AGY dispatch cancelled' : 'AGY prompt ended before admission'),
-              !aborted && (errorCode || (terminalRestart && failed)));
+              !aborted && (errorCode || modelNotFound || ((terminalRestart || turn.modelNotFound) && failed)));
             if (rejection?.deliveryIds) outcome.deliveryIds = [...(outcome.deliveryIds ?? []), ...rejection.deliveryIds];
           }
           pending.delete(id);
@@ -1134,20 +1272,22 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         const prompt = async () => {
           const token = runningToken;
           const resumeId = mainId;
+          let promptChild = child;
           let { result, error } = await sendPrompt(originalText, admission, resumeRoot);
           if (!ownsPrompt()) return;
-          const warning = takeWarning();
-          error ??= warning;
+          let promptWarning = takeWarning();
+          error ??= promptWarning;
           let errorCode = classify(error, result);
+          let modelNotFound = isModelNotFoundError(error, result, promptWarning);
           const failed = error || result?.error || result?.stopReason === 'error';
           const exited = error?.cause === acpExited;
-          const credentialFailed = token && !token.hasRefreshToken && (errorCode === 'auth_invalid' || (failed && !errorCode));
+          const credentialFailed = !modelNotFound && token && !token.hasRefreshToken && (errorCode === 'auth_invalid' || (failed && !errorCode));
           // Dispatches are serialized until admission, so at most one old
           // prompt still has a waiting dispatch. Give its admission to recovery
           // before replacing the batch; the abandoned RPC will not settle it.
           let owner = admission;
           const recoveryOwner = promptAdmission?.promptSet === pending ? promptAdmission : admission;
-          if (resumeId && !recoveryOwner.turnCancelled() && !recoveredTurns.has(turn.id) && (exited || credentialFailed)) {
+          if (resumeId && !modelNotFound && !turn.modelNotFound && !recoveryOwner.turnCancelled() && !recoveredTurns.has(turn.id) && (exited || credentialFailed)) {
             const disk = readLocalAgyToken(agyHome);
             const requiresToken = Boolean(token && !token.hasRefreshToken);
             if (exited || isReplacementToken(disk, token)) {
@@ -1164,20 +1304,25 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
                 // Preserve a new steer whose delivery was not yet admitted,
                 // while relying on resumed history for work already started.
                 const text = !turn.progressed || (owner.steer && owner.isPending()) ? owner.originalText : '';
+                promptChild = child;
                 retry = sendPrompt(text, owner, turn.progressed || owner.resumed);
               });
               if (failure) return;
               ({ result, error } = await retry);
               if (!ownsPrompt()) return;
-              const warning = takeWarning();
-              error ??= warning;
+              promptWarning = takeWarning();
+              error ??= promptWarning;
               errorCode = classify(error, result);
               if (error && !runningToken) errorCode ??= renewalErrorCode;
+              modelNotFound = isModelNotFoundError(error, result, promptWarning);
             }
           }
-          await settle(owner, result, error, errorCode, exited || recoveredTurns.has(turn.id));
+          await settle(owner, result, error, errorCode, exited || recoveredTurns.has(turn.id), { promptWarning, modelNotFound, promptChild });
         };
-        void prompt().catch(() => warning('AGY prompt completion failed'));
+        void prompt().catch(err => {
+          const detail = formatErrorDetail(err);
+          warning(detail ? `AGY prompt completion failed: ${detail}` : 'AGY prompt completion failed');
+        });
       });
       wakeScan();
       await admitted;
@@ -1207,7 +1352,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (!isActiveChild(running) || !stillActive || generation.aborted) throw new Error('No active AGY turn');
     return turnId;
   }
-  return { accept, getTurnId, scan, isActive: () => hasWork() || dispatchGeneration.queued > 0 || permissionTasks.size > 0, async close() {
+  return { accept, getTurnId, scan, isActive: () => hasWork() || dispatchGeneration.queued > 0 || permissionTasks.size > 0 || Boolean(stoppingChild && turnAbort?.status !== 'cancelled'), async close() {
     abortPermissions();
     closed = true;
     dispatchGeneration.controller.abort();
@@ -1215,6 +1360,6 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     promptAdmission?.reject(new Error('AGY resident closed'));
     clearInterval(poll); clearInterval(heartbeat); clearTimeout(scanTimer);
     watcher?.close();
-    await Promise.all([stopForTokenRotation(), ...permissionTasks.keys()]);
+    await Promise.all([stopChild(), ...permissionTasks.keys()]);
   } };
 }

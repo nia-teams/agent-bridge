@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { createResidentRunner } from '../dist/resident.mjs';
+import { createResidentRunner, formatErrorDetail, isModelNotFoundError } from '../dist/resident.mjs';
 
 async function waitFor(predicate) {
   for (let i = 0; i < 100; i++) {
@@ -1307,4 +1307,906 @@ test('ignores root_conversation_id and session_id UUIDs in prose tool outputs', 
     send({ id: prompt.id, result: { stopReason: 'end_turn' } });
     await waitFor(() => !runner.isActive());
   });
+});
+
+test('formatErrorDetail extracts, sanitizes, normalizes and truncates error details', () => {
+  const rpcError = Object.assign(new Error('Internal error'), {
+    code: -32603,
+    data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' },
+  });
+  assert.equal(formatErrorDetail(rpcError), 'Internal error: unknown model key MODEL_PLACEHOLDER_TEST: model not found');
+
+  const withDataMessage = Object.assign(new Error('Internal error'), { data: { message: 'upstream unavailable' } });
+  assert.equal(formatErrorDetail(withDataMessage), 'Internal error: upstream unavailable');
+
+  const withStringData = Object.assign(new Error('Internal error'), { data: 'string error detail' });
+  assert.equal(formatErrorDetail(withStringData), 'Internal error: string error detail');
+
+  const duplicated = Object.assign(new Error('Internal error'), { data: { details: 'Internal error: bad request' } });
+  assert.equal(formatErrorDetail(duplicated), 'Internal error: bad request');
+
+  const combined = formatErrorDetail(
+    new Error('Internal error'),
+    new Error('⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found'),
+  );
+  assert.equal(
+    combined,
+    'Internal error: ⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found',
+  );
+
+  const leaky = new Error([
+    'Request failed\twith\n  Bearer fake-bearer-token.123',
+    'ya29.a0FakeOAuthToken_123-abc',
+    'access_token=secret-access',
+    'refresh_token=secret-refresh',
+    'api_key=secret-api-key',
+    'api-key=secret-hyphen-key',
+    'key=secret-inline-key',
+    'token=secret-generic-token',
+    'https://example.test/v1:stream?key=secret-query&alt=sse',
+    'unknown model key MODEL_PLACEHOLDER_TEST: model not found',
+  ].join(' '));
+  const sanitized = formatErrorDetail(leaky);
+  assert.ok(!sanitized.includes('fake-bearer-token'), sanitized);
+  assert.ok(!sanitized.includes('ya29.'), sanitized);
+  assert.ok(!sanitized.includes('secret-'), sanitized);
+  assert.ok(!sanitized.includes('[redacted]]'), sanitized);
+  assert.ok(!/[\r\n\t]/.test(sanitized), sanitized);
+  assert.ok(sanitized.includes('Bearer [redacted]'), sanitized);
+  assert.ok(sanitized.includes('access_token=[redacted]'), sanitized);
+  assert.ok(sanitized.includes('refresh_token=[redacted]'), sanitized);
+  assert.ok(sanitized.includes('api_key=[redacted]'), sanitized);
+  assert.ok(sanitized.includes('api-key=[redacted] '), sanitized);
+  assert.ok(sanitized.includes('key=[redacted]'), sanitized);
+  assert.ok(sanitized.includes('token=[redacted]'), sanitized);
+  assert.ok(sanitized.includes('https://example.test/v1:stream '), sanitized);
+  assert.ok(sanitized.includes('unknown model key MODEL_PLACEHOLDER_TEST: model not found'), sanitized);
+
+  const oversized = formatErrorDetail(new Error('x'.repeat(1200)));
+  assert.equal(oversized.length, 500);
+  assert.ok(oversized.endsWith('…'));
+});
+
+test('isModelNotFoundError detects unknown model key errors across all ACP error shapes', () => {
+  const detail = 'generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found';
+  assert.equal(isModelNotFoundError(new Error(detail)), true);
+  assert.equal(isModelNotFoundError(Object.assign(new Error('Internal error'), { data: { details: detail } })), true);
+  assert.equal(isModelNotFoundError(Object.assign(new Error('Internal error'), { data: { message: detail } })), true);
+  assert.equal(isModelNotFoundError(Object.assign(new Error('Internal error'), { data: detail })), true);
+  assert.equal(isModelNotFoundError(undefined, { stopReason: 'error', error: { message: detail } }), true);
+  assert.equal(isModelNotFoundError(undefined, { stopReason: 'error', error: detail }), true);
+  assert.equal(isModelNotFoundError(new Error('Internal error'), undefined, new Error(`⚠️ agent executor error: ${detail}`)), true);
+
+  assert.equal(isModelNotFoundError(new Error('Model unavailable')), false);
+  assert.equal(isModelNotFoundError(new Error('Internal error')), false);
+  assert.equal(isModelNotFoundError(new Error('HTTP 429')), false);
+  assert.equal(isModelNotFoundError(new Error('unknown model key foo\nbar: model not found')), false);
+});
+
+test('surfaces sanitized prompt, result.error and setup error details without stopping healthy ACP child', { timeout: 8_000 }, async () => {
+  const sessionId = 'c'.repeat(24), cascadeId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-error-detail-'));
+  const events = [], warnings = [], processes = [], prompts = [];
+  let failSetupAuth = false;
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') { prompts.push({ rpc, acp }); return; }
+        if (rpc.method === 'session/set_model' && failSetupAuth) {
+          send(acp, { id: rpc.id, error: { code: -32603, message: 'HTTP 401 Unauthorized', data: { details: 'Bearer secret-setup-token' } } });
+          return;
+        }
+        send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+      });
+      return acp;
+    },
+    logger: { warn: msg => warnings.push(msg), info() {} },
+  });
+  try {
+    // 1. Setup auth failure emits sanitized setup detail and logs it.
+    failSetupAuth = true;
+    await runner.accept({ type: 'dispatch', sessionId, turnId: 'turn-setup', model: 'agy-model', deliveries: [{ id: 'd0', text: 'setup' }] });
+    failSetupAuth = false;
+    const setupError = events.find(e => e.type === 'error' && e.data.turnId === 'turn-setup');
+    assert.ok(setupError);
+    assert.equal(setupError.data.errorCode, 'auth_invalid');
+    assert.equal(setupError.data.message, 'AGY session setup failed: HTTP 401 Unauthorized: Bearer [redacted]');
+    assert.ok(warnings.includes(setupError.data.message));
+
+    // 2. Prompt RPC error with credentials in data.details surfaces sanitized detail and keeps child alive.
+    const d1 = assert.rejects(
+      runner.accept({ type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-model', deliveries: [{ id: 'd1', text: 'first' }] }),
+      /Internal error/,
+    );
+    await waitFor(() => prompts.length === 1);
+    send(prompts[0].acp, {
+      id: prompts[0].rpc.id,
+      error: { code: -32603, message: 'Internal error', data: { details: 'backend rejected ya29.secret_tok and api_key=sk-123' } },
+    });
+    await d1;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+    const err1 = events.find(e => e.type === 'error' && e.data.turnId === 'turn-1');
+    assert.equal(err1.data.message, 'AGY prompt failed: Internal error: backend rejected [redacted] and api_key=[redacted]');
+    assert.ok(warnings.includes(err1.data.message));
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 0);
+
+    // 3. result.error preserves its own message/data instead of overwriting with generic text.
+    const d2 = assert.rejects(
+      runner.accept({ type: 'dispatch', sessionId, turnId: 'turn-2', model: 'agy-model', deliveries: [{ id: 'd2', text: 'second' }] }),
+      /Context limit reached/,
+    );
+    await waitFor(() => prompts.length === 2);
+    send(prompts[1].acp, {
+      id: prompts[1].rpc.id,
+      result: { stopReason: 'end_turn', error: { message: 'Context limit reached', data: { details: 'max 200k tokens' } } },
+    });
+    await d2;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-2'));
+    const err2 = events.find(e => e.type === 'error' && e.data.turnId === 'turn-2');
+    assert.equal(err2.data.message, 'AGY prompt failed: Context limit reached: max 200k tokens');
+    assert.ok(warnings.includes(err2.data.message));
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 0);
+
+    // 4. Oversized error detail is truncated safely.
+    const d3 = assert.rejects(
+      runner.accept({ type: 'dispatch', sessionId, turnId: 'turn-3', model: 'agy-model', deliveries: [{ id: 'd3', text: 'third' }] }),
+      /z{100}/,
+    );
+    await waitFor(() => prompts.length === 3);
+    send(prompts[2].acp, { id: prompts[2].rpc.id, error: { code: -32603, message: 'z'.repeat(900) } });
+    await d3;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-3'));
+    const err3 = events.find(e => e.type === 'error' && e.data.turnId === 'turn-3');
+    assert.ok(err3.data.message.startsWith('AGY prompt failed: '));
+    assert.ok(err3.data.message.endsWith('…'));
+    assert.ok(err3.data.message.length <= 525);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [
+  { name: 'promptWarning with end_turn', kind: 'warning' },
+  { name: 'RPC error with data.details', kind: 'rpc' },
+  { name: 'result.error object', kind: 'result-error' },
+  { name: 'promptWarning + opaque RPC error with newer disk OAuth token (no auto-retry)', kind: 'warning-and-rpc-with-token' },
+  { name: 'promptWarning after partial streamed progress', kind: 'after-progress' },
+]) {
+  test(`stops poisoned ACP child on session/prompt model-not-found without auto-retry: ${scenario.name}`, { timeout: 8_000 }, async () => {
+    const sessionId = 'd'.repeat(24), cascadeId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const dir = mkdtempSync(join(tmpdir(), 'agy-stale-model-prompt-'));
+    const tokenPath = join(dir, 'antigravity-oauth-token');
+    if (scenario.kind === 'warning-and-rpc-with-token') {
+      writeFileSync(tokenPath, JSON.stringify({
+        token: { access_token: 'old-token', expiry: new Date(Date.now() + 3_600_000).toISOString() },
+      }));
+    }
+    const events = [], warnings = [], processes = [], calls = [];
+    const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const runner = createResidentRunner({
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+      uplink: { emit: (type, data) => events.push({ type, data }) },
+      sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+      spawnAgy() {
+        const acp = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+          kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+        });
+        processes.push(acp);
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          calls.push({ ...rpc, acp });
+          if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+            send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+          }
+        });
+        return acp;
+      },
+      logger: { warn: msg => warnings.push(msg), info() {} },
+    });
+    const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+    const warningLine = '\n⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found\n';
+    try {
+      const turn1 = runner.accept({
+        type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+        deliveries: [{ id: 'd1', text: 'Run task' }],
+      });
+      await waitFor(() => prompts().length === 1);
+      const firstChild = processes[0];
+      const firstPrompt = prompts()[0];
+
+      if (scenario.kind === 'after-progress') {
+        send(firstChild, {
+          method: 'session/update',
+          params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial output' } } },
+        });
+        await turn1;
+      }
+
+      if (scenario.kind === 'warning-and-rpc-with-token') {
+        writeFileSync(tokenPath, JSON.stringify({
+          token: { access_token: 'fresh-token', expiry: new Date(Date.now() + 3_600_000).toISOString() },
+        }));
+      }
+
+      if (scenario.kind === 'warning' || scenario.kind === 'warning-and-rpc-with-token' || scenario.kind === 'after-progress') {
+        send(firstChild, {
+          method: 'session/update',
+          params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: warningLine } } },
+        });
+      }
+
+      if (scenario.kind === 'rpc') {
+        send(firstChild, {
+          id: firstPrompt.id,
+          error: { code: -32603, message: 'Internal error', data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' } },
+        });
+      } else if (scenario.kind === 'result-error') {
+        send(firstChild, {
+          id: firstPrompt.id,
+          result: { stopReason: 'end_turn', error: { message: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' } },
+        });
+      } else if (scenario.kind === 'warning-and-rpc-with-token') {
+        send(firstChild, { id: firstPrompt.id, error: { code: -32603, message: 'Internal error' } });
+      } else {
+        send(firstChild, { id: firstPrompt.id, result: { stopReason: 'end_turn' } });
+      }
+
+      await turn1;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+
+      // Emitted real error detail + turn_end(error), with zero auto-retry.
+      const turn1Errors = events.filter(e => e.type === 'error' && e.data.turnId === 'turn-1');
+      assert.equal(turn1Errors.length, 1);
+      assert.match(turn1Errors[0].data.message, /^AGY prompt failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i);
+      assert.deepEqual(turn1Errors[0].data.deliveryIds, scenario.kind === 'after-progress' ? undefined : ['d1']);
+      assert.ok(warnings.some(msg => msg === turn1Errors[0].data.message));
+
+      const turn1Ends = events.filter(e => e.type === 'turn_end' && e.data.turnId === 'turn-1');
+      assert.deepEqual(turn1Ends.map(e => e.data.stopReason), ['error']);
+      assert.equal(prompts().length, 1);
+
+      // Poisoned child was stopped cleanly; no new child spawned yet.
+      assert.equal(processes.length, 1);
+      assert.equal(firstChild.killed, 1);
+
+      // Replaying the failed delivery on SSE reconnect must not re-run it.
+      if (scenario.kind !== 'after-progress') {
+        await runner.accept({
+          type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+          deliveries: [{ id: 'd1', text: 'Run task' }],
+        });
+        assert.equal(prompts().length, 1);
+        assert.equal(processes.length, 1);
+      }
+
+      // Next manual retry / new user turn spawns a brand-new ACP child and resumes via session/resume.
+      const turn2 = runner.accept({
+        type: 'dispatch', sessionId, turnId: 'turn-2', model: 'MODEL_PLACEHOLDER_TEST',
+        deliveries: [{ id: 'd2', text: 'Retry task' }],
+      });
+      await waitFor(() => prompts().length === 2);
+      assert.equal(processes.length, 2);
+      const secondChild = processes[1];
+      assert.equal(prompts()[1].acp, secondChild);
+      assert.deepEqual(calls.filter(rpc => rpc.method === 'session/new').map(rpc => rpc.acp), [firstChild]);
+      assert.deepEqual(
+        calls.filter(rpc => rpc.method === 'session/resume').map(rpc => [rpc.acp, rpc.params.sessionId]),
+        [[secondChild, cascadeId]],
+      );
+      assert.equal(calls.filter(rpc => rpc.method === 'session/set_model' && rpc.acp === secondChild).length, 1);
+
+      send(secondChild, {
+        method: 'session/update',
+        params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered on fresh child' } } },
+      });
+      send(secondChild, { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+      await turn2;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-2'));
+      assert.deepEqual(events.filter(e => e.type === 'turn_end' && e.data.turnId === 'turn-2').map(e => e.data.stopReason), ['end_turn']);
+      assert.equal(events.filter(e => e.type === 'error' && e.data.turnId === 'turn-2').length, 0);
+    } finally {
+      for (const acp of processes) acp.emit('exit', 0);
+      await runner.close();
+      for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('stops poisoned ACP child when session/set_model fails with model-not-found without auto-retry', { timeout: 8_000 }, async () => {
+  const sessionId = 'e'.repeat(24), cascadeId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-stale-model-setup-'));
+  const events = [], warnings = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  let seq = 0;
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      const generation = processes.length;
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method === 'session/set_model' && generation === 1) {
+          send(acp, {
+            id: rpc.id,
+            error: {
+              code: -32603,
+              message: 'Internal error',
+              data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found (api-key=secret-value)' },
+            },
+          });
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn: msg => warnings.push(msg), info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    // Terminal setup failure must resolve (no rejection / no replay trigger).
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+    assert.equal(prompts().length, 0);
+    assert.equal(calls.filter(rpc => rpc.method === 'session/set_model').length, 1);
+    assert.ok(warnings.some(msg => /session\/set_model.*MODEL_PLACEHOLDER_TEST/i.test(msg)));
+
+    const turn1Events = events.filter(e => e.data.turnId === 'turn-1');
+    assert.deepEqual(turn1Events.map(e => e.type), ['error', 'turn_end', 'idle']);
+    assert.equal(
+      turn1Events[0].data.message,
+      'AGY session setup failed: Internal error: unknown model key MODEL_PLACEHOLDER_TEST: model not found (api-key=[redacted])',
+    );
+    assert.deepEqual(turn1Events[0].data.deliveryIds, ['d1']);
+    assert.equal(turn1Events[0].data.errorCode, undefined);
+    assert.equal(turn1Events[1].data.stopReason, 'error');
+    assert.equal(runner.isActive(), false);
+
+    // Replaying the same deliveryId must be ignored without respawning.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(calls.filter(rpc => rpc.method === 'session/set_model').length, 1);
+    assert.equal(events.filter(e => e.data.turnId === 'turn-1').length, 3);
+
+    // Subsequent dispatch spawns a brand-new child and resumes the persisted session.
+    const turn2 = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-2', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'second' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    assert.equal(processes.length, 2);
+    assert.equal(prompts()[0].acp, processes[1]);
+    assert.deepEqual(
+      calls.filter(rpc => rpc.method === 'session/resume').map(rpc => [rpc.acp, rpc.params.sessionId]),
+      [[processes[1], cascadeId]],
+    );
+    send(processes[1], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+    await turn2;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-2'));
+    assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => [e.data.turnId, e.data.stopReason]), [
+      ['turn-1', 'error'],
+      ['turn-2', 'end_turn'],
+    ]);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settles terminal session/set_model failure during prior turn drain window cleanly', { timeout: 8_000 }, async () => {
+  const sessionId = 'e'.repeat(24), cascadeId = '11111111-1111-4111-8111-111111111111';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-drain-setup-'));
+  const events = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  let seq = 0;
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 80,
+    uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method === 'session/set_model' && rpc.params.modelId === 'MODEL_PLACEHOLDER_TEST') {
+          send(acp, {
+            id: rpc.id,
+            error: { code: -32603, message: 'Internal error', data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' } },
+          });
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    const turn1 = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'good-model',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    send(processes[0], {
+      method: 'session/update',
+      params: { sessionId: cascadeId, update: { sessionUpdate: 'tool_call', toolCallId: 'open-call', title: 'Read' } },
+    });
+    await turn1;
+    send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn-1'));
+    // Still inside turn-1's post-turn drain window (no idle yet).
+    assert.equal(events.some(e => e.type === 'idle'), false);
+
+    // turn-2 arrives during turn-1's drain window and fails session/set_model with model-not-found.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-2', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'second' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+    assert.equal(runner.isActive(), false);
+    assert.ok(events.some(e => e.type === 'tool_call_end' && e.data.turnId === 'turn-1' && e.data.toolCallId === 'open-call'));
+    const turn2Events = events.filter(e => e.data.turnId === 'turn-2');
+    assert.deepEqual(turn2Events.map(e => e.type), ['error', 'turn_end', 'idle']);
+    assert.deepEqual(turn2Events[0].data.deliveryIds, ['d2']);
+    assert.equal(turn2Events[1].data.stopReason, 'error');
+
+    // Waiting past scanMs * 2 must not emit a stale idle for turn-1.
+    await sleep(220);
+    assert.deepEqual(events.filter(e => e.type === 'idle').map(e => e.data.turnId), ['turn-2']);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settles same-turnId follow-up hitting session/set_model model-not-found during post-turn drain window', { timeout: 8_000 }, async () => {
+  const sessionId = 'e'.repeat(24), cascadeId = '12121212-1212-4121-8121-121212121212';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-drain-same-turn-setup-'));
+  const events = [], warnings = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  let seq = 0;
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 80,
+    uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      const generation = processes.length;
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method === 'session/set_model' && generation === 2) {
+          send(acp, {
+            id: rpc.id,
+            error: {
+              code: -32603,
+              message: 'Internal error',
+              data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found (Bearer secret-drain-token)' },
+            },
+          });
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn: msg => warnings.push(msg), info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    // 1. turn-1 hits model-not-found on session/prompt and stops the first poisoned child.
+    const turn1 = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    send(processes[0], {
+      id: prompts()[0].id,
+      error: {
+        code: -32603,
+        message: 'Internal error',
+        data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' },
+      },
+    });
+    await turn1;
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn-1'));
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+    // Still inside turn-1's post-turn drain window (no idle emitted yet).
+    assert.equal(events.some(e => e.type === 'idle'), false);
+
+    const eventsBeforeFollowUp = events.length;
+
+    // 2. Follow-up delivery with the SAME turnId arrives during the drain window and hits session/set_model model-not-found.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'follow-up' }],
+    });
+
+    assert.equal(processes.length, 2);
+    assert.equal(processes[0].killed, 1);
+    assert.equal(processes[1].killed, 1);
+    assert.equal(prompts().length, 1);
+    assert.equal(runner.isActive(), false);
+
+    const followUpEvents = events.slice(eventsBeforeFollowUp);
+    assert.deepEqual(followUpEvents.map(e => e.type), ['error', 'turn_end', 'idle']);
+    assert.deepEqual(followUpEvents.map(e => e.data.turnId), ['turn-1', 'turn-1', 'turn-1']);
+    assert.equal(
+      followUpEvents[0].data.message,
+      'AGY session setup failed: Internal error: unknown model key MODEL_PLACEHOLDER_TEST: model not found (Bearer [redacted])',
+    );
+    assert.deepEqual(followUpEvents[0].data.deliveryIds, ['d2']);
+    assert.equal(followUpEvents[0].data.errorCode, undefined);
+    assert.equal(followUpEvents[1].data.stopReason, 'error');
+    assert.ok(warnings.includes(followUpEvents[0].data.message));
+
+    // 3. Replaying the failed follow-up deliveryId must be ignored without respawning a 3rd child.
+    const eventsAfterFollowUp = events.length;
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'follow-up' }],
+    });
+    assert.equal(processes.length, 2);
+    assert.equal(events.length, eventsAfterFollowUp);
+
+    // 4. Waiting past scanMs * 2 must not emit a duplicate idle.
+    await sleep(220);
+    assert.deepEqual(events.filter(e => e.type === 'idle').map(e => e.data.turnId), ['turn-1']);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('does not auto-recover active mainTurn when concurrent session/set_model hits model-not-found', { timeout: 8_000 }, async () => {
+  const sessionId = 'f'.repeat(24), cascadeId = '22222222-2222-4222-8222-222222222222';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-active-set-model-'));
+  writeFileSync(join(dir, 'antigravity-oauth-token'), JSON.stringify({
+    token: { access_token: 'old-token', expiry: new Date(Date.now() + 3_600_000).toISOString() },
+  }));
+  const events = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method === 'session/set_model' && rpc.params.modelId === 'MODEL_PLACEHOLDER_TEST') {
+          send(acp, {
+            id: rpc.id,
+            error: { code: -32603, message: 'Internal error', data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' } },
+          });
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    const turn1 = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'good-model',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    send(processes[0], {
+      method: 'session/update',
+      params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } } },
+    });
+    await turn1;
+
+    // While turn-1 is still active on processes[0], a new turn fails session/set_model with model-not-found.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-2', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'second' }],
+    });
+
+    // Must not respawn/recover turn-1 when processes[0] exits due to stale model stop.
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+    assert.equal(prompts().length, 1);
+    assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => [e.data.turnId, e.data.stopReason]), [
+      ['turn-1', 'error'],
+      ['turn-2', 'error'],
+    ]);
+    const turn2Error = events.find(e => e.type === 'error' && e.data.turnId === 'turn-2');
+    assert.match(turn2Error.data.message, /^AGY session setup failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i);
+    assert.deepEqual(turn2Error.data.deliveryIds, ['d2']);
+    assert.deepEqual(events.filter(e => e.type === 'idle').map(e => e.data.turnId), ['turn-2']);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settles unadmitted steer terminally and preserves model-not-found outcome on poisoned child', { timeout: 8_000 }, async () => {
+  const sessionId = '1'.repeat(24), cascadeId = '33333333-3333-4333-8333-333333333333';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-steer-model-not-found-'));
+  const events = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    const first = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    send(processes[0], {
+      method: 'session/update',
+      params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Started' } } },
+    });
+    await first;
+
+    // Dispatch a concurrent steer that remains unadmitted.
+    const steer = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'steer' }],
+    });
+    await waitFor(() => prompts().length === 2);
+
+    // Prompt #1 hits model-not-found first.
+    send(processes[0], {
+      method: 'session/update',
+      params: {
+        sessionId: cascadeId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\n⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found\n' },
+        },
+      },
+    });
+    send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+    await sleep(20);
+
+    // Prompt #2 (unadmitted steer) then fails with an opaque generic error on the same poisoned child.
+    send(processes[0], { id: prompts()[1].id, error: { code: -32603, message: 'Internal error' } });
+
+    // Steer accept() must resolve terminally (no replay), and turn.outcome must preserve model-not-found detail.
+    await steer;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+    const turnErrors = events.filter(e => e.type === 'error' && e.data.turnId === 'turn-1');
+    assert.equal(turnErrors.length, 1);
+    assert.match(turnErrors[0].data.message, /^AGY prompt failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i);
+    assert.deepEqual(turnErrors[0].data.deliveryIds, ['d2']);
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+
+    // Replaying the failed steer delivery must be ignored.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd2', text: 'steer' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(prompts().length, 2);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('keeps runner active and defers idle while stoppingChild is in flight', { timeout: 8_000 }, async () => {
+  const sessionId = '2'.repeat(24), cascadeId = '44444444-4444-4444-8444-444444444444';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-stopping-child-guard-'));
+  const events = [], processes = [], calls = [];
+  let releaseExit;
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() {
+          this.killed++;
+          releaseExit = () => this.emit('exit', 0, 'SIGTERM');
+        },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  try {
+    const turn1 = runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+      deliveries: [{ id: 'd1', text: 'first' }],
+    });
+    await waitFor(() => prompts().length === 1);
+    send(processes[0], {
+      id: prompts()[0].id,
+      error: { code: -32603, message: 'Internal error', data: { details: 'unknown model key MODEL_PLACEHOLDER_TEST: model not found' } },
+    });
+    await waitFor(() => processes[0].killed === 1);
+    // Wait longer than scanMs * 2 while child has not yet exited.
+    await sleep(50);
+    assert.equal(runner.isActive(), true);
+    assert.equal(events.some(e => e.type === 'idle'), false);
+
+    // Once the child exits, stoppingChild clears, idle is emitted, and runner becomes inactive.
+    releaseExit();
+    await turn1;
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+    assert.equal(runner.isActive(), false);
+  } finally {
+    releaseExit?.();
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preserves higher-priority promptWarning across separate session/update chunks', { timeout: 8_000 }, async () => {
+  for (const { name, firstWarning, trailingWarning, expectedPattern, expectedCode, expectKill } of [
+    {
+      name: 'model-not-found preserved over trailing generic warning',
+      firstWarning: '⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found',
+      trailingWarning: '⚠️ request failed: generic trailing wrapper error',
+      expectedPattern: /^AGY prompt failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i,
+      expectedCode: undefined,
+      expectKill: true,
+    },
+    {
+      name: 'auth warning preserved over trailing generic warning',
+      firstWarning: '⚠️ agent executor error: HTTP 401 unauthorized: token expired',
+      trailingWarning: '⚠️ request failed: generic trailing wrapper error',
+      expectedPattern: /^AGY prompt failed: .*HTTP 401 unauthorized/i,
+      expectedCode: 'auth_invalid',
+      expectKill: false,
+    },
+  ]) {
+    const sessionId = '3'.repeat(24), cascadeId = '55555555-5555-4555-8555-555555555555';
+    const dir = mkdtempSync(join(tmpdir(), 'agy-warning-priority-'));
+    const events = [], processes = [], calls = [];
+    const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const runner = createResidentRunner({
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+      uplink: { emit: (type, data) => events.push({ type, data }) },
+      sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+      spawnAgy() {
+        const acp = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+          kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+        });
+        processes.push(acp);
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          calls.push({ ...rpc, acp });
+          if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+            send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+          }
+        });
+        return acp;
+      },
+      logger: { warn() {}, info() {} },
+    });
+    const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+    try {
+      const turn1 = runner.accept({
+        type: 'dispatch', sessionId, turnId: 'turn-1', model: 'MODEL_PLACEHOLDER_TEST',
+        deliveries: [{ id: 'd1', text: name }],
+      });
+      await waitFor(() => prompts().length === 1);
+      send(processes[0], {
+        method: 'session/update',
+        params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${firstWarning}\n` } } },
+      });
+      send(processes[0], {
+        method: 'session/update',
+        params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${trailingWarning}\n` } } },
+      });
+      send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+      await turn1;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+      const err = events.find(e => e.type === 'error' && e.data.turnId === 'turn-1');
+      assert.ok(err, name);
+      assert.match(err.data.message, expectedPattern, name);
+      assert.equal(err.data.errorCode, expectedCode, name);
+      assert.equal(processes[0].killed, expectKill ? 1 : 0, name);
+    } finally {
+      for (const acp of processes) acp.emit('exit', 0);
+      await runner.close();
+      for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
