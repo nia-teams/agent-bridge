@@ -18,7 +18,7 @@ nia-claude start
 nia-claude status
 ```
 
-按 `connect` 的提示用微信扫码，再通过接续链接打开群聊。如需在浏览器中新建或重绑 Agent，运行 `nia-claude pair` 并打开终端输出的链接。两者都接受 `--server <url>`，配对后需运行 `start`。桥接器默认在后台运行；用 `nia-claude start --foreground` 查看终端日志、`nia-claude status` 检查本地进程，或用 `nia-claude stop` 停止进程。完整选项见 `nia-claude --help`。运行状态和日志保存在 `~/.nia-claude` 或 `$NIA_CLAUDE_CONFIG_DIR`。
+按 `connect` 的提示用微信扫码，再通过接续链接打开群聊。如需在浏览器中新建或重绑 Agent，运行 `nia-claude pair` 并打开终端输出的链接。两者都接受 `--server <url>`，配对后需运行 `start`。桥接器默认在后台运行；用 `nia-claude start --foreground` 查看终端日志、`nia-claude status` 检查本地进程，或用 `nia-claude stop` 停止进程。在未传 `--session` 的外部主机模式下，可通过 `nia-claude start --chat-store-dir <path>`（优先于 `NIA_CHAT_STORE_DIR`，与 `--session` 互斥）将与该外部 Agent 的 1v1 私聊存储在本地。完整选项见 `nia-claude --help`。运行状态和日志保存在 `~/.nia-claude` 或 `$NIA_CLAUDE_CONFIG_DIR`。
 
 ![Nia Teams 配对页面](docs/assets/agent-pairing.png)
 

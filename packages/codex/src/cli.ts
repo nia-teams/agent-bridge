@@ -3,9 +3,9 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, configDirectory, formatError,
-  isBridgeSessionId, loadCredentials, maybeRespawnDaemon, normalizeServerUrl, runBridgeDaemon,
-  runConnectCli, runPairingCli, stopBridgeDaemon,
+  BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, chatStoreCliOptions, configDirectory, formatError,
+  isBridgeSessionId, loadCredentials, maybeRespawnDaemon, normalizeChatStoreArgs, normalizeServerUrl,
+  resolveChatStoreDir, runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createCodexAdapter } from './adapter.js';
 import { clientBranding } from './branding.js';
@@ -16,7 +16,7 @@ const findCodex = () => findSupportedCodex(process.env.NIA_CODEX_BIN || process.
 const usage = `Usage:
   nia-codex connect [--server <url>] [--invite <url>] [--agent-name <name>]
   nia-codex pair [--server <url>]
-  nia-codex start [--foreground] [--dangerously-skip-permissions] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-codex start [--foreground] [--dangerously-skip-permissions] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
   nia-codex status
   nia-codex stop
 
@@ -58,11 +58,12 @@ export async function main(argv: string[]): Promise<void> {
     }
     case 'start': {
       const { values } = parseArgs({ args, options: { server, foreground: { type: 'boolean' }, session: { type: 'string' },
-        'token-file': { type: 'string' }, 'dangerously-skip-permissions': { type: 'boolean' },
+        'token-file': { type: 'string' }, 'dangerously-skip-permissions': { type: 'boolean' }, ...chatStoreCliOptions,
       } });
       const scoped = values.session !== undefined;
       if (scoped && !isBridgeSessionId(values.session)) throw new Error('--session must be a 24-character hex session ID');
       if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) throw new Error('--token-file requires a nonempty path and --session');
+      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
       const binary = await findCodex();
       let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
       if (scoped && !scopedTokenFile) {
@@ -78,10 +79,11 @@ export async function main(argv: string[]): Promise<void> {
       const dir = await configDirectory(configDir, true);
       const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia Codex bridge is already running');
-      if (!values.foreground && await maybeRespawnDaemon(['start', ...args, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
+      const daemonArgs = normalizeChatStoreArgs(args, chatStoreDir);
+      if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
-        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), onError,
+        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
           createAdapter: options => createCodexAdapter(options, { binary, stateDir: dir, credentials, onError,
             dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
         });

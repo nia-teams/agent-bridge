@@ -506,3 +506,57 @@ test('connect, pair, and start reject an older or unparseable Codex CLI before c
   f.env.MOCK_CODEX_VERSION = 'codex-cli 0.167.0-rc.1';
   await assert.rejects(f.run('start'), /detected: 0\.167\.0-rc\.1/);
 });
+
+test('start documents --chat-store-dir, enforces --session exclusion, and advertises external-chat-storage', timeout, async t => {
+  const f = await fixture(t);
+  const help = (await f.run('--help')).stdout;
+  assert.match(help, /--chat-store-dir/);
+  await assert.rejects(f.run('start', '--session', session, '--chat-store-dir', join(f.dir, 'store')), /--chat-store-dir cannot be used with --session/);
+  await assert.rejects(f.run('start', '--chat-store-dir', ''), /--chat-store-dir requires a nonempty path/);
+
+  // Scoped mode ignores NIA_CHAT_STORE_DIR and omits capabilities
+  const scopedQueries = [];
+  const scopedUrl = await server(t, (_req, res, request) => {
+    if (request.pathname === '/api/bridge/stream') {
+      scopedQueries.push(request.search);
+      stream(res);
+      res.write(sse('supersede', { sessionId: session }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  f.env.NIA_CHAT_STORE_DIR = join(f.dir, 'env-store');
+  const scopedDaemon = f.start('--session', session, '--server', scopedUrl, '--token-file', f.tokenFile);
+  assert.deepEqual(await scopedDaemon.exited, [0, null], scopedDaemon.output());
+  assert.deepEqual(scopedQueries, [`?sessionId=${session}`]);
+
+  // Unscoped paired mode advertises live-origin,external-chat-storage when --chat-store-dir is passed
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+  const liveOriginSupported = ['linux', 'darwin', 'win32'].includes(process.platform);
+  const keys = generateEd25519KeyPair();
+  const unscopedQueries = [];
+  const unscopedUrl = await server(t, async (req, res, request) => {
+    if (request.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: 'c1', nonce: 'n1', expiresInSeconds: 60 });
+    }
+    if (request.pathname === '/api/bridge/token') {
+      return json(res, { token: 'paired-token', expiresAt: Date.now() + 300_000 });
+    }
+    if (request.pathname === '/api/bridge/stream') {
+      unscopedQueries.push(request.searchParams.get('capabilities'));
+      stream(res);
+      res.write(sse('supersede'));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  delete f.env.NIA_CHAT_STORE_DIR;
+  await saveCredentials({
+    ...keys, serverUrl: unscopedUrl, teamId: session, agentSlug: 'codex', agentName: 'Codex',
+    issuer: unscopedUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+  }, f.state);
+  const storeDir = join(f.dir, 'codex-chat-store');
+  const unscopedDaemon = f.start('--chat-store-dir', storeDir);
+  assert.deepEqual(await unscopedDaemon.exited, [0, null], unscopedDaemon.output());
+  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
+});

@@ -132,3 +132,49 @@ export async function maybeRespawnDaemon(args: string[], defaultLogPath: string)
   console.log(`Started daemon (pid ${child.pid}, log: ${logPath}). Check the log and Nia Teams for readiness.`);
   return true;
 }
+
+export const chatStoreCliOptions = { 'chat-store-dir': { type: 'string' } } as const;
+
+/** Validate and resolve --chat-store-dir or NIA_CHAT_STORE_DIR, refusing use with --session. */
+export function resolveChatStoreDir(
+  explicit: string | undefined,
+  scoped: boolean,
+  envValue = process.env.NIA_CHAT_STORE_DIR,
+): string | undefined {
+  if (scoped) {
+    if (explicit !== undefined) throw new Error('--chat-store-dir cannot be used with --session');
+    return undefined;
+  }
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (!trimmed) throw new Error('--chat-store-dir requires a nonempty path');
+    return resolve(trimmed);
+  }
+  const trimmedEnv = envValue?.trim();
+  return trimmedEnv ? resolve(trimmedEnv) : undefined;
+}
+
+/** Rewrite any relative --chat-store-dir flag to an absolute path before daemon respawn. */
+export function normalizeChatStoreArgs(args: string[], resolvedDir?: string): string[] {
+  if (!resolvedDir) return args;
+  const normalized: string[] = [];
+  let replaced = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      if (!replaced) { normalized.push('--chat-store-dir', resolvedDir); replaced = true; }
+      normalized.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--chat-store-dir' && i + 1 < args.length) {
+      if (!replaced) { normalized.push('--chat-store-dir', resolvedDir); replaced = true; }
+      i++;
+    } else if (arg.startsWith('--chat-store-dir=')) {
+      if (!replaced) { normalized.push(`--chat-store-dir=${resolvedDir}`); replaced = true; }
+    } else {
+      normalized.push(arg);
+    }
+  }
+  if (!replaced) normalized.push('--chat-store-dir', resolvedDir);
+  return normalized;
+}

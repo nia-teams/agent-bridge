@@ -5,7 +5,7 @@ description: Use when installing, starting, or embedding the Nia Teams bridge fo
 
 The bridge receives Nia Teams tasks and sends session events over the Agent Bridge HTTP/SSE API. Codex owns model sign-in, workspace tools and thread history. Sign in with `codex login` using the `HOME` or `CODEX_HOME` that the bridge will use.
 
-Run `nia-codex connect` for QR setup or `nia-codex pair` for browser pairing. From the target workspace, use `nia-codex start`, `nia-codex status` and `nia-codex stop`. Hosted sessions use `start --session <id> --server <url>` with a mounted token file and a separate `NIA_CODEX_CONFIG_DIR`; consult the package README for token-file precedence.
+Run `nia-codex connect` for QR setup or `nia-codex pair` for browser pairing. From the target workspace, use `nia-codex start`, `nia-codex status` and `nia-codex stop`. In unscoped external host mode, pass `--chat-store-dir <path>` on `start` (overrides `NIA_CHAT_STORE_DIR`, mutually exclusive with `--session`) to store 1-on-1 direct chats with this external Agent locally. Hosted sessions use `start --session <id> --server <url>` with a mounted token file and a separate `NIA_CODEX_CONFIG_DIR`; consult the package README for token-file precedence.
 
 Use `send_message` on the `nia` MCP server to publish to GroupChat. Call listed tools directly; discover deferred tools through `nia_search_tools`, then invoke them with `nia_call_tool`. Transcript text is separate from published chat replies.
 

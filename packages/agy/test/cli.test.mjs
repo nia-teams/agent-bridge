@@ -81,3 +81,43 @@ test('background start forwards the permission opt-in on the foreground daemon a
   });
   assert.deepEqual(JSON.parse(log.split('\n')[0]), [...args, '--foreground']);
 });
+
+test('start exposes --chat-store-dir, rejects --session + --chat-store-dir, and resolves relative daemon paths', async t => {
+  const dir = await temp(t);
+  const configDir = join(dir, 'config');
+  const env = { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: configDir };
+  const help = (await exec(process.execPath, [cli, '--help'], { env, timeout: 5000 })).stdout;
+  assert.match(help, /--chat-store-dir/);
+  await assert.rejects(
+    exec(process.execPath, [cli, 'start', '--session', 'a'.repeat(24), '--chat-store-dir', join(dir, 'store')], { env, timeout: 5000 }),
+    { code: 1, stderr: /--chat-store-dir cannot be used with --session/ },
+  );
+  await assert.rejects(
+    exec(process.execPath, [cli, 'start', '--chat-store-dir', ''], { env, timeout: 5000 }),
+    { code: 1, stderr: /--chat-store-dir requires a nonempty path/ },
+  );
+
+  // Background respawn normalizes relative --chat-store-dir and NIA_CHAT_STORE_DIR to absolute paths
+  const entry = join(dir, 'record-chat-store-args.mjs');
+  await writeFile(entry, `
+    import { main } from ${JSON.stringify(new URL('../dist/cli.js', import.meta.url).href)};
+    const args = process.argv.slice(2);
+    if (args.includes('--foreground')) {
+      console.log(JSON.stringify(args));
+      setTimeout(() => console.log('done'), 1000);
+    } else await main(args);
+  `);
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+  const keys = generateEd25519KeyPair();
+  await saveCredentials({
+    ...keys, serverUrl: 'http://127.0.0.1:1', teamId: 'a'.repeat(24), agentSlug: 'agy', agentName: 'AGY',
+    issuer: 'http://127.0.0.1:1', keyGeneration: 1, hostLabel: 'test', pairedAt: new Date().toISOString(),
+  }, configDir);
+  const { stdout } = await exec(process.execPath, [entry, 'start', '--chat-store-dir', './rel-chat-store'], { env, cwd: dir, timeout: 5000 });
+  assert.match(stdout, /Started daemon/);
+  const log = await waitFor(async () => {
+    const text = await readFile(join(configDir, 'bridge.log'), 'utf8');
+    return text.includes('done\n') && text;
+  });
+  assert.deepEqual(JSON.parse(log.split('\n')[0]), ['start', '--chat-store-dir', join(dir, 'rel-chat-store'), '--foreground']);
+});

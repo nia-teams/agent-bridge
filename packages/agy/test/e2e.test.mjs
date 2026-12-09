@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { challengeMessage, connectRegistrationMessage } from '@nia-teams/agent-bridge-core';
+const liveOriginSupported = ['linux', 'darwin', 'win32'].includes(process.platform);
 import { json, readJson, secondSession, server, session, sse, temp, waitFor } from '../../core/test/helpers.mjs';
 
 const exec = promisify(execFile);
@@ -58,7 +59,7 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
     const id = url.searchParams.get('sessionId');
     switch (url.pathname) {
       case '/api/bridge/stream':
-        assert.equal(url.search, scoped ? `?sessionId=${session}` : '');
+        assert.equal(url.search, scoped ? `?sessionId=${session}` : (liveOriginSupported ? '?capabilities=live-origin' : ''));
         opened.push(url.search);
         res.writeHead(200, { 'Content-Type': 'text/event-stream', ...(scoped ? { 'X-Bridge-Event-Seq': 10 } : {}) });
         for (const sid of expected) res.write(sse('message', { sessionId: sid, turnId: `turn-${sid}`,
@@ -107,7 +108,7 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
   const exit = once(child, 'exit');
   try {
     await waitFor(() => expected.every(id => events.get(id)?.some(event => event.type === 'idle')), 8_000);
-    assert.deepEqual(opened, [scoped ? `?sessionId=${session}` : '']);
+    assert.deepEqual(opened, [scoped ? `?sessionId=${session}` : (liveOriginSupported ? '?capabilities=live-origin' : '')]);
     assert.equal(toolCalls.length, expected.length);
     for (const id of expected) {
       const list = events.get(id);

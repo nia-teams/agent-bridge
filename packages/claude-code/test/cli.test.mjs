@@ -102,3 +102,64 @@ test('hosted CLI uses a scoped token and starts the SDK with the chosen executab
   assert.match((await f.run('stop')).stdout, /Stopped \(PID/);
   assert.deepEqual(await exited, [0, null]);
 });
+
+test('start documents --chat-store-dir, enforces --session exclusion, and supports NIA_CHAT_STORE_DIR', { timeout: 15000 }, async t => {
+  const f = await setup(t);
+  const help = (await f.run('--help')).stdout;
+  assert.match(help, /--chat-store-dir/);
+  await assert.rejects(f.run('start', '--session', session, '--chat-store-dir', join(f.cwd, 'store')), /--chat-store-dir cannot be used with --session/);
+  await assert.rejects(f.run('start', '--chat-store-dir', ''), /--chat-store-dir requires a nonempty path/);
+
+  // Scoped mode ignores NIA_CHAT_STORE_DIR and omits capabilities
+  const scopedQueries = [];
+  const scopedUrl = await server(t, (_req, res, target) => {
+    if (target.pathname === '/api/bridge/stream') {
+      scopedQueries.push(target.search);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-bridge-event-seq': '0' });
+      res.write(sse('supersede', { sessionId: session }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const scopedChild = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--server', scopedUrl, '--claude-bin', mock], {
+    cwd: f.cwd, env: { ...f.env, NIA_CHAT_STORE_DIR: join(f.cwd, 'env-store') }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const scopedExit = once(scopedChild, 'exit');
+  t.after(async () => { if (scopedChild.exitCode === null && scopedChild.signalCode === null) scopedChild.kill('SIGKILL'); await scopedExit; });
+  assert.deepEqual(await scopedExit, [0, null]);
+  assert.deepEqual(scopedQueries, [`?sessionId=${session}`]);
+
+  // Unscoped paired mode with NIA_CHAT_STORE_DIR advertises live-origin,external-chat-storage
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+  const liveOriginSupported = ['linux', 'darwin', 'win32'].includes(process.platform);
+  const keys = generateEd25519KeyPair();
+  const unscopedQueries = [];
+  const unscopedUrl = await server(t, (_req, res, target) => {
+    if (target.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: 'c1', nonce: 'n1', expiresInSeconds: 60 });
+    }
+    if (target.pathname === '/api/bridge/token') {
+      return json(res, { token: 'paired-token', expiresAt: Date.now() + 300_000 });
+    }
+    if (target.pathname === '/api/bridge/stream') {
+      unscopedQueries.push(target.searchParams.get('capabilities'));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sse('supersede'));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await saveCredentials({
+    ...keys, serverUrl: unscopedUrl, teamId: session, agentSlug: 'claude', agentName: 'Claude',
+    issuer: unscopedUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+  }, f.configDir);
+  const envUnscoped = { ...f.env, NIA_CHAT_STORE_DIR: join(f.cwd, 'claude-chat-store') };
+  delete envUnscoped.NIA_MCP_TOKEN_FILE;
+  const unscopedChild = spawn(process.execPath, [cli, 'start', '--foreground', '--claude-bin', mock], {
+    cwd: f.cwd, env: envUnscoped, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const unscopedExit = once(unscopedChild, 'exit');
+  t.after(async () => { if (unscopedChild.exitCode === null && unscopedChild.signalCode === null) unscopedChild.kill('SIGKILL'); await unscopedExit; });
+  assert.deepEqual(await unscopedExit, [0, null]);
+  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
+});

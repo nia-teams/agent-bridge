@@ -66,7 +66,7 @@ nia-agy start --foreground --session "$SESSION_ID" \
 | --- | --- |
 | `connect` | `--server <url>`、`--invite <url>`、`--agent-name <name>`。微信扫码接入或复用已配对 Agent，不启动守护进程。 |
 | `pair` | `--server <url>`。打印用于配对或重绑的浏览器链接，不启动守护进程。 |
-| `start` | `--foreground`、`--dangerously-skip-permissions`、`--session <id>`、`--token-file <path>`、`--server <url>`。默认在后台运行。显式指定 Token 文件时需同时指定 `--session`。 |
+| `start` | `--foreground`、`--dangerously-skip-permissions`、`--chat-store-dir <path>`、`--session <id>`、`--token-file <path>`、`--server <url>`。默认在后台运行。显式指定 Token 文件时需同时指定 `--session`。`--chat-store-dir <path>` 优先于 `NIA_CHAT_STORE_DIR`，仅用于未传 `--session` 的外部主机模式，启用后与该外部 Agent 的 1v1 私聊存本地，与 `--session` 互斥。 |
 | `status` | 显示 `Running (PID …)` 或 `Stopped`，不检查 Nia Teams 连通性。 |
 | `stop` | 停止配置目录中登记的守护进程，保留配对凭证。 |
 
@@ -78,6 +78,7 @@ nia-agy start --foreground --session "$SESSION_ID" \
 | `NIA_AGY_CONFIG_DIR` | 覆盖 `~/.nia-agy/`。目录按需保存配对凭证、本地刷新的 `token`、`daemon.pid`、`bridge.log` 和 `sessions/` 映射。每个目录运行一个守护进程。 |
 | `NIA_TEAMS_URL` | 服务器源地址的备选值。`--server` 优先；使用已有配对凭证启动时优先取配对地址，且不接受与其冲突的 `--server`。无其他地址时使用 `https://nia-teams.com`。 |
 | `NIA_MCP_TOKEN_FILE` | 指定会话启动时，未传 `--token-file` 则用此变量指定挂载的 Token 文件。 |
+| `NIA_CHAT_STORE_DIR` | 未传 `--session` 的外部主机模式下本地群聊存储目录备选值。`--chat-store-dir` 优先，与 `--session` 互斥。 |
 
 ## 嵌入与开发
 

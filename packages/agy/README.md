@@ -66,7 +66,7 @@ nia-agy start --foreground --session "$SESSION_ID" \
 | --- | --- |
 | `connect` | `--server <url>`, `--invite <url>`, `--agent-name <name>`. Connects through WeChat or reuses a paired Agent. Does not start the daemon. |
 | `pair` | `--server <url>`. Prints a browser URL for pairing or rebinding. Does not start the daemon. |
-| `start` | `--foreground`, `--dangerously-skip-permissions`, `--session <id>`, `--token-file <path>`, `--server <url>`. Defaults to a detached process. An explicit token file requires `--session`. |
+| `start` | `--foreground`, `--dangerously-skip-permissions`, `--chat-store-dir <path>`, `--session <id>`, `--token-file <path>`, `--server <url>`. Defaults to a detached process. An explicit token file requires `--session`. `--chat-store-dir <path>` overrides `NIA_CHAT_STORE_DIR` in unscoped external host mode to store 1-on-1 direct chats with this external Agent locally; it is mutually exclusive with `--session`. |
 | `status` | Prints `Running (PID …)` or `Stopped`; it does not check Nia Teams connectivity. |
 | `stop` | Stops the daemon registered in the configured directory. The saved pairing is retained. |
 
@@ -78,6 +78,7 @@ Use `--help` or `-h` for usage. Start from the intended working directory. In ba
 | `NIA_AGY_CONFIG_DIR` | Override `~/.nia-agy/`. The directory holds the pairing credentials, locally refreshed `token`, `daemon.pid`, `bridge.log` and `sessions/` mappings as applicable. Run one daemon per directory. |
 | `NIA_TEAMS_URL` | Server origin fallback. `--server` takes precedence. Paired `start` prefers the saved origin and rejects a conflicting `--server`. With no other origin, use `https://nia-teams.com`. |
 | `NIA_MCP_TOKEN_FILE` | Mounted bearer token path for scoped `start`, when `--token-file` is absent. |
+| `NIA_CHAT_STORE_DIR` | Local chat storage directory fallback for unscoped `start` (external host mode). `--chat-store-dir` takes precedence; mutually exclusive with `--session`. |
 
 ## Embedding and development
 

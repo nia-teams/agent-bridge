@@ -46,4 +46,5 @@ Token 文件按 `--token-file`、`NIA_MCP_TOKEN_FILE`、`/var/run/nia/mcp/token`
 - 进程继承 `HOME`；`CODEX_HOME` 指定 Codex 配置、登录信息和历史的位置，默认为 `$HOME/.codex`。可用 `NIA_CODEX_BIN` 或 `CODEX_BIN` 选择可执行文件，否则从 `PATH` 查找 `codex`。
 - 默认使用 `~/.codex/config.toml`（或 `$CODEX_HOME/config.toml`）中的 Codex 审批与沙箱策略。桥接程序会自动批准 `nia` MCP 服务发出的确认请求。Codex 原生权限请求通过 Nia Teams TaskBar 卡片审批，批准时验证 RS256 签名；五分钟内未批准、审批被拒绝或轮次取消时，仍打开的卡片会被撤回。
 - 仅在可信、已有外部沙箱的环境中，用 `nia-codex start --dangerously-skip-permissions` 跳过全部审批和 Codex 沙箱。会话范围不等于操作系统隔离。
+- 在未传 `--session` 的外部主机模式下，可通过 `nia-codex start --chat-store-dir <path>`（优先于 `NIA_CHAT_STORE_DIR`，与 `--session` 互斥）将与该外部 Agent 的 1v1 私聊存储在本地。
 - 包导出 `createCodexAdapter`，可与核心 SDK 的 `BridgeSupervisor` 搭配使用。参见 `dist/index.d.ts` 和[协议说明](./docs/SPECIFICATION.md)。

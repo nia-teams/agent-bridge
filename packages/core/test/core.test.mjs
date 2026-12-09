@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { BridgeHttp, BridgeSupervisor, Ed25519TokenRefresher, HttpUplink, challengeMessage, createMcpSession, generateEd25519KeyPair, loadCredentials,
   mcpEntry, parseBridgeSse, readBridgeStream, saveCredentials, signMessage } from '../dist/index.js';
+import { liveOriginSupported } from '../dist/workspace.js';
 import { json, readJson, secondSession, server, session, sse, temp, waitFor } from './helpers.mjs';
 
 test('SSE handles Unicode split across chunks, CRLF, multiple data lines, keepalive and incomplete records', async () => {
@@ -122,7 +123,7 @@ test('one unscoped SSE dispatches independently, uses contract cursor fallback a
   const baseUrl = await server(t, async (req, res, url) => {
     assert.equal(req.headers.authorization, 'Bearer bearer');
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.search, '');
+      assert.equal(url.search, liveOriginSupported ? '?capabilities=live-origin' : '');
       assert.equal(req.headers.accept, 'text/event-stream');
       opened.push(req);
       response = res;
@@ -244,7 +245,7 @@ test('multiplexed SSE lets cancel overtake a stuck dispatch and fences only that
   const baseUrl = await server(t, async (req, res, url) => {
     assert.equal(req.headers.authorization, 'Bearer bearer');
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.search, '');
+      assert.equal(url.search, liveOriginSupported ? '?capabilities=live-origin' : '');
       assert.equal(stream, undefined, 'cancellation must not reconnect the shared stream');
       stream = res;
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

@@ -14,3 +14,7 @@ Acknowledge accepted deliveries with `ack` and `deliveryId`. Keep an adapter act
 Read `node_modules/@nia-teams/agent-bridge-core/dist/**/*.d.ts` for signatures, `examples/bridge.mjs` for a runnable adapter, and `docs/SPECIFICATION.md` for wire formats, cursor rules and MCP configuration.
 
 For TaskBar approvals, use `upsertBridgeCard` and `cancelBridgeCard`. Verify an approved `card_action` against the locally stored issuer, card ID, tool and arguments with `verifyConfirmationToken` before executing the operation. Core acknowledges card deliveries separately from prompts.
+
+## Local chat storage
+
+Set `chatStoreDir` in `BridgeSupervisorOptions` (or `NIA_CHAT_STORE_DIR`; mutually exclusive with `sessionId`) to advertise `external-chat-storage` on unscoped streams. Read-only `live-origin` workspace serving automatically excludes that directory. Local storage applies to 1-on-1 private chats with that external Agent; requests return HTTP `424` when the host is offline or lacks the capability. Messages live at `<dir>/<groupChatId>/messages.jsonl` and attachments in `<dir>/<groupChatId>/attachments/`. The host keeps the only long-term copy, so back up the directory separately.

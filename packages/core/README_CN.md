@@ -50,6 +50,14 @@ Agent 的标准输入输出 MCP -> 本地目录与轮次查询 -> Nia Teams HTTP
 
 使用 `upsertBridgeCard` 和 `cancelBridgeCard` 管理 TaskBar 审批卡。适配器可通过可选的 `cardAction` 回调处理 `card_action`；执行操作前，使用保存的审批绑定调用 `verifyConfirmationToken` 验签。
 
+## 本地群聊存储
+
+在未传 `sessionId` 的外部主机模式下，可通过 `BridgeSupervisorOptions.chatStoreDir` 或环境变量 `NIA_CHAT_STORE_DIR` 配置本地群聊存储目录（`chatStoreDir` 优先，与 `sessionId` 互斥）。启用后，桥接进程在 `GET /api/bridge/stream` 上声明 `external-chat-storage` 能力，工作区只读 `live-origin` 会自动排除该存储目录。
+
+本地存储适用于绑定该外部 Agent 的 1v1 私有对话。主机离线或未声明该能力时，请求返回 HTTP `424`。
+
+消息存储在 `<dir>/<groupChatId>/messages.jsonl`，附件存储在 `<dir>/<groupChatId>/attachments/`。长期副本仅保存在本机，请自行备份该目录。能力声明与结果上报细节见[协议规范](./docs/SPECIFICATION.md#origin-results-and-file-streaming)。
+
 ## 运行边界
 
 核心库负责 HTTP、凭证、投递路由和事件排序。适配器负责模型执行、工作区、工具权限和取消自身任务。事件确认只表示服务器已接收，不代表本地操作只执行一次。会话实例和事件队列保存在进程内存中。将投递文本视为不可信输入，签名密钥不要传给模型或 MCP 进程。

@@ -1,31 +1,93 @@
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { ChatStore, isChatRequestType } from './chat-store.js';
 import { BridgeHttp, isEventSeq, readBridgeStream } from './http-uplink.js';
 import { formatError } from './errors.js';
 import { isBridgeSessionId, SessionWorker } from './session-worker.js';
 import type { SessionWorkerOptions } from './session-worker.js';
+import type { ChatRequest, OriginCommand, OriginResult, WorkspaceRequest } from './types.js';
+import { liveOriginSupported, workspaceHandler } from './workspace.js';
+import type { WorkspaceHandler } from './workspace.js';
 
-export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'sessionId'> {
-  sessionId?: string; idleMs?: number; reconnectMs?: number;
+export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'sessionId' | 'chatStore'> {
+  sessionId?: string;
+  idleMs?: number;
+  reconnectMs?: number;
+  chatStoreDir?: string;
+  cwd?: string;
 }
 export class BridgeSupervisor {
   private readonly controller = new AbortController();
   private readonly http: BridgeHttp;
   private readonly workers = new Map<string, SessionWorker>();
   private readonly retiring = new Map<string, Promise<void>>();
+  private readonly originTasks = new Set<Promise<void>>();
+  private readonly chatStore?: ChatStore;
+  private readonly workspace?: WorkspaceHandler;
+  private readonly capabilities?: readonly string[];
   private scopedCursor?: number;
   private running?: Promise<void>;
   constructor(private readonly options: BridgeSupervisorOptions) {
     this.http = new BridgeHttp(options);
     if (options.sessionId !== undefined && !isBridgeSessionId(options.sessionId)) throw new Error('Invalid Bridge session ID');
+    if (options.sessionId !== undefined) {
+      if (options.chatStoreDir !== undefined) throw new Error('--chat-store-dir cannot be used with --session');
+    } else {
+      if (options.chatStoreDir !== undefined && !options.chatStoreDir.trim()) throw new Error('--chat-store-dir requires a nonempty path');
+      const chatStoreDir = options.chatStoreDir?.trim() || process.env.NIA_CHAT_STORE_DIR?.trim() || undefined;
+      if (chatStoreDir) {
+        this.chatStore = new ChatStore(chatStoreDir, this.http.baseUrl, this.controller.signal,
+          error => this.options.onError?.(error), options.fetchImpl);
+      }
+      if (liveOriginSupported) {
+        const cwd = resolve(options.cwd ?? process.cwd());
+        const exclude = this.chatStore ? (target: string) => this.chatStore!.excludesWorkspaceTarget(target) : undefined;
+        this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
+      }
+      const capabilities = [...(this.workspace ? ['live-origin'] : []), ...(this.chatStore ? ['external-chat-storage'] : [])];
+      if (capabilities.length) this.capabilities = capabilities;
+    }
   }
   get sessionIds(): readonly string[] { return [...this.workers.keys()]; }
   private getWorker(sessionId: string): SessionWorker {
     let worker = this.workers.get(sessionId);
     if (!worker) {
-      worker = new SessionWorker({ ...this.options, sessionId }, this.retiring.get(sessionId));
+      worker = new SessionWorker({ ...this.options, sessionId, chatStore: this.chatStore }, this.retiring.get(sessionId));
       this.workers.set(sessionId, worker);
     }
     return worker;
+  }
+  private async handleOriginRequest(command: OriginCommand, streamSignal: AbortSignal): Promise<void> {
+    const raw = command as unknown as Record<string, unknown>;
+    if (raw.protocolVersion !== 3 || typeof raw.requestId !== 'string' || !raw.requestId || raw.requestId.length > 128) return;
+    const requestId = raw.requestId;
+    let result: OriginResult | undefined;
+    if (raw.type === 'workspace.stat' || raw.type === 'workspace.read') {
+      const resultType = raw.type === 'workspace.stat' ? 'workspace.stat.result' : 'workspace.read.result';
+      if (typeof raw.path !== 'string') {
+        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'invalid_path' };
+      } else if (raw.type === 'workspace.read' && (typeof raw.uploadUrl !== 'string' || !raw.uploadUrl.trim()
+        || typeof raw.maxBytes !== 'number' || !Number.isSafeInteger(raw.maxBytes) || raw.maxBytes < 0)) {
+        result = { type: 'workspace.read.result', protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      } else if (!this.workspace) {
+        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      } else {
+        try { result = await this.workspace(command as WorkspaceRequest, streamSignal); }
+        catch { result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' }; }
+      }
+    } else if (isChatRequestType(raw.type)) {
+      const resultType = `${raw.type}.result` as `${ChatRequest['type']}.result`;
+      if (!this.chatStore) {
+        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      } else {
+        result = await this.chatStore.handle(raw, streamSignal);
+      }
+    } else {
+      return;
+    }
+    if (result && !streamSignal.aborted) {
+      await this.http.postOriginResult(result, streamSignal);
+    }
   }
   private retire(id: string, worker: SessionWorker): void {
     if (id === this.options.sessionId && worker.confirmedCursor !== undefined) {
@@ -43,6 +105,10 @@ export class BridgeSupervisor {
   private async run(): Promise<void> {
     const signal = this.controller.signal;
     const scope = this.options.sessionId;
+    if (this.chatStore) {
+      await this.chatStore.initialize();
+      if (signal.aborted) return;
+    }
     const idleMs = this.options.idleMs ?? 60_000;
     const sweep = setInterval(() => {
       const now = Date.now();
@@ -60,7 +126,7 @@ export class BridgeSupervisor {
               this.scopedCursor = Math.max(this.scopedCursor ?? 0, cursor);
               this.workers.get(scope)?.seedCursor(this.scopedCursor);
             }
-          })) {
+          }, this.capabilities)) {
             if (streamSignal.aborted) break;
             if (frame.type === 'supersede') {
               if (!frame.sessionId || frame.sessionId === scope) return;
@@ -68,6 +134,20 @@ export class BridgeSupervisor {
                 const worker = this.workers.get(frame.sessionId);
                 if (worker) this.retire(frame.sessionId, worker);
               }
+              continue;
+            }
+            if (frame.type === 'origin_request') {
+              if (scope) continue;
+              delay = this.options.reconnectMs ?? 1_000;
+              const task = this.handleOriginRequest(frame.command, streamSignal)
+                .catch(error => {
+                  if (!streamSignal.aborted) {
+                    try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge origin request failed')); }
+                    catch { /* Diagnostics must not reject background origin tasks. */ }
+                  }
+                })
+                .finally(() => { this.originTasks.delete(task); });
+              this.originTasks.add(task);
               continue;
             }
             if (!isBridgeSessionId(frame.sessionId) || (scope && frame.sessionId !== scope)) continue;
@@ -83,19 +163,22 @@ export class BridgeSupervisor {
           }
         } catch (error) {
           if (!streamSignal.aborted) this.options.onError?.(error instanceof Error ? error : new Error('Bridge stream failed'));
+        } finally {
+          attempt.abort();
         }
         if (signal.aborted) break;
         await sleep(delay, undefined, { signal }).catch(() => {});
         delay = Math.min(delay * 2, 15_000);
       }
     } finally {
+      this.controller.abort();
       clearInterval(sweep);
       for (const [id, worker] of this.workers) this.retire(id, worker);
-      await Promise.all(this.retiring.values());
+      await Promise.all([...this.retiring.values(), ...this.originTasks]);
     }
   }
   async close(): Promise<void> {
     this.controller.abort();
-    await this.running;
+    await this.running?.catch(() => {});
   }
 }

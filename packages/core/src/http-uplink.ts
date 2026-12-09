@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { normalizeServerUrl, BridgeHttpError } from './http.js';
-import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, ToolCall, ToolResult } from './types.js';
+import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
 export class BridgeHttp {
@@ -19,6 +19,15 @@ export class BridgeHttp {
   async json<T>(route: string, signal: AbortSignal, body?: object): Promise<T> {
     return responseJson<T>(await this.request(route, signal, body), route);
   }
+  async postOriginResult(result: OriginResult | Record<string, unknown>, signal?: AbortSignal): Promise<void> {
+    const deadline = signalWithTimeout(15_000, signal);
+    const response = await requestPostWithAuthRetry(this, 'origin-result', deadline, result);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new BridgeHttpError(response.status, '/api/bridge/origin-result');
+    }
+    await response.body?.cancel();
+  }
 }
 async function responseJson<T>(response: Response, route: string): Promise<T> {
   if (!response.ok) {
@@ -35,14 +44,18 @@ export async function callBridgeTool(http: BridgeHttp, sessionId: string, call: 
   return postWithAuthRetry(http, 'tool-call', deadline, body);
 }
 
-async function postWithAuthRetry<T>(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<T> {
+async function requestPostWithAuthRetry(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<Response> {
   let response = await http.request(route, signal, body);
   // Only retry a definite authentication rejection. An ambiguous failure can have side effects.
   if (response.status === 401) {
     await response.body?.cancel();
     response = await http.request(route, signal, body);
   }
-  return responseJson(response, route);
+  return response;
+}
+
+async function postWithAuthRetry<T>(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<T> {
+  return responseJson(await requestPostWithAuthRetry(http, route, signal, body), route);
 }
 
 export async function upsertBridgeCard(http: BridgeHttp, req: BridgeCardUpsertRequest, signal: AbortSignal) {
@@ -72,10 +85,11 @@ export async function* parseBridgeSse(stream: ReadableStream<Uint8Array>): Async
         const line = buffer.slice(0, end).replace(/\r$/, '');
         buffer = buffer.slice(end + 1);
         if (!line) {
-          if (data.length && ['dispatch', 'message', 'card_action', 'cancel', 'supersede'].includes(event)) {
+          if (data.length && ['dispatch', 'message', 'card_action', 'cancel', 'supersede', 'origin_request'].includes(event)) {
             const payload = JSON.parse(data.join('\n'));
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid Bridge frame');
-            yield { ...payload, type: event } as BridgeFrame;
+            if (event === 'origin_request') yield { type: 'origin_request', command: payload as OriginCommand };
+            else yield { ...payload, type: event } as BridgeFrame;
           }
           event = ''; data = []; size = 0;
         } else if (line.startsWith('event:')) event = line.slice(6).trim();
@@ -91,7 +105,7 @@ export const isEventSeq = (value: unknown): value is number => typeof value === 
 
 /** Reads exactly one connection; the supervisor owns reconnection and routing. */
 export async function* readBridgeStream(http: BridgeHttp, signal: AbortSignal, sessionId?: string,
-  onOpen?: (cursor: number | undefined) => void): AsyncGenerator<BridgeFrame> {
+  onOpen?: (cursor: number | undefined) => void, capabilities?: readonly string[]): AsyncGenerator<BridgeFrame> {
   const watchdog = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const reset = () => {
@@ -99,9 +113,14 @@ export async function* readBridgeStream(http: BridgeHttp, signal: AbortSignal, s
     timer = setTimeout(() => watchdog.abort(new Error('Bridge stream timed out')), 45_000);
   };
   reset();
+  const streamSignal = AbortSignal.any([signal, watchdog.signal]);
   try {
-    const route = sessionId ? `stream?sessionId=${encodeURIComponent(sessionId)}` : 'stream';
-    const response = await http.request(route, AbortSignal.any([signal, watchdog.signal]));
+    const route = sessionId
+      ? `stream?sessionId=${encodeURIComponent(sessionId)}`
+      : capabilities?.length
+        ? `stream?capabilities=${capabilities.map(encodeURIComponent).join(',')}`
+        : 'stream';
+    const response = await http.request(route, streamSignal);
     if (!response.ok || !response.body) {
       await response.body?.cancel();
       throw new BridgeHttpError(response.status, '/api/bridge/stream');
@@ -114,7 +133,7 @@ export async function* readBridgeStream(http: BridgeHttp, signal: AbortSignal, s
     onOpen?.(header === null ? undefined : Number(header));
     yield* parseBridgeSse(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) { reset(); controller.enqueue(chunk); },
-    })));
+    }), { signal: streamSignal }));
   } finally { clearTimeout(timer); watchdog.abort(); }
 }
 

@@ -1,6 +1,12 @@
+import { jsonObject, nonempty, unsigned } from './chat-patch.js';
+import type { ChatStore } from './chat-store.js';
+import { formatThreadMessage } from './format.js';
 import { HttpUplink, isEventSeq } from './http-uplink.js';
 import type { HttpUplinkOptions } from './http-uplink.js';
-import type { BridgeCardAction, BridgeContract, BridgeDeliveryFrame, BridgeDispatch } from './types.js';
+import type {
+  BridgeCardAction, BridgeContract, BridgeDelivery, BridgeDeliveryFrame, BridgeDispatch,
+  BridgeLocalPull, ChatMessage, ThreadAttachment, ThreadMessageItem,
+} from './types.js';
 
 export interface SessionAdapter {
   dispatch(command: BridgeDispatch, signal: AbortSignal): Promise<void>;
@@ -15,9 +21,56 @@ export interface SessionAdapterOptions {
   uplink: Pick<HttpUplink, 'emit' | 'waitForAck'>;
 }
 export interface SessionWorkerOptions extends HttpUplinkOptions {
+  chatStore?: ChatStore;
   createAdapter(options: SessionAdapterOptions, signal: AbortSignal): SessionAdapter | Promise<SessionAdapter>;
 }
 export const isBridgeSessionId = (id: unknown): id is string => typeof id === 'string' && /^[a-f\d]{24}$/i.test(id);
+
+const WAKEUP_LIMIT = 21; // Up to 20 prior messages and the trigger.
+
+function validLocalPull(pull: unknown, messageId: unknown): pull is BridgeLocalPull {
+  if (!jsonObject(pull) || !nonempty(pull.groupChatId) || typeof pull.reason !== 'string') return false;
+  if (pull.afterSeq !== undefined && !unsigned(pull.afterSeq)) return false;
+  if (pull.throughSeq !== undefined && !unsigned(pull.throughSeq)) return false;
+  if (pull.triggerOnly !== undefined && typeof pull.triggerOnly !== 'boolean') return false;
+  if (pull.extraContext !== undefined && typeof pull.extraContext !== 'string') return false;
+  if (messageId !== undefined && typeof messageId !== 'string') return false;
+  if (!jsonObject(pull.groupChat) || typeof pull.groupChat.title !== 'string' || typeof pull.groupChat.url !== 'string'
+    || !Array.isArray(pull.groupChat.members)
+    || !pull.groupChat.members.every(m => jsonObject(m) && typeof m.id === 'string' && typeof m.name === 'string'
+      && (m.kind === 'human' || m.kind === 'agent') && (m.orgName === undefined || typeof m.orgName === 'string'))) {
+    return false;
+  }
+  const hasWatermark = pull.throughSeq !== undefined;
+  const hasTriggerId = typeof messageId === 'string' && messageId.length > 0;
+  return hasWatermark || (pull.triggerOnly === true && hasTriggerId);
+}
+
+function storedAttachment(value: unknown): ThreadAttachment[] {
+  if (!jsonObject(value) || typeof value.name !== 'string') return [];
+  // Pull deliveries only use ChatStore files, including when a local download failed.
+  const { name, attachmentId, mimeType, size, transcript } = value;
+  return [{
+    name,
+    mimeType: typeof mimeType === 'string' ? mimeType : 'application/octet-stream',
+    size: unsigned(size) ? size : 0,
+    ...(typeof attachmentId === 'string' && { attachmentId }),
+    ...(typeof transcript === 'string' && { transcript }),
+  }];
+}
+
+function storedMessage(value: ChatMessage): ThreadMessageItem[] {
+  const { id, kind, authorId, authorName, replyToMessageId, content, createdAt, attachments, questions } = value;
+  if ((kind !== 'human' && kind !== 'agent' && kind !== 'system') || typeof authorName !== 'string'
+    || typeof content !== 'string' || typeof createdAt !== 'string') return [];
+  return [{
+    id, kind, authorName, content, createdAt,
+    ...(typeof authorId === 'string' && { authorId }),
+    ...(typeof replyToMessageId === 'string' && { replyToMessageId }),
+    ...(Array.isArray(attachments) && { attachments: attachments.flatMap(storedAttachment) }),
+    ...(Array.isArray(questions) && { questions: structuredClone(questions) }),
+  }];
+}
 
 export class SessionWorker {
   private readonly lifetime = new AbortController();
@@ -53,6 +106,61 @@ export class SessionWorker {
     signal.throwIfAborted();
     this.contract = contract;
     return contract;
+  }
+  private async hydrateDelivery(delivery: BridgeDelivery, signal: AbortSignal): Promise<BridgeDelivery> {
+    if (delivery.localPull === undefined) return delivery;
+    const store = this.options.chatStore;
+    if (!store) throw new Error('Cannot hydrate localPull delivery without an external ChatStore');
+    if (!validLocalPull(delivery.localPull, delivery.messageId)) throw new Error('Invalid Bridge localPull delivery');
+    const { localPull } = delivery;
+    let stored: ChatMessage[];
+    try {
+      stored = await store.wakeupMessages(localPull.groupChatId, {
+        afterSeq: localPull.afterSeq,
+        throughSeq: localPull.throughSeq,
+        triggerOnly: localPull.triggerOnly,
+        triggerMessageId: delivery.messageId || undefined,
+        limit: WAKEUP_LIMIT,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error('Could not read the local GroupChat wakeup slice', { cause: error });
+    }
+    signal.throwIfAborted();
+    const messages = stored.flatMap(storedMessage);
+    for (const message of messages) {
+      for (const attachment of message.attachments ?? []) {
+        signal.throwIfAborted();
+        if (!attachment.attachmentId) continue;
+        const localPath = await store.localAttachment(localPull.groupChatId, attachment.attachmentId, attachment.name, signal);
+        signal.throwIfAborted();
+        if (localPath) attachment.localPath = localPath;
+        else {
+          try { this.options.onError?.(new Error(`Chat attachment unavailable for wakeup: ${localPull.groupChatId}/${attachment.attachmentId}`)); }
+          catch { /* Diagnostics must not abort a degraded attachment wakeup. */ }
+        }
+      }
+    }
+    const trigger = delivery.messageId ? messages.find(message => message.id === delivery.messageId) : messages.at(-1);
+    const triggerMessageId = delivery.messageId || trigger?.id || '';
+    if (localPull.extraContext) {
+      messages.splice(trigger ? messages.indexOf(trigger) : 0, 0, {
+        id: `system:extra-context:${triggerMessageId}`, kind: 'system', authorName: 'Nia Teams', content: localPull.extraContext,
+        createdAt: trigger?.createdAt ?? messages[0]?.createdAt ?? new Date().toISOString(),
+      });
+    }
+    const formatted = formatThreadMessage({ reason: localPull.reason, groupChat: localPull.groupChat, messages }, { includeQuestions: true });
+    const text = [delivery.text, formatted].filter(Boolean).join('\n\n');
+    const { localPull: _removed, ...rest } = delivery;
+    return { ...rest, ...(triggerMessageId ? { messageId: triggerMessageId } : {}), text };
+  }
+  private async hydrateDeliveries(deliveries: readonly BridgeDelivery[], signal: AbortSignal): Promise<BridgeDelivery[]> {
+    const hydrated: BridgeDelivery[] = [];
+    for (const delivery of deliveries) {
+      signal.throwIfAborted();
+      hydrated.push(await this.hydrateDelivery(delivery, signal));
+    }
+    return hydrated;
   }
   private async prepare(signal: AbortSignal): Promise<void> {
     await this.ready;
@@ -96,6 +204,8 @@ export class SessionWorker {
     const signal = AbortSignal.any([lifetime, this.generation.signal]);
     const scheduled = Promise.all([this.dispatchTail, this.cancelTail]).then(async () => {
       await this.prepare(signal);
+      const deliveries = await this.hydrateDeliveries(frame.deliveries, signal);
+      signal.throwIfAborted();
       if (!this.adapter) {
         const contract = await this.loadContract(signal);
         const adapter = await this.options.createAdapter({ sessionId: this.options.sessionId, baseUrl: this.options.baseUrl,
@@ -103,7 +213,7 @@ export class SessionWorker {
         if (signal.aborted) { await adapter.close(); signal.throwIfAborted(); }
         this.adapter = adapter;
       }
-      await this.adapter.dispatch({ ...frame, type: 'dispatch' }, signal);
+      await this.adapter.dispatch({ ...frame, type: 'dispatch', deliveries }, signal);
     });
     this.dispatchTail = this.enqueue(scheduled, signal, onReplay);
   }

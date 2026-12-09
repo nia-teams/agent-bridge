@@ -41,15 +41,16 @@ In hosted mode a token issuer supplies and rotates the file. Runtime requests us
 
 ## SSE downlink
 
-`GET /api/bridge/stream` uses `Accept: text/event-stream`. Set `?sessionId=<id>` to receive only one session. Session IDs are 24 hexadecimal characters. In scoped mode an optional response header, `X-Bridge-Event-Seq`, carries the event cursor for that session. The client ignores this header in unscoped mode.
+`GET /api/bridge/stream` uses `Accept: text/event-stream`. Set `?sessionId=<id>` to receive only one session. Session IDs are 24 hexadecimal characters. In scoped mode an optional response header, `X-Bridge-Event-Seq`, carries the event cursor for that session, and no `capabilities` query parameter is sent. In unscoped mode the client ignores `X-Bridge-Event-Seq` and advertises supported capabilities via `?capabilities=<comma-separated>` (`live-origin` when read-only workspace serving is active; `external-chat-storage` when `--chat-store-dir` or `NIA_CHAT_STORE_DIR` is configured).
 
 SSE uses UTF-8, LF or CRLF line endings, and a blank line terminates each event. The `event:` field selects the frame type; `data:` lines join with LF into a JSON object. Unrecognized event types are ignored. The client reconnects after a 45-second interval without stream data or on stream interruption.
 
 | SSE event | JSON data |
 | --- | --- |
-| `dispatch`, `message` | `{ sessionId, turnId, deliveries: [{ id, text, messageId? }, …], eventSeq? }`. The worker presents both to the adapter as `dispatch`. |
+| `dispatch`, `message` | `{ sessionId, turnId, deliveries: [{ id, text, messageId?, localPull? }, …], eventSeq? }`. The worker hydrates any `localPull` delivery from the local `ChatStore` (appending local attachment paths) before presenting both to the adapter as `dispatch`. |
 | `card_action` | `{ sessionId, cardId, deliveryId, decision, clickedBy?, _meta?, eventSeq? }`. The worker calls the existing adapter’s optional `cardAction` callback and ACKs the frame, including stale card actions. |
 | `cancel` | `{ sessionId, deliveryId, eventSeq? }`. The worker aborts pending dispatch work, calls adapter cancellation if available and acknowledges `deliveryId`. |
+| `origin_request` | `OriginCommand` JSON payload (`protocolVersion: 3, requestId, type` for `workspace.stat`, `workspace.read`, `chat.list_messages`, `chat.get_message`, `chat.append_message`, `chat.update_message`, `chat.read_attachment`). Handled asynchronously on unscoped streams without blocking SSE consumption. |
 | `supersede` | `{ sessionId? }`. Without an ID, or with the current scoped ID, the supervisor stops. On an unscoped stream with an ID, it retires that session's worker. |
 
 Example:
@@ -85,6 +86,10 @@ A successful response is `{ "ok": true, "ackSeq": 5 }`. `ackSeq` is within the s
 ## HTTP tool calls
 
 `POST /api/bridge/tool-call` accepts `{ sessionId, turnId, toolCallId, name, arguments }`, where `arguments` is a JSON object. A tool call requires active work in the session: a root run or a running subagent. The response is `{ content, isError? }`, where `content` is a string or an array of content objects. The client uses a 120-second deadline and retries once after HTTP `401`, rereading the token from disk. It does not replay a call after an ambiguous failure.
+
+## Origin results and file streaming
+
+Non-streaming `origin_request` results and all `origin_request` failures are posted to `POST /api/bridge/origin-result` with the v3 `OriginResult` JSON body and Bearer authentication (retrying once on HTTP `401` after rereading the token file). Successful `workspace.read` and `chat.read_attachment` requests stream file bytes directly to the same-origin `uploadUrl` via `POST` with `Content-Type: application/octet-stream`, `X-Nia-File-Size`, and `X-Nia-File-Mtime` headers and do not post to `/api/bridge/origin-result`. The local chat store directory is always excluded from `live-origin` workspace reads and stats, and `--chat-store-dir` is forbidden in scoped `--session` mode.
 
 ## Stdio MCP
 

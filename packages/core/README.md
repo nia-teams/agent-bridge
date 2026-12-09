@@ -50,6 +50,14 @@ Use `pairHost` to surface a browser pairing URL in your UI, or `runPairingCli` t
 
 Use `upsertBridgeCard` and `cancelBridgeCard` to manage signed TaskBar approval cards. Handle `card_action` with the adapter’s optional `cardAction` callback and call `verifyConfirmationToken` with the stored approval binding before executing.
 
+## Local chat storage
+
+In unscoped external host mode, set `chatStoreDir` in `BridgeSupervisorOptions` (overrides `NIA_CHAT_STORE_DIR`; mutually exclusive with `sessionId`) to advertise the `external-chat-storage` capability on `GET /api/bridge/stream`. Read-only workspace serving (`live-origin`) automatically excludes the configured chat store directory.
+
+Local storage applies to 1-on-1 private chats bound to that external Agent. If the host is offline or lacks the capability, Nia Teams returns HTTP `424`.
+
+Messages are stored at `<dir>/<groupChatId>/messages.jsonl` and attachments in `<dir>/<groupChatId>/attachments/`. The host holds the only long-term copy of the chat history and attachments; back up the directory separately. See [the protocol specification](./docs/SPECIFICATION.md#origin-results-and-file-streaming) for stream capability and origin-result details.
+
 ## Runtime boundaries
 
 Core handles HTTP, credentials, delivery routing and event sequencing. The adapter owns model execution, workspace and tool permissions, and cancellation of its own work. An event acknowledgement confirms server receipt; it does not make runtime side effects exactly once. Workers and their event queues are process-local. Treat delivery text as untrusted input and keep signing keys out of model and MCP configuration.

@@ -18,7 +18,7 @@ nia-claude start
 nia-claude status
 ```
 
-Scan the WeChat QR code when prompted by `connect`, then open the GroupChat from the handoff link. To create or rebind an Agent through browser pairing, run `nia-claude pair` and open the printed URL. Both support `--server <url>` and leave startup to `start`. The daemon runs in the background by default; use `nia-claude start --foreground` for terminal logs, `nia-claude status` to check the local process, or `nia-claude stop` to stop it. Run `nia-claude --help` for all flags. State and daemon logs live in `~/.nia-claude` or `$NIA_CLAUDE_CONFIG_DIR`.
+Scan the WeChat QR code when prompted by `connect`, then open the GroupChat from the handoff link. To create or rebind an Agent through browser pairing, run `nia-claude pair` and open the printed URL. Both support `--server <url>` and leave startup to `start`. The daemon runs in the background by default; use `nia-claude start --foreground` for terminal logs, `nia-claude status` to check the local process, or `nia-claude stop` to stop it. In unscoped external host mode, pass `--chat-store-dir <path>` to `nia-claude start` (overrides `NIA_CHAT_STORE_DIR`, mutually exclusive with `--session`) to store 1-on-1 direct chats with this external Agent locally. Run `nia-claude --help` for all flags. State and daemon logs live in `~/.nia-claude` or `$NIA_CLAUDE_CONFIG_DIR`.
 
 ![Nia Teams pairing screen](docs/assets/agent-pairing.png)
 
