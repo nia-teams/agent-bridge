@@ -55,7 +55,7 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.5",
     "@nia-teams/mcp-sdk": "^0.1.0",
-    "ws": "^8.18.0",
+    "ws": "^8.23.1",
     "@nia-teams/agent-bridge-core": "^0.3.22"
   },
   "devDependencies": {
