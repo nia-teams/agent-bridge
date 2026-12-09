@@ -79,10 +79,32 @@ export function parseGenMetadata(data, idx) {
   };
 }
 
+export function parseTrajectoryMetadata(data) {
+  const meta = fields(data);
+  const rootId = text(meta, 6); // CortexTrajectoryMetadata.root_conversation_id
+  if (rootId !== undefined && !isCascadeId(rootId)) throw new Error('Invalid trajectory root conversation ID');
+  const spec = meta.get(8)?.at(-1);
+  if (!Buffer.isBuffer(spec)) return { rootId };
+  try {
+    const sub = fields(spec);
+    const str = k => {
+      const v = sub.get(k)?.at(-1);
+      return Buffer.isBuffer(v) ? v.toString('utf8') : undefined;
+    };
+    const typeName = str(1), role = str(2), prompt = str(3);
+    return {
+      rootId,
+      ...(typeName !== undefined && { typeName }),
+      ...(role !== undefined && { role }),
+      ...(prompt !== undefined && { prompt }),
+    };
+  } catch {
+    return { rootId };
+  }
+}
+
 export function parseRootConversation(data) {
-  const root = text(fields(data), 6); // CortexTrajectoryMetadata.root_conversation_id
-  if (root !== undefined && !isCascadeId(root)) throw new Error('Invalid trajectory root conversation ID');
-  return root;
+  return parseTrajectoryMetadata(data).rootId;
 }
 
 async function query(db, sql) {
@@ -91,9 +113,12 @@ async function query(db, sql) {
   });
   return stdout.trim();
 }
-export async function readRootConversation(db) {
+export async function readTrajectoryMetadata(db) {
   const value = await query(db, "SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main'");
-  return value ? parseRootConversation(Buffer.from(value, 'hex')) : undefined;
+  return value ? parseTrajectoryMetadata(Buffer.from(value, 'hex')) : undefined;
+}
+export async function readRootConversation(db) {
+  return (await readTrajectoryMetadata(db))?.rootId;
 }
 export async function readUsagePage(db, after) {
   if (!Number.isSafeInteger(after) || after < -1) throw new Error('Invalid gen_metadata idx cursor');

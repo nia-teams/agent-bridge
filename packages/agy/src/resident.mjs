@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wat
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { permissionOption } from './approval.mjs';
-import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readUsagePage, readUsageTail } from './gen-metadata.mjs';
+import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
 function remember(ids, id) {
   ids.add(id);
@@ -187,7 +187,7 @@ function terminateChild(child, signal = 'SIGTERM') {
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy, profile,
   stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
-  sqlite = { readConversationStates, readRootConversation, readUsagePage, readUsageTail }, logger = console }) {
+  sqlite = { readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
     throw new Error('Invalid AGY approval timeout');
   }
@@ -227,7 +227,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (rootReceipt) emit('tool_call_end', { turnId: sub.turnId, toolCallId: link.toolCallId });
   }
   function ensureChildLink(sub) {
-    if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true, task: clean(sub.prompt, 32_000) });
+    if (!sub.link) linkChild(sub, { toolCallId: sub.syntheticToolCallId, synthetic: true,
+      task: clean(sub.prompt, 32_000), title: clean(sub.role, 200) });
   }
   function endThinking(state, publish) {
     if (!state.thinking) return;
@@ -237,8 +238,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   function childLink(sub, toolCallId, info) {
     const entry = info.entries?.find(item => cascadeRefs(item).includes(sub.id)) ??
       (info.entries?.length === 1 ? info.entries[0] : info.input);
-    return { toolCallId, task: invocationPrompt(entry) ?? invocationPrompt(info.input),
-      title: invocationTitle(entry) ?? invocationTitle(info.input),
+    return { toolCallId, task: invocationPrompt(entry) ?? invocationPrompt(info.input) ?? clean(sub.prompt, 32_000),
+      title: invocationTitle(entry) ?? invocationTitle(info.input) ?? clean(sub.role, 200),
       mode: firstText(64, entry?.mode, entry?.Mode, info.input?.mode, info.input?.Mode,
         info.input?.taskMode, info.input?.TaskMode, info.input?.task_mode) };
   }
@@ -249,6 +250,29 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       const link = childLink(sub, toolCallId, info);
       link.synthetic = info.childId !== sub.id;
       linkChild(sub, link);
+    };
+    const invocationEntry = info => info.entries?.[0] ?? info.input;
+    const invocationTask = info => invocationPrompt(invocationEntry(info)) ?? invocationPrompt(info.input);
+    const invocationRole = info => {
+      const entry = invocationEntry(info);
+      return firstText(200, entry?.role, entry?.Role, info.input?.role, info.input?.Role)
+        ?? firstText(200, entry?.subagentName, entry?.SubagentName, entry?.subagent_name,
+          entry?.agentName, entry?.AgentName, entry?.agent_name, entry?.name, entry?.Name,
+          info.input?.subagentName, info.input?.SubagentName, info.input?.subagent_name,
+          info.input?.agentName, info.input?.AgentName, info.input?.agent_name, info.input?.name, info.input?.Name);
+    };
+    const invocationType = info => {
+      const entry = invocationEntry(info);
+      return firstText(200, entry?.typeName, entry?.TypeName, entry?.type_name, info.input?.typeName, info.input?.TypeName, info.input?.type_name);
+    };
+    const compatible = (sub, info) => {
+      const prompt = clean(sub.prompt, 32_000), task = invocationTask(info);
+      if (prompt && task && prompt !== task) return false;
+      const role = clean(sub.role, 200), candRole = invocationRole(info);
+      if (role && candRole && role !== candRole) return false;
+      const typeName = clean(sub.typeName, 200), candType = invocationType(info);
+      if (typeName && candType && typeName !== candType) return false;
+      return true;
     };
     // AGY invocation results can return one or more conversation IDs. Prefer
     // explicit identifiers; use the real ACP call ID for a one-to-one link.
@@ -261,20 +285,43 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     }
     const unmatched = pending.filter(sub => !sub.link);
     const candidates = [...invocations].filter(([, info]) => !info.childId && !info.refs.size && (info.entries?.length ?? 0) <= 1);
-    for (const sub of unmatched) {
-      const matches = candidates.filter(([, info]) => {
-        const entry = info.entries?.[0] ?? info.input;
-        const task = invocationPrompt(entry) ?? invocationPrompt(info.input);
-        return !info.childId && task && task === clean(sub.prompt, 32_000);
-      });
-      if (matches.length !== 1) continue;
+    const specificity = sub => (clean(sub.role, 200) ? 2 : 0) + (clean(sub.typeName, 200) ? 1 : 0);
+    const prioritized = unmatched.toSorted((a, b) => specificity(b) - specificity(a));
+    for (const sub of prioritized) {
+      if (sub.parentToolCallId) continue;
+      const prompt = clean(sub.prompt, 32_000);
+      if (!prompt) continue;
+      const role = clean(sub.role, 200);
+      const typeName = clean(sub.typeName, 200);
+      let matches = candidates.filter(([, info]) => !info.childId && invocationTask(info) === prompt && compatible(sub, info));
+      const live = matches.filter(([, info]) => info.status !== 'failed' && info.status !== 'cancelled');
+      if (live.length) matches = live;
+      if (matches.length > 1 && role) {
+        const byRole = matches.filter(([, info]) => invocationRole(info) === role);
+        if (byRole.length) matches = byRole;
+      }
+      if (matches.length > 1 && typeName) {
+        const byType = matches.filter(([, info]) => invocationType(info) === typeName);
+        if (byType.length) matches = byType;
+      }
+      if (matches.length > 1) {
+        const refRole = invocationRole(matches[0][1]), refType = invocationType(matches[0][1]);
+        const indistinguishable = matches.every(([, info]) => invocationRole(info) === refRole && invocationType(info) === refType);
+        const exact = refRole === role && refType === typeName;
+        const samePeers = prioritized.filter(other => !other.link && !other.parentToolCallId
+          && clean(other.prompt, 32_000) === prompt
+          && clean(other.role, 200) === role
+          && clean(other.typeName, 200) === typeName);
+        if (!indistinguishable || (!exact && samePeers.length !== matches.length)) continue;
+      }
+      if (!matches.length) continue;
       const [id, info] = matches[0];
       info.childId = sub.id;
       attach(sub, id, info);
     }
     const [only, ...other] = unmatched.filter(sub => !sub.link);
     const remaining = candidates.filter(([, info]) => !info.childId);
-    if (only && other.length === 0 && remaining.length === 1 && !only.parentToolCallId) {
+    if (only && other.length === 0 && remaining.length === 1 && !only.parentToolCallId && compatible(only, remaining[0][1])) {
       const [id, info] = remaining[0];
       info.childId = only.id;
       attach(only, id, info);
@@ -284,7 +331,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (typeof value === 'string') {
       try { return cascadeRefs(JSON.parse(value)); } catch {
         if (isCascadeId(value)) return [value];
-        return [...value.matchAll(/(?:conversation|cascade)\s+id:\s*`?([0-9a-f-]{36})/gi)].map(match => match[1]).filter(isCascadeId);
+        return [...value.matchAll(/\b(?:conversation|cascade)[\s_]*id["'`]?\s*:\s*["'`]?([0-9a-f-]{36})\b/gi)]
+          .map(match => match[1]).filter(isCascadeId);
       }
     }
     if (Array.isArray(value)) return value.flatMap(cascadeRefs);
@@ -297,13 +345,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   function applyUpdate(state, sid, turnId, update, sub) {
     // Keep huge binary ACP blocks out of HTTP and Mongo.
     if (Buffer.byteLength(JSON.stringify(update)) > 256 * 1024) {
-      const { sessionUpdate, toolCallId, title, kind, status, content, rawOutput } = update;
-      update = { sessionUpdate, toolCallId, title, kind, status,
+      const { sessionUpdate, toolCallId, name, title, kind, status, content, rawOutput } = update;
+      update = { sessionUpdate, toolCallId, name, title, kind, status,
         ...((content || rawOutput !== undefined) ? { rawOutput: '[AGY content exceeds recording limit]' } : {}),
       };
     }
     if (sub && update.sessionUpdate === 'user_message_chunk') {
-      if (update.content?.type === 'text' && typeof update.content.text === 'string') {
+      if (update.content?.type === 'text' && typeof update.content.text === 'string' && !sub.promptFromMeta) {
         sub.prompt = ((sub.prompt ?? '') + update.content.text).slice(0, 32_000);
         if (!sub.link) attachChildren();
       }
@@ -323,7 +371,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       return;
     }
     if (typeof toolCallId !== 'string' || !toolCallId) return;
-    if (!sub && (invoke.test(title ?? '') || invocations.has(toolCallId))) {
+    if (!sub && (invoke.test(title ?? '') || invoke.test(update.name ?? '') || invocations.has(toolCallId))) {
       const info = invocations.get(toolCallId) ?? { refs: new Set() };
       const input = parseToolInput(rawInput);
       if (input) {
@@ -556,20 +604,29 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         if (!name.endsWith('.db')) continue;
         const sid = name.slice(0, -3);
         if (!isCascadeId(sid) || sid === rootId || seen.has(sid) || children.has(sid)) continue;
-        let parent;
+        let meta;
         try {
           // A previous turn's children remain on disk after they age out of seen.
           // Do not assign their historical usage to the new turn. Children still
           // being tracked retain their original owner and are scanned below.
           const { birthtimeMs } = statSync(db(sid));
           if (birthtimeMs > 0 && birthtimeMs < discoverAfter) continue;
-          parent = await sqlite.readRootConversation(db(sid));
+          meta = sqlite.readTrajectoryMetadata
+            ? await sqlite.readTrajectoryMetadata(db(sid))
+            : { rootId: await sqlite.readRootConversation(db(sid)) };
         } catch { continue; }
         if (child !== scanningChild) return;
+        const parent = meta?.rootId;
         if (!parent) continue;
         if (parent !== rootId) { remember(seen, sid); continue; }
+        const prompt = clean(meta?.prompt, 32_000);
+        const role = clean(meta?.role, 200);
+        const typeName = clean(meta?.typeName, 200);
         const sub = { id: sid, rootId, turnId: owningTurn, groupChatId, idx: -1, status: 'running',
-          stream: newStream(), pending: [], syntheticToolCallId: `agy-child-${randomUUID()}` };
+          stream: newStream(), pending: [], syntheticToolCallId: `agy-child-${randomUUID()}`,
+          ...(prompt && { prompt, promptFromMeta: true }),
+          ...(role && { role }),
+          ...(typeName && { typeName }) };
         children.set(sid, sub);
         if (current && mainTurn === current) current.progressed = true;
         if (!mainId || !isActiveChild(child)) { sub.detached = true; continue; }

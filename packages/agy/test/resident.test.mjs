@@ -882,3 +882,429 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
     }
   });
 }
+
+for (const { name, ordering, calls, children: specs, identical } of [
+  {
+    name: 'distinct prompts (tool_call before scan)',
+    ordering: 'tool-before-scan',
+    calls: [
+      { id: 'invoke-1', rawInput: { TypeName: 'coder', Role: 'Auth Auditor', Prompt: 'Audit auth middleware' } },
+      { id: 'invoke-2', rawInput: { TypeName: 'coder', Role: 'DB Auditor', Prompt: 'Audit database indexes' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', expectedCall: 'invoke-1', meta: { typeName: 'coder', role: 'Auth Auditor', prompt: 'Audit auth middleware' }, text: 'Auth live chunk' },
+      { sid: '22222222-2222-4222-8222-222222222222', expectedCall: 'invoke-2', meta: { typeName: 'coder', role: 'DB Auditor', prompt: 'Audit database indexes' }, text: 'DB live chunk' },
+    ],
+  },
+  {
+    name: 'distinct prompts (scan before tool_call)',
+    ordering: 'scan-before-tool',
+    calls: [
+      { id: 'invoke-1', rawInput: { TypeName: 'coder', Role: 'Auth Auditor', Prompt: 'Audit auth middleware' } },
+      { id: 'invoke-2', rawInput: { TypeName: 'coder', Role: 'DB Auditor', Prompt: 'Audit database indexes' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', expectedCall: 'invoke-1', meta: { typeName: 'coder', role: 'Auth Auditor', prompt: 'Audit auth middleware' }, text: 'Auth live chunk' },
+      { sid: '22222222-2222-4222-8222-222222222222', expectedCall: 'invoke-2', meta: { typeName: 'coder', role: 'DB Auditor', prompt: 'Audit database indexes' }, text: 'DB live chunk' },
+    ],
+  },
+  {
+    name: 'distinct prompts (interleaved swapped arrival prevents cross-wiring)',
+    ordering: 'interleaved-swapped',
+    calls: [
+      { id: 'invoke-1', rawInput: { TypeName: 'coder', Role: 'Auth Auditor', Prompt: 'Audit auth middleware' } },
+      { id: 'invoke-2', rawInput: { TypeName: 'coder', Role: 'DB Auditor', Prompt: 'Audit database indexes' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', expectedCall: 'invoke-1', meta: { typeName: 'coder', role: 'Auth Auditor', prompt: 'Audit auth middleware' }, text: 'Auth live chunk' },
+      { sid: '22222222-2222-4222-8222-222222222222', expectedCall: 'invoke-2', meta: { typeName: 'coder', role: 'DB Auditor', prompt: 'Audit database indexes' }, text: 'DB live chunk' },
+    ],
+  },
+  {
+    name: 'same prompt disambiguated by distinct roles (tool_call before scan)',
+    ordering: 'tool-before-scan',
+    calls: [
+      { id: 'invoke-fe', rawInput: { TypeName: 'coder', Role: 'Frontend', Prompt: 'Inspect service health' } },
+      { id: 'invoke-be', rawInput: { TypeName: 'coder', Role: 'Backend', Prompt: 'Inspect service health' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', expectedCall: 'invoke-fe', meta: { typeName: 'coder', role: 'Frontend', prompt: 'Inspect service health' }, text: 'Frontend live' },
+      { sid: '22222222-2222-4222-8222-222222222222', expectedCall: 'invoke-be', meta: { typeName: 'coder', role: 'Backend', prompt: 'Inspect service health' }, text: 'Backend live' },
+    ],
+  },
+  {
+    name: 'same prompt disambiguated by distinct roles (scan before reversed tool_call)',
+    ordering: 'scan-before-reversed-tool',
+    calls: [
+      { id: 'invoke-fe', rawInput: { TypeName: 'coder', Role: 'Frontend', Prompt: 'Inspect service health' } },
+      { id: 'invoke-be', rawInput: { TypeName: 'coder', Role: 'Backend', Prompt: 'Inspect service health' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', expectedCall: 'invoke-fe', meta: { typeName: 'coder', role: 'Frontend', prompt: 'Inspect service health' }, text: 'Frontend live' },
+      { sid: '22222222-2222-4222-8222-222222222222', expectedCall: 'invoke-be', meta: { typeName: 'coder', role: 'Backend', prompt: 'Inspect service health' }, text: 'Backend live' },
+    ],
+  },
+  {
+    name: 'identical prompt, role, and typeName still link cleanly without synthetic IDs',
+    ordering: 'tool-before-scan',
+    identical: true,
+    calls: [
+      { id: 'invoke-a', rawInput: { TypeName: 'coder', Role: 'Worker', Prompt: 'Run smoke checks' } },
+      { id: 'invoke-b', rawInput: { TypeName: 'coder', Role: 'Worker', Prompt: 'Run smoke checks' } },
+    ],
+    children: [
+      { sid: '11111111-1111-4111-8111-111111111111', meta: { typeName: 'coder', role: 'Worker', prompt: 'Run smoke checks' }, text: 'Worker 1 live' },
+      { sid: '22222222-2222-4222-8222-222222222222', meta: { typeName: 'coder', role: 'Worker', prompt: 'Run smoke checks' }, text: 'Worker 2 live' },
+    ],
+  },
+]) {
+  test(`links parallel AGY 1.5.23 subagents live via SQLite trajectory metadata: ${name}`, { timeout: 8_000 }, async () => {
+    const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', sessionId = 'c'.repeat(24);
+    const dir = mkdtempSync(join(tmpdir(), 'agy-parallel-subagents-'));
+    const events = [], methods = [], states = new Map();
+    const metaByFile = new Map(specs.map(spec => [`${spec.sid}.db`, { rootId: root, ...spec.meta }]));
+    let acp;
+    const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+    const emitInvoke = call => {
+      // Exact AGY 1.5.23 invoke_subagent shape: no rawOutput, no content, no _meta.parentToolCallId.
+      update(root, {
+        sessionUpdate: 'tool_call', toolCallId: call.id, name: 'invoke_subagent', args: call.rawInput,
+        status: 'in_progress', kind: 'other', title: 'Run invoke_subagent', rawInput: call.rawInput,
+      });
+      update(root, {
+        sessionUpdate: 'tool_call_update', toolCallId: call.id, name: 'invoke_subagent', args: call.rawInput,
+        status: 'completed', kind: 'other', title: 'Run invoke_subagent', rawInput: call.rawInput,
+      });
+    };
+    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+      scanMs: 30,
+      uplink: { emit: (type, data) => events.push({ type, data }) },
+      sqlite: {
+        readUsageTail: async () => -1,
+        readUsagePage: async () => [],
+        readTrajectoryMetadata: async path => metaByFile.get(basename(path)),
+        readConversationStates: async () => states,
+      },
+      spawnAgy: () => {
+        acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          methods.push(rpc);
+          if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+        });
+        return acp;
+      },
+      logger: { warn() {}, info() {} },
+    });
+    try {
+      const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model',
+        deliveries: [{ id: 'one', text: 'Run parallel checks' }] });
+      await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+      const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+      update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Dispatching subagents' } });
+      await admitted;
+
+      const createDb = spec => writeFileSync(join(dir, 'conversations', `${spec.sid}.db`), '');
+      if (ordering === 'tool-before-scan') {
+        for (const call of calls) emitInvoke(call);
+        for (const spec of specs) createDb(spec);
+        await runner.scan();
+      } else if (ordering === 'scan-before-tool') {
+        for (const spec of specs) createDb(spec);
+        await runner.scan();
+        for (const call of calls) emitInvoke(call);
+      } else if (ordering === 'scan-before-reversed-tool') {
+        for (const spec of specs) createDb(spec);
+        await runner.scan();
+        for (const call of calls.toReversed()) emitInvoke(call);
+      } else if (ordering === 'interleaved-swapped') {
+        emitInvoke(calls[0]);
+        createDb(specs[1]);
+        await runner.scan();
+        assert.deepEqual(events.filter(e => e.data.subagentToolCallId), []);
+        emitInvoke(calls[1]);
+        createDb(specs[0]);
+        await runner.scan();
+      }
+
+      for (const spec of specs) {
+        await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === spec.sid));
+        update(spec.sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: spec.text } });
+      }
+
+      // Both children must emit turn_start + live text_delta BEFORE completing.
+      await waitFor(() => events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId).length === specs.length);
+      assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+      assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId));
+
+      if (identical) {
+        const starts = events.filter(e => e.type === 'turn_start' && e.data.subagentToolCallId);
+        assert.deepEqual(starts.map(e => e.data.subagentToolCallId).sort(), calls.map(c => c.id).sort());
+        const deltas = events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId);
+        assert.deepEqual(deltas.map(e => e.data.delta).sort(), specs.map(s => s.text).sort());
+      } else {
+        for (const spec of specs) {
+          const subEvents = events.filter(e => e.data.subagentToolCallId === spec.expectedCall);
+          assert.deepEqual(subEvents.map(e => e.type), ['turn_start', 'text_delta']);
+          assert.equal(subEvents[0].data.meta.task, spec.meta.prompt);
+          assert.equal(subEvents[0].data.meta.title, spec.meta.role);
+          assert.equal(subEvents[1].data.delta, spec.text);
+        }
+      }
+
+      for (const spec of specs) states.set(spec.sid, true);
+      send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+      await waitFor(() => events.some(e => e.type === 'idle'));
+      await waitFor(() => !runner.isActive());
+      assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+      assert.equal(events.filter(e => e.type === 'turn_end' && e.data.subagentToolCallId).length, specs.length);
+    } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test('extracts child conversation IDs from prose-prefixed JSON and key-value tool outputs', { timeout: 8_000 }, async () => {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub1 = '71ef8b52-1111-4111-8111-111111111111';
+  const sub2 = '82ef8b52-2222-4222-8222-222222222222';
+  const sessionId = 'd'.repeat(24);
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cascade-refs-'));
+  const events = [], methods = [], states = new Map();
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+    scanMs: 30,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readRootConversation: async () => root,
+      readConversationStates: async () => states,
+    },
+    spawnAgy: () => {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model',
+      deliveries: [{ id: 'one', text: 'Launch two subagents' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'call-json-prose', title: 'Run invoke_subagent' });
+    update(root, {
+      sessionUpdate: 'tool_call_update', toolCallId: 'call-json-prose', status: 'completed',
+      rawOutput: `Created the following subagent:\n{\n  "conversationId": "${sub1}"\n}`,
+    });
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'call-kv-prose', title: 'Run invoke_subagent' });
+    update(root, {
+      sessionUpdate: 'tool_call_update', toolCallId: 'call-kv-prose', status: 'completed',
+      content: [{ type: 'text', text: `Launched worker with "cascade_id": "${sub2}"` }],
+    });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub1}.db`), '');
+    writeFileSync(join(dir, 'conversations', `${sub2}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub1));
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub2));
+    update(sub1, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'From sub1' } });
+    update(sub2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'From sub2' } });
+    await waitFor(() => events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId).length === 2);
+
+    assert.equal(events.find(e => e.type === 'text_delta' && e.data.delta === 'From sub1')?.data.subagentToolCallId, 'call-json-prose');
+    assert.equal(events.find(e => e.type === 'text_delta' && e.data.delta === 'From sub2')?.data.subagentToolCallId, 'call-kv-prose');
+    assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    states.set(sub1, true);
+    states.set(sub2, true);
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => !runner.isActive());
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function withSubagentHarness(prefix, metaByFile, run) {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sessionId = 'e'.repeat(24);
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const events = [], methods = [], states = new Map();
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+    scanMs: 30,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => metaByFile.get(basename(path)),
+      readConversationStates: async () => states,
+    },
+    spawnAgy: () => {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model',
+      deliveries: [{ id: 'one', text: 'Run subagents' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } });
+    await admitted;
+    await run({ root, dir, events, methods, states, send, update, runner, prompt });
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('prefers live invoke_subagent over failed invocation on retry with identical inputs', { timeout: 8_000 }, async () => {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = '11111111-1111-4111-8111-111111111111';
+  const rawInput = { TypeName: 'coder', Role: 'Auditor', Prompt: 'Audit auth' };
+  const metaByFile = new Map([[`${sub}.db`, { rootId: root, typeName: 'coder', role: 'Auditor', prompt: 'Audit auth' }]]);
+  await withSubagentHarness('agy-retry-live-', metaByFile, async ({ dir, events, methods, states, send, update, runner, prompt }) => {
+    for (const [toolCallId, status] of [['invoke-failed', 'failed'], ['invoke-live', 'completed']]) {
+      update(root, { sessionUpdate: 'tool_call', toolCallId, name: 'invoke_subagent', status: 'in_progress', title: 'Run invoke_subagent', rawInput });
+      update(root, { sessionUpdate: 'tool_call_update', toolCallId, name: 'invoke_subagent', status, title: 'Run invoke_subagent', rawInput });
+    }
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First live chunk' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'First live chunk'));
+    // A subsequent scan must not kill the live child due to binding to the earlier failed invocation.
+    await runner.scan();
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second live chunk' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'Second live chunk'));
+
+    const liveEvents = events.filter(e => e.data.subagentToolCallId === 'invoke-live');
+    assert.deepEqual(liveEvents.map(e => e.type), ['turn_start', 'text_delta', 'text_delta']);
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId === 'invoke-failed'), []);
+    assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    states.set(sub, true);
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => !runner.isActive());
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-live')?.data.stopReason, 'end_turn');
+  });
+});
+
+test('matches explicit Role even when Title coexists on invoke_subagent', { timeout: 8_000 }, async () => {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub1 = '11111111-1111-4111-8111-111111111111';
+  const sub2 = '22222222-2222-4222-8222-222222222222';
+  const metaByFile = new Map([
+    [`${sub1}.db`, { rootId: root, typeName: 'coder', role: 'Security Auditor', prompt: 'Audit login flow' }],
+    [`${sub2}.db`, { rootId: root, typeName: 'coder', role: 'DB Auditor', prompt: 'Audit login flow' }],
+  ]);
+  await withSubagentHarness('agy-title-role-', metaByFile, async ({ dir, events, methods, states, send, update, runner, prompt }) => {
+    for (const [toolCallId, rawInput] of [
+      ['invoke-sec', { TypeName: 'coder', Title: 'Auth check', Role: 'Security Auditor', Prompt: 'Audit login flow' }],
+      ['invoke-db', { TypeName: 'coder', Title: 'DB check', Role: 'DB Auditor', Prompt: 'Audit login flow' }],
+    ]) {
+      update(root, { sessionUpdate: 'tool_call', toolCallId, name: 'invoke_subagent', status: 'in_progress', title: 'Run invoke_subagent', rawInput });
+      update(root, { sessionUpdate: 'tool_call_update', toolCallId, name: 'invoke_subagent', status: 'completed', title: 'Run invoke_subagent', rawInput });
+    }
+    writeFileSync(join(dir, 'conversations', `${sub1}.db`), '');
+    writeFileSync(join(dir, 'conversations', `${sub2}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub1));
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub2));
+    update(sub1, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Sec chunk' } });
+    update(sub2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DB chunk' } });
+    await waitFor(() => events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId).length === 2);
+
+    const secEvents = events.filter(e => e.data.subagentToolCallId === 'invoke-sec');
+    const dbEvents = events.filter(e => e.data.subagentToolCallId === 'invoke-db');
+    assert.deepEqual(secEvents.map(e => e.type), ['turn_start', 'text_delta']);
+    assert.equal(secEvents[0].data.meta.title, 'Auth check');
+    assert.equal(secEvents[1].data.delta, 'Sec chunk');
+    assert.deepEqual(dbEvents.map(e => e.type), ['turn_start', 'text_delta']);
+    assert.equal(dbEvents[0].data.meta.title, 'DB check');
+    assert.equal(dbEvents[1].data.delta, 'DB chunk');
+    assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    states.set(sub1, true);
+    states.set(sub2, true);
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => !runner.isActive());
+  });
+});
+
+test('does not corrupt meta.prompt when session/load replays user_message_chunk', { timeout: 8_000 }, async () => {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = '11111111-1111-4111-8111-111111111111';
+  const metaByFile = new Map([[`${sub}.db`, { rootId: root, typeName: 'coder', role: 'Auditor', prompt: 'Audit auth middleware' }]]);
+  await withSubagentHarness('agy-prompt-replay-', metaByFile, async ({ dir, events, methods, states, send, update, runner, prompt }) => {
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    // Replay user_message_chunk before the parent invoke_subagent arrives.
+    update(sub, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Audit auth middleware' } });
+
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', name: 'invoke_subagent', status: 'completed',
+      title: 'Run invoke_subagent', rawInput: { TypeName: 'coder', Role: 'Auditor', Prompt: 'Audit auth middleware' } });
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-2', name: 'invoke_subagent', status: 'completed',
+      title: 'Run invoke_subagent', rawInput: { TypeName: 'coder', Role: 'Other', Prompt: 'Other task' } });
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Replayed safely' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'Replayed safely'));
+
+    const subEvents = events.filter(e => e.data.subagentToolCallId === 'invoke-1');
+    assert.deepEqual(subEvents.map(e => e.type), ['turn_start', 'text_delta']);
+    assert.equal(subEvents[0].data.meta.task, 'Audit auth middleware');
+    assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    states.set(sub, true);
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => !runner.isActive());
+  });
+});
+
+test('ignores root_conversation_id and session_id UUIDs in prose tool outputs', { timeout: 8_000 }, async () => {
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub1 = '11111111-1111-4111-8111-111111111111';
+  const sub2 = '22222222-2222-4222-8222-222222222222';
+  const foreign = '99999999-9999-4999-8999-999999999999';
+  const metaByFile = new Map([
+    [`${sub1}.db`, { rootId: root, prompt: 'Task one' }],
+    [`${sub2}.db`, { rootId: root, prompt: 'Task two' }],
+  ]);
+  await withSubagentHarness('agy-cascade-refs-neg-', metaByFile, async ({ dir, events, methods, states, send, update, runner, prompt }) => {
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'call-root-prose', title: 'Run invoke_subagent', rawInput: { Prompt: 'Task one' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'call-root-prose', status: 'completed',
+      rawOutput: `Context trace: "root_conversation_id": "${foreign}"` });
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'call-session-prose', title: 'Run invoke_subagent', rawInput: { Prompt: 'Task two' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'call-session-prose', status: 'completed',
+      content: [{ type: 'text', text: `App log: "session_id": "${sub1}"` }] });
+
+    writeFileSync(join(dir, 'conversations', `${sub1}.db`), '');
+    writeFileSync(join(dir, 'conversations', `${sub2}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub1));
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub2));
+    update(sub1, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Sub1 ok' } });
+    update(sub2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Sub2 ok' } });
+    await waitFor(() => events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId).length === 2);
+
+    assert.equal(events.find(e => e.type === 'text_delta' && e.data.delta === 'Sub1 ok')?.data.subagentToolCallId, 'call-root-prose');
+    assert.equal(events.find(e => e.type === 'text_delta' && e.data.delta === 'Sub2 ok')?.data.subagentToolCallId, 'call-session-prose');
+    assert.ok(!events.some(e => e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    states.set(sub1, true);
+    states.set(sub2, true);
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => !runner.isActive());
+  });
+});
