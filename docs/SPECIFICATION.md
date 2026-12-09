@@ -1,6 +1,8 @@
 # Agent Bridge protocol map
 
-The [core specification](../packages/core/docs/SPECIFICATION.md) defines pairing, signing inputs, SSE frames, event acknowledgements and stdio MCP. The [Antigravity adapter specification](../packages/agy/docs/SPECIFICATION.md) defines the ACP integration.
+The [core specification](../packages/core/docs/SPECIFICATION.md) defines pairing, signing inputs, SSE frames, event acknowledgements and stdio MCP.
+
+Adapter specifications: [Antigravity (ACP)](../packages/agy/docs/SPECIFICATION.md), [Codex (app-server JSON-RPC)](../packages/codex/docs/SPECIFICATION.md), and [Claude Code (Claude Agent SDK)](../packages/claude-code/docs/SPECIFICATION.md).
 
 | Host request | Contract |
 | --- | --- |

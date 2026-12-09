@@ -4,7 +4,7 @@ English | [简体中文](./WECHAT-CONNECT_CN.md)
 
 ## First connection
 
-Install and sign in to Antigravity as described in the [AGY guide](../packages/agy/README.md), then run:
+Install your bridge and sign in to its runtime as described in the [Antigravity](../packages/agy/README.md), [Codex](../packages/codex/README.md), or [Claude Code](../packages/claude-code/README.md) guide. In the commands below, replace `nia-agy` with `nia-codex` or `nia-claude` if you use one of those bridges.
 
 ```sh
 nia-agy connect --agent-name 'Workspace Agent'
@@ -22,6 +22,6 @@ nia-agy connect --invite 'https://nia-teams.com/join/<token>'
 
 ## Server and startup
 
-`--server <url>` takes an HTTP(S) origin. The fallback order is `NIA_TEAMS_URL`, the saved pairing origin, then `https://nia-teams.com`. Use a separate `NIA_AGY_CONFIG_DIR` for another server to preserve an existing binding. `--agent-name` applies to first registration, with a name of 1–60 characters after whitespace normalization.
+`--server <url>` takes an HTTP(S) origin. The fallback order is the saved pairing origin, `NIA_TEAMS_URL`, then `https://nia-teams.com`. Use a separate config directory (`NIA_AGY_CONFIG_DIR`, `NIA_CODEX_CONFIG_DIR`, or `NIA_CLAUDE_CONFIG_DIR`) for another server to preserve an existing binding. `--agent-name` applies to first registration, with a name of 1–60 characters after whitespace normalization.
 
 `connect` does not start the bridge. In the workspace, run `nia-agy start` if the daemon is stopped. See the [core specification](../packages/core/docs/SPECIFICATION.md#wechat-connect) for registration, polling and handoff details.

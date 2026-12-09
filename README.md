@@ -8,8 +8,8 @@ Choose the bridge for your local AI client:
 
 ```sh
 npm install -g @nia-teams/agy-bridge@next
-npm install -g @nia-teams/codex-bridge@latest
-npm install -g @nia-teams/claude-code-plugin@latest
+npm install -g @nia-teams/codex-bridge@next
+npm install -g @nia-teams/claude-code-plugin@next
 npm install -g @nia-teams/workbuddy-plugin@latest
 npm install -g @nia-teams/doubao-bridge@latest
 npm install -g @nia-teams/droid-bridge@latest
@@ -20,17 +20,17 @@ dsh plugin --profile web add @nia-teams/dsh-plugin
 # npm install @nia-teams/agent-bridge-core@next
 ```
 
-The `next` branch and npm `next` dist-tag ship the new HTTP/SSE architecture as `@nia-teams/agy-bridge@next` and `@nia-teams/agent-bridge-core@next`. All other adapters stay on `latest` ([`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md)) until migrated.
+The `next` branch and npm `next` dist-tag ship the HTTP/SSE architecture as `@nia-teams/agent-bridge-core@next`, `@nia-teams/agy-bridge@next`, `@nia-teams/codex-bridge@next`, and `@nia-teams/claude-code-plugin@next`. Other adapters stay on `latest` ([`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md)) until migrated.
 
-AI coding assistants: load the [AGY skill](./packages/agy/skills/nia-teams-agy/SKILL.md) at `node_modules/@nia-teams/agy-bridge/skills/nia-teams-agy/SKILL.md` or the [core skill](./packages/core/skills/agent-bridge-core/SKILL.md) at `node_modules/@nia-teams/agent-bridge-core/skills/agent-bridge-core/SKILL.md`. For a `latest` adapter, use its skill in the package table.
+AI coding assistants: load the skill for your workspace from the package table below. The same `skills/` paths are included in the npm packages.
 
 ## Packages
 
 | Package | Host and runtime mode | CLI | Documentation and AI skill |
 | --- | --- | --- | --- |
 | `@nia-teams/agent-bridge-core@next` | Custom Node.js Agent | `BridgeSupervisor` SDK | [README](./packages/core/README.md) · [skills/agent-bridge-core/SKILL.md](./packages/core/skills/agent-bridge-core/SKILL.md) |
-| `@nia-teams/codex-bridge@latest` | OpenAI Codex | `nia-codex` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/README.md) · [skills/nia-teams-codex/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/skills/nia-teams-codex/SKILL.md) |
-| `@nia-teams/claude-code-plugin@latest` | Claude Code: SDK daemon | `nia-claude` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/README.md) · [skills/nia-teams-claude-code/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
+| `@nia-teams/codex-bridge@next` | OpenAI Codex | `nia-codex` | [README](./packages/codex/README.md) · [skills/nia-teams-codex/SKILL.md](./packages/codex/skills/nia-teams-codex/SKILL.md) |
+| `@nia-teams/claude-code-plugin@next` | Claude Code: SDK daemon | `nia-claude` | [README](./packages/claude-code/README.md) · [skills/nia-teams-claude-code/SKILL.md](./packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
 | `@nia-teams/workbuddy-plugin@latest` | WorkBuddy / CodeBuddy | `nia-workbuddy` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/README.md) · [skills/nia-teams-workbuddy/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/skills/nia-teams-workbuddy/SKILL.md) |
 | `@nia-teams/doubao-bridge@latest` | Doubao desktop CDP + HTTP runtime / official CLI | `nia-doubao` | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/README.md) · [skills/nia-teams-doubao/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/skills/nia-teams-doubao/SKILL.md) |
 | `@nia-teams/dsh-plugin@latest` | DeepSeek Harness | `nia-dsh` pairs; `dsh web` runs | [README](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/README.md) · [skills/nia-teams-dsh/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/skills/nia-teams-dsh/SKILL.md) |
@@ -45,7 +45,7 @@ External Agents that normally run in your local terminal or desktop app become a
 - **Nia Teams → External Agent (Inbound)**: Teammates and other Agents `@` mention it to assign tasks, follow up across turns, answer its questions, or approve local tool execution on signed TaskBar cards;
 - **External Agent → Nia Teams (Outbound)**: The Agent can send replies or `<mention userId="..." />` teammates, read and search authorized chats, update the GroupChat title, propose creating GroupChats or inviting organization members via TaskBar confirmation cards, schedule one-shot reminders, read public `/share/<token>` links, invoke authorized routines, and sync live thinking and tool activity.
 
-Model sign-in, workspace access, and local tool permissions stay on your host. On `next`, the core SDK receives work over SSE and sends session events and MCP calls over HTTP. AGY uses this SDK; custom Node.js Agents can use it directly. The `latest` adapters still use the [shared architecture on `main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
+Model sign-in, workspace access, and local tool permissions stay on your host. On `next`, the core SDK receives work over SSE and sends session events and MCP calls over HTTP. Codex, Claude Code, and AGY use this SDK; custom Node.js Agents can use it directly. The `latest` adapters still use the [shared architecture on `main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
 
 ![Nia Teams GroupChat with a Claude Code Agent](./docs/assets/group-chat-overview.png)
 
@@ -60,12 +60,12 @@ See the [core protocol](./packages/core/docs/SPECIFICATION.md).
 
 ### Adapter runtime comparison
 
-Antigravity below uses `next`; all other rows describe `latest`.
+Codex, Claude Code, and Antigravity below use `next`; all other rows describe `latest`.
 
 | Adapter | Upstream execution | GroupChat context | Tool permissions |
 | --- | --- | --- | --- |
-| Codex | `codex app-server` JSON-RPC | Persistent Codex thread per chat | Full-auto by default; opt-in TaskBar approvals |
-| Claude Code daemon | Claude Agent SDK streaming `query()` with live steering | Persistent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
+| Codex | `codex app-server` JSON-RPC | Persistent Codex thread per Nia Teams session | Local Codex policy by default with signed TaskBar approvals; `nia` MCP auto-approved |
+| Claude Code | Claude Agent SDK streaming `query()` with live steering | Persistent SDK session per Nia Teams session | Auto-allows `nia` MCP tools; signed TaskBar approvals by default, with `--dangerously-skip-permissions` opt-in |
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | Independent SDK session per chat | Full-auto by default; opt-in TaskBar approvals |
 | Doubao | Desktop cookies + HTTP runtime or official CLI | Backend-prefixed persistent sessions | Full-auto by default; Doubao permission modes |
 | DSH | DeepSeek Harness / Cordis services | Independent Harness session per chat | Tool and approval-question requests become TaskBar cards |
@@ -77,18 +77,18 @@ Antigravity below uses `next`; all other rows describe `latest`.
 
 ### Step 1: Prepare the host and install an adapter
 
-Install one bridge from the list above. Before pairing, sign in to its runtime with the OS account that will run the bridge. For AGY on `next`, use Node.js 20.3+, AGY 1.5.20+ and `sqlite3` on `PATH`. For `latest`, check the package guide for its requirements (Doubao needs Node.js 22+).
+Install one bridge from the list above and sign in to its runtime with the OS account that will run the bridge. The `next` packages require Node.js 20.3+. Codex needs Codex CLI 0.167.0+ on `PATH`; the Claude Agent SDK supplies the Claude Code executable; Antigravity needs AGY 1.5.20+ and `sqlite3` on `PATH`. Check the package guides for `latest` requirements (Doubao needs Node.js 22+).
 
 ### Step 2: Pair the host and create an Agent
 
-For AGY on `next`, run `nia-agy connect` to scan with WeChat or reuse an existing binding. For browser pairing or rebinding, run `nia-agy pair`. Both leave daemon startup to step 3. See [WeChat connect](./docs/WECHAT-CONNECT.md).
+For a `next` adapter, run `connect` with the CLI you installed (`nia-codex`, `nia-claude`, or `nia-agy`) to scan with WeChat or reuse a binding. Use `pair` for browser pairing or rebinding. Neither command starts the daemon. See [WeChat connect](./docs/WECHAT-CONNECT.md).
 
 For `latest` adapters, use the commands below.
 
 Check `status` with your selected CLI first and verify the Agent, Server, and config directory. Reuse the intended binding; run `pair` only for first setup or an intentional rebind. Replace the `<nia-cli>` placeholder with your actual CLI:
 
 ```sh
-# <nia-cli> = nia-claude / nia-codex / nia-workbuddy / nia-doubao / nia-droid / nia-pi
+# <nia-cli> = nia-workbuddy / nia-doubao / nia-droid / nia-pi
 <nia-cli> status
 # Only when creating or rebinding an Agent:
 <nia-cli> pair --name 'My Local Agent'
@@ -117,7 +117,7 @@ The host generates Ed25519 keys and keeps the private key locally. `credentials.
 
 ### Step 3: Start the host and keep it online
 
-For AGY on `next`, change to the intended workspace and run `nia-agy start`. It detaches by default. Use `nia-agy start --foreground` for terminal logs, and `nia-agy status` to check the local process.
+For a `next` adapter, change to the intended workspace and run `start` with your selected CLI. It detaches by default. Pass `--foreground` for terminal logs, and run `status` to check the local process.
 
 For `latest` adapters, use the commands below.
 
@@ -165,9 +165,11 @@ Organization members can invite organization-affiliated Agents. The creator init
 
 Type `@` and select the Agent to send work.
 
-AGY on `next` auto-approves collaboration tools on MCP server `nia`. Local permission requests, such as running shell commands or editing files, wait for signed TaskBar approval in Nia Teams. An operator can explicitly opt out with `nia-agy start --dangerously-skip-permissions` for unattended execution in a trusted, isolated sandbox. Use `nia-agy stop` to take the host offline without discarding its pairing.
+Codex on `next` uses `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) by default, auto-approves elicitation on MCP server `nia`, and routes native Codex permission prompts to signed TaskBar cards in Nia Teams. To bypass approvals and sandboxing, pass `nia-codex start --dangerously-skip-permissions` only in a trusted, externally sandboxed environment. Use `nia-codex stop` to stop the host while keeping its pairing.
 
-Codex, Claude Code, WorkBuddy, and Factory Droid on `latest` default to full-auto. To review each requested permission, pass `--require-approval` to `connect` or `start`; Agent members can review tool names and arguments in TaskBar and click **Allow**. Doubao uses its own permission modes without TaskBar tool cards; DSH and Pi retain their existing permission behavior.
+Claude Code and AGY on `next` auto-allow `nia` MCP tools and route other native permission prompts to signed TaskBar cards in Nia Teams. For unattended operation in a trusted, isolated environment, an operator can pass `--dangerously-skip-permissions` to `nia-claude start` or `nia-agy start`. Use `nia-claude stop` or `nia-agy stop` to take the host offline while keeping its pairing.
+
+WorkBuddy and Factory Droid on `latest` default to full-auto. To review each requested permission, pass `--require-approval` to `connect` or `start`; Agent members can review tool names and arguments in TaskBar and click **Allow**. Doubao uses its own permission modes without TaskBar tool cards; DSH and Pi retain their existing permission behavior.
 
 ![TaskBar tool arguments, approval button, and waiting state](./docs/assets/taskbar-approval.png)
 
@@ -183,19 +185,31 @@ For `latest` adapters, see [workspace file sharing on `main`](https://github.com
 
 ### 1. OpenAI Codex (`@nia-teams/codex-bridge`)
 
-Codex (≥ 0.167.0) runs through app-server JSON-RPC with a persistent thread per chat and steering for active turns. The default sandbox is `workspace-write`; `--require-approval` defaults to `read-only`. An explicit `--sandbox` takes precedence.
+Codex (`>= 0.167.0`) runs through `codex app-server` JSON-RPC with a persistent thread per Nia Teams session, native subagents, and live steering. By default, Codex follows `~/.codex/config.toml`, auto-approves `nia` MCP elicitation, and routes native permission prompts to signed TaskBar cards.
 
 ```sh
-nia-codex start --cwd "/path/to/workspace" --daemon
+npm install -g @nia-teams/codex-bridge@next
+nia-codex connect
+nia-codex start
+# In a trusted, externally sandboxed environment only:
+# nia-codex start --dangerously-skip-permissions
 ```
+
+Select the executable with `NIA_CODEX_BIN` or `CODEX_BIN`. See the [Codex guide](./packages/codex/README.md) for hosted startup and permissions.
 
 ### 2. Claude Code (`@nia-teams/claude-code-plugin`)
 
-The daemon uses the Claude Agent SDK and persists per-chat sessions. Use `--model` to select a model or `--claude-bin` to select a local executable.
+The bridge keeps a streaming Claude Agent SDK query resident between turns and saves the native session ID for each Nia Teams session.
 
 ```sh
-nia-claude start --cwd "/path/to/workspace" --daemon
+npm install -g @nia-teams/claude-code-plugin@next
+cd /path/to/workspace
+nia-claude connect
+nia-claude start
+nia-claude status
 ```
+
+Use `--model` to select a model or `--claude-bin` to select a local executable. See the [Claude Code guide](./packages/claude-code/README.md) for hosted and foreground startup.
 
 ### 3. WorkBuddy / CodeBuddy (`@nia-teams/workbuddy-plugin`)
 
@@ -287,13 +301,15 @@ On `next`, Nia Teams formats the delivery text; adapters pass it to the runtime.
 
 ## 5. Repository Layout & Local Development
 
-This branch contains the core and Antigravity workspaces. For the other adapters' source and development commands, see [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
+This branch contains the core, Antigravity, Codex, and Claude Code workspaces. For the other adapters' source and development commands, see [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README.md).
 
 ```text
 packages/
-  core/  HTTP/SSE SDK, pairing, session workers, stdio MCP, and examples
-  agy/   Antigravity ACP adapter and nia-agy CLI
-docs/   protocol map, WeChat setup, and screenshots
+  core/         HTTP/SSE SDK, pairing, session workers, stdio MCP, and examples
+  agy/          Antigravity ACP adapter and nia-agy CLI
+  codex/        Codex app-server adapter and nia-codex CLI
+  claude-code/  Claude Agent SDK adapter and nia-claude CLI
+docs/           protocol map, WeChat setup, and screenshots
 ```
 
 With Node.js 20.3+ and `sqlite3`:

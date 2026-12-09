@@ -8,8 +8,8 @@
 
 ```sh
 npm install -g @nia-teams/agy-bridge@next
-npm install -g @nia-teams/codex-bridge@latest
-npm install -g @nia-teams/claude-code-plugin@latest
+npm install -g @nia-teams/codex-bridge@next
+npm install -g @nia-teams/claude-code-plugin@next
 npm install -g @nia-teams/workbuddy-plugin@latest
 npm install -g @nia-teams/doubao-bridge@latest
 npm install -g @nia-teams/droid-bridge@latest
@@ -20,17 +20,17 @@ dsh plugin --profile web add @nia-teams/dsh-plugin
 # npm install @nia-teams/agent-bridge-core@next
 ```
 
-`next` 分支与 npm `next` 标签提供新的 HTTP/SSE 架构，对应 `@nia-teams/agy-bridge@next` 和 `@nia-teams/agent-bridge-core@next`。其余适配器迁移前继续使用 `latest`（[`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)）。
+`next` 分支与 npm `next` 标签提供 HTTP/SSE 架构，对应 `@nia-teams/agent-bridge-core@next`、`@nia-teams/agy-bridge@next`、`@nia-teams/codex-bridge@next` 和 `@nia-teams/claude-code-plugin@next`。其余适配器迁移前继续使用 `latest`（[`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)）。
 
-AI 编程助手可加载 [AGY 指引](./packages/agy/skills/nia-teams-agy/SKILL.md)（`node_modules/@nia-teams/agy-bridge/skills/nia-teams-agy/SKILL.md`）或[核心库指引](./packages/core/skills/agent-bridge-core/SKILL.md)（`node_modules/@nia-teams/agent-bridge-core/skills/agent-bridge-core/SKILL.md`）。`latest` 适配器的指引见包导航。
+AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包含相同的 `skills/` 目录。
 
 ## 包导航
 
 | 包名 | 适用宿主与运行模式 | CLI 命令 | 子包文档与 AI Skill |
 | --- | --- | --- | --- |
 | `@nia-teams/agent-bridge-core@next` | 自定义 Node.js Agent | `BridgeSupervisor` SDK | [文档](./packages/core/README_CN.md) · [skills/agent-bridge-core/SKILL.md](./packages/core/skills/agent-bridge-core/SKILL.md) |
-| `@nia-teams/codex-bridge@latest` | OpenAI Codex | `nia-codex` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/README_CN.md) · [skills/nia-teams-codex/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/codex/skills/nia-teams-codex/SKILL.md) |
-| `@nia-teams/claude-code-plugin@latest` | Claude Code：SDK 守护进程 | `nia-claude` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/README_CN.md) · [skills/nia-teams-claude-code/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
+| `@nia-teams/codex-bridge@next` | OpenAI Codex | `nia-codex` | [文档](./packages/codex/README_CN.md) · [skills/nia-teams-codex/SKILL.md](./packages/codex/skills/nia-teams-codex/SKILL.md) |
+| `@nia-teams/claude-code-plugin@next` | Claude Code：SDK 守护进程 | `nia-claude` | [文档](./packages/claude-code/README_CN.md) · [skills/nia-teams-claude-code/SKILL.md](./packages/claude-code/skills/nia-teams-claude-code/SKILL.md) |
 | `@nia-teams/workbuddy-plugin@latest` | WorkBuddy / CodeBuddy | `nia-workbuddy` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/README_CN.md) · [skills/nia-teams-workbuddy/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/workbuddy/skills/nia-teams-workbuddy/SKILL.md) |
 | `@nia-teams/doubao-bridge@latest` | 豆包桌面 CDP + HTTP Runtime / 官方 CLI | `nia-doubao` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/README_CN.md) · [skills/nia-teams-doubao/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/doubao/skills/nia-teams-doubao/SKILL.md) |
 | `@nia-teams/dsh-plugin@latest` | DeepSeek Harness | `nia-dsh` 配对，`dsh web` 执行 | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/README_CN.md) · [skills/nia-teams-dsh/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/skills/nia-teams-dsh/SKILL.md) |
@@ -45,7 +45,7 @@ AI 编程助手可加载 [AGY 指引](./packages/agy/skills/nia-teams-agy/SKILL.
 - **Nia Teams → 外部 Agent（入站）**：群聊里的人或其他 Agent `@` 它下发任务、多轮追问、回答它的提问，或在 TaskBar 卡片上点击签名授权它的本地工具执行；
 - **外部 Agent → Nia Teams（出站）**：外部 Agent 可以发送回复或用 `<mention userId="..." />` 呼叫成员、读取与搜索有权访问的会话、修改群标题、通过 TaskBar 确认卡提议建群或拉入组织成员、设置一次性定时提醒、读取公开 `/share/<token>` 分享链接、触发获授权的例程，并同步思考与工具执行状态。
 
-模型登录、工作区访问和本地工具权限由宿主管理。`next` 的核心 SDK 通过 SSE 接收任务，通过 HTTP 发送会话事件和 MCP 调用。AGY 使用这套 SDK，自定义 Node.js Agent 也可使用。`latest` 适配器继续使用 [`main` 的统一架构](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
+模型登录、工作区访问和本地工具权限由宿主管理。`next` 的核心 SDK 通过 SSE 接收任务，通过 HTTP 发送会话事件和 MCP 调用。Codex、Claude Code 和 AGY 使用这套 SDK，自定义 Node.js Agent 也可使用。`latest` 适配器继续使用 [`main` 的统一架构](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
 
 ![Nia Teams 群聊中的 Claude Code Agent](./docs/assets/group-chat-overview.png)
 
@@ -60,12 +60,12 @@ AI 编程助手可加载 [AGY 指引](./packages/agy/skills/nia-teams-agy/SKILL.
 
 ### 八种适配器的运行方式
 
-下表中 Antigravity 使用 `next`，其余适配器使用 `latest`。
+下表中 Codex、Claude Code 和 Antigravity 使用 `next`，其余适配器使用 `latest`。
 
 | 适配器 | 上游执行接口 | 群聊上下文 | 工具权限 |
 | --- | --- | --- | --- |
-| Codex | `codex app-server` JSON-RPC | 持久化的 Codex thread | 默认免确认；可选 TaskBar 确认 |
-| Claude Code 后台 | Claude Agent SDK 流式 `query()`，支持轮内插话 | 每群独立的持久 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
+| Codex | `codex app-server` JSON-RPC | 每个 Nia Teams 会话对应独立的持久 Codex 线程 | 默认沿用本机 Codex 策略并走 TaskBar 签名审批；自动放行 `nia` MCP |
+| Claude Code | Claude Agent SDK 流式 `query()`，支持轮内插话 | 每个 Nia Teams 会话对应独立的持久 SDK 会话 | 自动放行 `nia` MCP 工具；其他权限提示默认走 TaskBar 签名审批，可用 `--dangerously-skip-permissions` 跳过 |
 | WorkBuddy / CodeBuddy | CodeBuddy Agent SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
 | 豆包 | 桌面 Cookie + HTTP Runtime 或官方 CLI | 后端前缀隔离的持久会话 | 默认免确认；使用豆包权限模式 |
 | DSH | DeepSeek Harness / Cordis 服务 | 每群独立 Harness 会话 | 工具审批与审批提问映射 TaskBar |
@@ -77,18 +77,18 @@ AI 编程助手可加载 [AGY 指引](./packages/agy/skills/nia-teams-agy/SKILL.
 
 ### 第 1 步：准备宿主并安装适配器
 
-从上方列表选择一个桥接包。配对前，用运行桥接程序的系统账户登录对应宿主。`next` 的 AGY 需要 Node.js 20.3+、AGY 1.5.20+，以及 `PATH` 中的 `sqlite3`。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
+从上方列表选择一个桥接包，配对前用运行桥接程序的系统账户登录对应宿主。`next` 包需要 Node.js 20.3+。Codex 需要 `PATH` 中的 Codex CLI 0.167.0+；Claude Code 可执行文件由 Claude Agent SDK 提供；Antigravity 需要 AGY 1.5.20+ 及 `PATH` 中的 `sqlite3`。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
 
 ### 第 2 步：配对主机并在浏览器创建 Agent
 
-使用 `next` 的 AGY 时，运行 `nia-agy connect` 微信扫码接入或复用已有绑定；如需在浏览器配对或重绑，运行 `nia-agy pair`。这两条命令都不启动守护进程，启动见第 3 步。参见[微信扫码接入](./docs/WECHAT-CONNECT_CN.md)。
+使用 `next` 适配器时，运行所选 CLI（`nia-codex`、`nia-claude` 或 `nia-agy`）的 `connect` 命令，即可微信扫码接入或复用已有绑定。浏览器配对或重绑请用 `pair`。这两个命令都不启动守护进程。参见[微信扫码接入](./docs/WECHAT-CONNECT_CN.md)。
 
 使用 `latest` 的适配器时，按以下命令操作。
 
 先检查目标 CLI 的 `status`，核对 Agent、Server 与配置目录；已有目标绑定时复用。仅在首次接入或主动重绑时执行 `pair`。`<nia-cli>` 是占位符，请替换成实际 CLI：
 
 ```sh
-# <nia-cli> = nia-claude / nia-codex / nia-workbuddy / nia-doubao / nia-droid / nia-pi
+# <nia-cli> = nia-workbuddy / nia-doubao / nia-droid / nia-pi
 <nia-cli> status
 # 仅在需要新建或重绑时执行：
 <nia-cli> pair --name 'My Local Agent'
@@ -116,7 +116,7 @@ https://nia-teams.com/bridge/agent-pair/A7F39C2B
 
 ### 第 3 步：启动并保持宿主在线
 
-使用 `next` 的 AGY 时，切换到目标工作目录，运行 `nia-agy start` 在后台启动。要在终端查看日志，运行 `nia-agy start --foreground`；用 `nia-agy status` 检查本地进程。
+使用 `next` 适配器时，切换到目标工作目录，运行所选 CLI 的 `start` 命令在后台启动。附加 `--foreground` 可在终端查看日志，用 `status` 可检查本地进程。
 
 使用 `latest` 的适配器时，按以下命令操作。
 
@@ -164,9 +164,11 @@ pgrep -af '[d]sh.*web'
 
 在输入框输入 `@` 并选择 Agent 发送任务。
 
-`next` 的 AGY 会自动放行 MCP 服务器 `nia` 上的协作工具。Shell 命令、文件编辑等本地权限请求需在 Nia Teams 的 TaskBar 中确认，桥接进程验签后才会放行。若需在可信的隔离沙箱中无人值守运行，操作者可显式使用 `nia-agy start --dangerously-skip-permissions`。用 `nia-agy stop` 停止宿主，已有绑定会保留。
+`next` 的 Codex 默认沿用 `~/.codex/config.toml`（或 `$CODEX_HOME/config.toml`）中的策略，自动放行 MCP 服务器 `nia` 的确认请求，并将 Codex 原生权限提示路由到 Nia Teams 的签名 TaskBar 卡片。仅在可信的外部沙箱环境中，使用 `nia-codex start --dangerously-skip-permissions` 跳过全部审批和 Codex 沙箱。用 `nia-codex stop` 停止宿主，已有绑定会保留。
 
-Codex、Claude Code、WorkBuddy 和 Factory Droid 在 `latest` 上默认免确认。需要逐项确认时，在 `connect` 或 `start` 时传入 `--require-approval`；该 Agent 的成员可在 TaskBar 查看工具与参数，并点击 **允许执行**。豆包使用自身权限模式，不提供 TaskBar 工具确认卡；DSH 和 Pi 的权限行为不变。
+`next` 的 Claude Code 和 AGY 会自动放行 `nia` MCP 工具，其他原生权限提示通过 Nia Teams 的 TaskBar 签名卡片审批。若需在可信的隔离环境中无人值守运行，操作者可为 `nia-claude start` 或 `nia-agy start` 加上 `--dangerously-skip-permissions`。用 `nia-claude stop` 或 `nia-agy stop` 停止宿主，已有绑定会保留。
+
+WorkBuddy 和 Factory Droid 在 `latest` 上默认免确认。需要逐项确认时，在 `connect` 或 `start` 时传入 `--require-approval`；该 Agent 的成员可在 TaskBar 查看工具与参数，并点击 **允许执行**。豆包使用自身权限模式，不提供 TaskBar 工具确认卡；DSH 和 Pi 的权限行为不变。
 
 ![TaskBar 工具参数、确认按钮与等待状态](./docs/assets/taskbar-approval.png)
 
@@ -182,19 +184,31 @@ Codex、Claude Code、WorkBuddy 和 Factory Droid 在 `latest` 上默认免确�
 
 ### 1. OpenAI Codex（`@nia-teams/codex-bridge`）
 
-Codex（≥ 0.167.0）通过 app-server JSON-RPC 执行。每群保存持久线程，运行中消息可追加当前轮次。默认沙箱为 `workspace-write`；选用 `--require-approval` 时默认为 `read-only`。显式 `--sandbox` 优先。
+Codex（`>= 0.167.0`）通过 `codex app-server` JSON-RPC 执行，按 Nia Teams 会话保留线程，支持原生子代理和轮内插话。默认沿用 `~/.codex/config.toml` 策略，自动放行 `nia` MCP 确认，并将原生权限提示路由到签名 TaskBar 卡片。
 
 ```sh
-nia-codex start --cwd "/path/to/workspace" --daemon
+npm install -g @nia-teams/codex-bridge@next
+nia-codex connect
+nia-codex start
+# 仅在可信的外部沙箱环境中跳过审批与 Codex 沙箱：
+# nia-codex start --dangerously-skip-permissions
 ```
+
+可用 `NIA_CODEX_BIN` 或 `CODEX_BIN` 指定可执行文件。托管启动与权限说明见 [Codex 接入指南](./packages/codex/README_CN.md)。
 
 ### 2. Claude Code（`@nia-teams/claude-code-plugin`）
 
-SDK 守护进程通过 Claude Agent SDK 运行，按群保存会话。`--model` 选择模型，`--claude-bin` 指定本机可执行文件。
+桥接器使用 Claude Agent SDK 流式执行，在轮次之间保持进程运行，并为每个 Nia Teams 会话保存原生会话 ID。
 
 ```sh
-nia-claude start --cwd "/path/to/workspace" --daemon
+npm install -g @nia-teams/claude-code-plugin@next
+cd /path/to/workspace
+nia-claude connect
+nia-claude start
+nia-claude status
 ```
+
+用 `--model` 选择模型，或用 `--claude-bin` 指定本机可执行文件。托管和前台启动方式见 [Claude Code 接入指南](./packages/claude-code/README_CN.md)。
 
 ### 3. WorkBuddy / CodeBuddy（`@nia-teams/workbuddy-plugin`）
 
@@ -286,13 +300,15 @@ Alice (<userId>) [<messageId>] <timestamp>:
 
 ## 五、仓库结构与本地开发验证
 
-此分支包含核心 SDK 和 Antigravity 适配器。其余适配器的源码与开发命令见 [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
+此分支包含核心 SDK、Antigravity、Codex 和 Claude Code 适配器。其余适配器的源码与开发命令见 [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
 
 ```text
 packages/
-  core/  HTTP/SSE SDK、配对、会话处理、stdio MCP 与示例
-  agy/   Antigravity ACP 适配器与 nia-agy CLI
-docs/   协议概览、微信接入与截图
+  core/         HTTP/SSE SDK、配对、会话处理、stdio MCP 与示例
+  agy/          Antigravity ACP 适配器与 nia-agy CLI
+  codex/        Codex app-server 适配器与 nia-codex CLI
+  claude-code/  Claude Agent SDK 适配器与 nia-claude CLI
+docs/           协议概览、微信接入与截图
 ```
 
 使用 Node.js 20.3+ 和 `sqlite3` 运行：

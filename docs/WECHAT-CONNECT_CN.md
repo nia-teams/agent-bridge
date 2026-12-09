@@ -4,7 +4,7 @@
 
 ## 首次接入
 
-按 [AGY 指南](../packages/agy/README_CN.md)安装并登录 Antigravity，然后运行：
+参照 [Antigravity](../packages/agy/README_CN.md)、[Codex](../packages/codex/README_CN.md) 或 [Claude Code](../packages/claude-code/README_CN.md) 指南安装桥接器并登录对应宿主。如果使用 Codex 或 Claude Code，请将下方命令中的 `nia-agy` 换成 `nia-codex` 或 `nia-claude`。
 
 ```sh
 nia-agy connect --agent-name 'Workspace Agent'
@@ -22,6 +22,6 @@ nia-agy connect --invite 'https://nia-teams.com/join/<token>'
 
 ## 服务器与启动方式
 
-`--server <url>` 接受 HTTP(S) 源地址。未指定时，依次使用 `NIA_TEAMS_URL`、已保存的配对地址和 `https://nia-teams.com`。连接另一台服务器时，使用单独的 `NIA_AGY_CONFIG_DIR` 保留原绑定。`--agent-name` 用于首次注册，整理空白字符后的名称长度为 1–60 个字符。
+`--server <url>` 接受 HTTP(S) 源地址。未指定时，依次使用 已保存的配对地址、`NIA_TEAMS_URL`和 `https://nia-teams.com`。连接另一台服务器时，请用单独的配置目录保留原绑定（通过 `NIA_AGY_CONFIG_DIR`、`NIA_CODEX_CONFIG_DIR` 或 `NIA_CLAUDE_CONFIG_DIR` 指定）。`--agent-name` 用于首次注册，整理空白字符后的名称长度为 1–60 个字符。
 
 `connect` 不启动桥接进程。若进程尚未运行，请在工作目录中执行 `nia-agy start`。注册、轮询和交接见[核心协议](../packages/core/docs/SPECIFICATION.md#wechat-connect)。

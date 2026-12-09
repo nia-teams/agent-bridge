@@ -1,0 +1,32 @@
+{
+  "name": "@nia-teams/codex-bridge",
+  "version": "0.4.0-next.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "README_CN.md",
+    "docs",
+    "skills"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "nia-codex": "./bin/nia-codex.mjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "dependencies": {
+    "@nia-teams/agent-bridge-core": "0.4.0-next.3"
+  }
+}
