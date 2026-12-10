@@ -8,7 +8,7 @@ import test from 'node:test';
 import { createResidentRunner } from '../dist/resident.mjs';
 import { session, temp, waitFor } from '../../core/test/helpers.mjs';
 
-for (const scenario of ['between turns', 'auth expired', 'Mac refresh token', 'quota exhausted', 'one retry only']) test(`AGY OAuth: ${scenario}`, async t => {
+for (const scenario of ['between turns', 'auth expired', 'multiple rotations', 'Mac refresh token', 'quota exhausted', 'stops when no newer token', 'stops on retired token oscillation']) test(`AGY OAuth: ${scenario}`, async t => {
   const dir = await temp(t);
   const tokenFile = join(dir, 'antigravity-oauth-token');
   const mac = scenario === 'Mac refresh token';
@@ -32,8 +32,20 @@ for (const scenario of ['between turns', 'auth expired', 'Mac refresh token', 'q
         if (rpc.method !== 'session/prompt') { send({ id: rpc.id, result: { sessionId: cascadeId } }); return; }
         prompts.push(rpc);
         if (scenario === 'quota exhausted') { send({ id: rpc.id, error: { message: 'HTTP 429' } }); return; }
-        if ((scenario === 'auth expired' && prompts.length === 1) || scenario === 'one retry only' || (mac && prompts.length === 2)) {
+        if ((scenario === 'auth expired' && prompts.length === 1)
+          || (scenario === 'multiple rotations' && prompts.length <= 2)
+          || (mac && prompts.length === 2)) {
           rotate(`replacement-${prompts.length}`);
+          send({ id: rpc.id, error: { message: 'OAuth token expired' } });
+          return;
+        }
+        if (scenario === 'stops when no newer token') {
+          if (prompts.length === 1) rotate('replacement-1');
+          send({ id: rpc.id, error: { message: 'OAuth token expired' } });
+          return;
+        }
+        if (scenario === 'stops on retired token oscillation') {
+          rotate(prompts.length === 1 ? 'replacement-1' : 'first');
           send({ id: rpc.id, error: { message: 'OAuth token expired' } });
           return;
         }
@@ -50,12 +62,13 @@ for (const scenario of ['between turns', 'auth expired', 'Mac refresh token', 'q
       rotate('second');
       await dispatch(2);
     }
+    const stopsWithAuthError = mac || scenario === 'stops when no newer token' || scenario === 'stops on retired token oscillation';
     if (scenario === 'quota exhausted') assert.ok(events.some(event => event.errorCode === 'quota_exhausted'));
-    else if (mac || scenario === 'one retry only') assert.ok(events.some(event => event.errorCode === 'auth_invalid'));
+    else if (stopsWithAuthError) assert.ok(events.some(event => event.errorCode === 'auth_invalid'));
     else assert.ok(events.some(event => event.type === 'ack'));
-    const didRotate = !mac && scenario !== 'quota exhausted';
-    assert.equal(children, didRotate ? 2 : 1);
-    assert.equal(methods.filter(method => method === 'session/resume').length, didRotate ? 1 : 0);
-    assert.equal(prompts.length, scenario === 'quota exhausted' ? 1 : 2);
+    const expectedChildren = scenario === 'multiple rotations' ? 3 : (!mac && scenario !== 'quota exhausted' ? 2 : 1);
+    assert.equal(children, expectedChildren);
+    assert.equal(methods.filter(method => method === 'session/resume').length, expectedChildren - 1);
+    assert.equal(prompts.length, scenario === 'quota exhausted' ? 1 : scenario === 'multiple rotations' ? 3 : 2);
   } finally { await runner.close(); }
 });

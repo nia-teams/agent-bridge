@@ -441,7 +441,7 @@ for (const [termination, expected] of [
     const dir = mkdtempSync(join(tmpdir(), 'agy-abort-'));
     const tokenPath = join(dir, 'antigravity-oauth-token');
     if (termination === 'ACP-exit') writeFileSync(tokenPath, JSON.stringify({
-      token: { access_token: 'managed', expiry: new Date(Date.now() + 600_000).toISOString() },
+      token: { access_token: 'managed', expiry: new Date(Date.now() + 1_200_000).toISOString() },
     }));
     const methods = [], events = [];
     const idle = new Map(), usageScans = new Map();
@@ -597,11 +597,11 @@ const productionExpiryWarning = '\n⚠ agent executor error: generating and exec
 const rpcAuthFailure = { error: { code: -32603, message: 'Internal error', data: { details: expiredMessage } } };
 const errorProse = '⚠ 注意：error: foo\r\nerror: something\r\n⚠ error: something';
 const isContinuation = text => /^\[System\].*resumed history.*continue unfinished work/.test(text);
-for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFailure, warning, visibleText = '',
+for (const { name, expiryMs = 1_200_000, steer, preDispatch, response = rpcAuthFailure, warning, visibleText = '',
   zeroProgress, staleUpdates, backgroundChild, exit, missingCredential, cancel, failAfterRecovery, cancelOnResume, cancelOnStop, resumeError, loseTokenOnStop, earlierFailure, rotate = true } of [
   { name: 'zero-progress auth failure replays the original prompt', zeroProgress: true },
   { name: 'retiring and exited ACP text and tool updates cannot advance or admit a replacement prompt', zeroProgress: true, staleUpdates: true },
-  { name: 'mid-turn auth failure continues once across subsequent steers', failAfterRecovery: 'steer' },
+  { name: 'mid-turn auth failure stops on subsequent steer without a newer unseen token', failAfterRecovery: 'steer' },
   { name: 'process exit continues with the same valid token and stops after another exit', exit: true, failAfterRecovery: 'exit' },
   { name: 'process exit without credentials fails without replay', exit: true, missingCredential: true, zeroProgress: true, rotate: false },
   { name: 'user cancellation prevents continuation after process exit', exit: true, cancel: 'command', rotate: false },
@@ -795,7 +795,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
             update(processes[1], { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Resumed work' } });
             later = deliver('later');
             await waitFor(() => prompts().length === originalCount + 2);
-            writeToken('newest-token', Date.now() + 3_600_000);
+            writeToken('old-token', Date.now() + 3_600_000);
             send(processes[1], { id: prompts().at(-1).id, ...rpcAuthFailure });
             const resumed = prompts().at(-2);
             send(resumed.acp, { id: resumed.id, result: { stopReason: 'end_turn' } });
@@ -2211,4 +2211,375 @@ test('preserves higher-priority promptWarning across separate session/update chu
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+async function withTokenRotationHarness(prefix, initialToken, initialTtlMs, run, options = {}) {
+  const sessionId = '4'.repeat(24), cascadeId = '66666666-6666-4666-8666-666666666666';
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const tokenPath = join(dir, 'antigravity-oauth-token');
+  const writeToken = (accessToken, ttlMs = 20 * 60_000) => writeFileSync(tokenPath, JSON.stringify({
+    auth_method: 'consumer',
+    token: { access_token: accessToken, token_type: 'Bearer', expiry: new Date(Date.now() + ttlMs).toISOString() },
+  }));
+  writeToken(initialToken, initialTtlMs);
+  const events = [], calls = [], processes = [], tokensAtSpawn = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const updateText = (acp, text) => send(acp, {
+    method: 'session/update',
+    params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+  });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
+    uplink: { emit: (type, data) => events.push({ type, data }) },
+    sqlite: { readConversationStates: async () => new Map(), readUsageTail: async () => -1, readUsagePage: async () => [] },
+    spawnAgy() {
+      tokensAtSpawn.push(JSON.parse(readFileSync(tokenPath, 'utf8')).token.access_token);
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(),
+        kill() {
+          options.onKill?.({ acp, processes, writeToken });
+          queueMicrotask(() => acp.emit('exit', 0, 'SIGTERM'));
+        },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn() {}, info() {} },
+  });
+  const prompts = () => calls.filter(rpc => rpc.method === 'session/prompt');
+  const resumes = () => calls.filter(rpc => rpc.method === 'session/resume');
+  const promptText = rpc => rpc.params.prompt[0].text;
+  const deliver = (id, text = id, turnId = 'turn-1') => runner.accept({
+    type: 'dispatch', sessionId, turnId, model: 'agy-model', deliveries: [{ id, text }],
+  });
+  try {
+    await run({ cascadeId, writeToken, events, calls, processes, tokensAtSpawn, send, updateText, runner, prompts, resumes, promptText, deliver });
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const mode of ['progressed', 'zero-progress', 'oscillation']) {
+  test(`handles multi-rotation OAuth recovery within a single long prompt: ${mode}`, { timeout: 8_000 }, async () => {
+    await withTokenRotationHarness('agy-multi-rotate-', 'token-1', 20 * 60_000, async ({
+      cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, promptText, deliver,
+    }) => {
+      const first = deliver('d1', 'long task');
+      await waitFor(() => prompts().length === 1);
+      if (mode !== 'zero-progress') {
+        updateText(processes[0], 'Step 1');
+        await first;
+      }
+
+      // First token expires; disk receives token-2.
+      writeToken('token-2');
+      send(processes[0], { id: prompts()[0].id, ...rpcAuthFailure });
+      await waitFor(() => prompts().length === 2);
+      assert.equal(prompts()[1].acp, processes[1]);
+      if (mode === 'zero-progress') assert.equal(promptText(prompts()[1]), 'long task');
+      else assert.ok(isContinuation(promptText(prompts()[1])));
+
+      // Second token expires; disk receives token-3 (or oscillates back to token-1).
+      writeToken(mode === 'oscillation' ? 'token-1' : 'token-3');
+      send(processes[1], { id: prompts()[1].id, ...rpcAuthFailure });
+
+      if (mode === 'oscillation') {
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 2);
+        assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+        const errors = events.filter(e => e.type === 'error');
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].data.errorCode, 'auth_invalid');
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+        return;
+      }
+
+      await waitFor(() => prompts().length === 3);
+      assert.equal(prompts()[2].acp, processes[2]);
+      if (mode === 'zero-progress') assert.equal(promptText(prompts()[2]), 'long task');
+      else assert.ok(isContinuation(promptText(prompts()[2])));
+
+      updateText(processes[2], 'Final output');
+      send(processes[2], { id: prompts()[2].id, result: { stopReason: 'end_turn' } });
+      await first;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+
+      assert.equal(processes.length, 3);
+      assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2', 'token-3']);
+      assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId, cascadeId]);
+      assert.equal(prompts().filter(rpc => isContinuation(promptText(rpc))).length, mode === 'zero-progress' ? 0 : 2);
+      assert.equal(events.filter(e => e.type === 'error').length, 0);
+      assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['end_turn']);
+      assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.data.deliveryId), ['d1']);
+    });
+  });
+}
+
+for (const steerCase of ['fresh-token', 'retired-token', 'same-token']) {
+  test(`handles subsequent same-turn steer after prior OAuth rotation: ${steerCase}`, { timeout: 8_000 }, async () => {
+    await withTokenRotationHarness('agy-steer-multi-rotate-', 'token-1', 20 * 60_000, async ({
+      cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, promptText, deliver,
+    }) => {
+      const first = deliver('first');
+      await waitFor(() => prompts().length === 1);
+      updateText(processes[0], 'Initial progress');
+      await first;
+
+      // First rotation: token-1 -> token-2.
+      writeToken('token-2');
+      send(processes[0], { id: prompts()[0].id, ...rpcAuthFailure });
+      await waitFor(() => prompts().length === 2);
+      updateText(processes[1], 'Resumed work');
+
+      // Subsequent steer on the same turn hits auth failure.
+      const later = deliver('later');
+      await waitFor(() => prompts().length === 3);
+      if (steerCase === 'fresh-token') writeToken('token-3');
+      else if (steerCase === 'retired-token') writeToken('token-1');
+      send(processes[1], { id: prompts()[2].id, ...rpcAuthFailure });
+
+      if (steerCase === 'fresh-token') {
+        await waitFor(() => prompts().length === 4);
+        assert.equal(prompts()[3].acp, processes[2]);
+        assert.ok(isContinuation(promptText(prompts()[3])));
+        assert.ok(promptText(prompts()[3]).split('\n').includes('later'));
+        updateText(processes[2], 'Steer completed');
+        send(processes[2], { id: prompts()[3].id, result: { stopReason: 'end_turn' } });
+        await later;
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 3);
+        assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2', 'token-3']);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId, cascadeId]);
+        assert.equal(events.filter(e => e.type === 'error').length, 0);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['end_turn']);
+        assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.data.deliveryId), ['first', 'later']);
+        return;
+      }
+
+      // Retired or unchanged disk token must stop immediately and settle later cleanly.
+      send(processes[1], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+      await later;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+      assert.equal(processes.length, 2);
+      assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+      assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+      const errors = events.filter(e => e.type === 'error');
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].data.errorCode, 'auth_invalid');
+      assert.deepEqual(errors[0].data.deliveryIds, ['later']);
+      assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+    });
+  });
+}
+
+for (const crashCase of ['second-exit-even-with-new-token', 'exit-after-auth-rotation', 'exit-then-auth-rotation-then-second-exit', 'exit-after-pre-dispatch-rotation']) {
+  test(`enforces single process-exit recovery quota independently of OAuth rotation: ${crashCase}`, { timeout: 8_000 }, async () => {
+    const initialTtlMs = crashCase === 'exit-after-pre-dispatch-rotation' ? 8 * 60_000 : 20 * 60_000;
+    await withTokenRotationHarness('agy-exit-quota-', 'token-1', initialTtlMs, async ({
+      cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, promptText, deliver,
+    }) => {
+      const first = deliver('first');
+      await waitFor(() => prompts().length === 1);
+      updateText(processes[0], 'Started');
+      await first;
+
+      if (crashCase === 'second-exit-even-with-new-token') {
+        processes[0].emit('exit', 1);
+        await waitFor(() => prompts().length === 2);
+        writeToken('token-2');
+        processes[1].emit('exit', 1);
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 2);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+        const errors = events.filter(e => e.type === 'error');
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].data.errorCode, undefined);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+        return;
+      }
+
+      if (crashCase === 'exit-after-auth-rotation') {
+        writeToken('token-2');
+        send(processes[0], { id: prompts()[0].id, ...rpcAuthFailure });
+        await waitFor(() => prompts().length === 2);
+        assert.equal(prompts()[1].acp, processes[1]);
+
+        // Process crash after auth rotation still has its 1 exit recovery quota.
+        processes[1].emit('exit', 1);
+        await waitFor(() => prompts().length === 3);
+        assert.equal(prompts()[2].acp, processes[2]);
+        assert.ok(isContinuation(promptText(prompts()[2])));
+
+        // Second process crash must stop immediately.
+        processes[2].emit('exit', 1);
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 3);
+        assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2', 'token-2']);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId, cascadeId]);
+        const errors = events.filter(e => e.type === 'error');
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].data.errorCode, undefined);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+        return;
+      }
+
+      if (crashCase === 'exit-then-auth-rotation-then-second-exit') {
+        // First process exit consumes the single exit recovery quota.
+        processes[0].emit('exit', 1);
+        await waitFor(() => prompts().length === 2);
+        assert.equal(prompts()[1].acp, processes[1]);
+        assert.ok(isContinuation(promptText(prompts()[1])));
+
+        // Subsequent auth_invalid rotates to a fresh token cleanly.
+        writeToken('token-2');
+        send(processes[1], { id: prompts()[1].id, ...rpcAuthFailure });
+        await waitFor(() => prompts().length === 3);
+        assert.equal(prompts()[2].acp, processes[2]);
+        assert.ok(isContinuation(promptText(prompts()[2])));
+
+        // Second process exit must settle with undefined errorCode (never polluted as auth_invalid).
+        processes[2].emit('exit', 1);
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 3);
+        assert.deepEqual(tokensAtSpawn, ['token-1', 'token-1', 'token-2']);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId, cascadeId]);
+        const errors = events.filter(e => e.type === 'error');
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].data.errorCode, undefined);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+        return;
+      }
+
+      // Pre-dispatch rotation on near-expiry steer does not consume exit recovery quota.
+      writeToken('token-2');
+      const second = deliver('second');
+      await waitFor(() => prompts().length === 2);
+      assert.equal(prompts()[1].acp, processes[1]);
+      assert.ok(isContinuation(promptText(prompts()[1])));
+      assert.ok(promptText(prompts()[1]).split('\n').includes('second'));
+      updateText(processes[1], 'Steer admitted');
+      await second;
+
+      // Subsequent process crash still recovers once and completes.
+      processes[1].emit('exit', 1);
+      await waitFor(() => prompts().length === 3);
+      assert.equal(prompts()[2].acp, processes[2]);
+      assert.ok(isContinuation(promptText(prompts()[2])));
+      send(processes[2], { id: prompts()[2].id, result: { stopReason: 'end_turn' } });
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+      assert.equal(processes.length, 3);
+      assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2', 'token-2']);
+      assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId, cascadeId]);
+      assert.equal(events.filter(e => e.type === 'error').length, 0);
+      assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['end_turn']);
+    });
+  });
+}
+
+for (const boundary of [
+  { name: '8m in-flight token with 8m replacement disk token triggers pre-dispatch rotation', kind: 'steer', initialTtlMs: 8 * 60_000, diskTtlMs: 8 * 60_000, expectRotate: true },
+  { name: '8m in-flight token rejects 4m replacement disk token', kind: 'steer', initialTtlMs: 8 * 60_000, diskTtlMs: 4 * 60_000, expectRotate: false },
+  { name: '12m in-flight token with 20m replacement disk token does not preemptively rotate', kind: 'steer', initialTtlMs: 12 * 60_000, diskTtlMs: 20 * 60_000, expectRotate: false },
+  { name: 'auth failure accepts 8m replacement disk token', kind: 'auth-fail', initialTtlMs: 20 * 60_000, diskTtlMs: 8 * 60_000, expectRotate: true },
+  { name: 'auth failure rejects 4m replacement disk token', kind: 'auth-fail', initialTtlMs: 20 * 60_000, diskTtlMs: 4 * 60_000, expectRotate: false },
+]) {
+  test(`token expiry window boundary: ${boundary.name}`, { timeout: 8_000 }, async () => {
+    await withTokenRotationHarness('agy-ttl-boundary-', 'token-1', boundary.initialTtlMs, async ({
+      cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, promptText, deliver,
+    }) => {
+      const first = deliver('first');
+      await waitFor(() => prompts().length === 1);
+      updateText(processes[0], 'Working');
+      await first;
+
+      writeToken('token-2', boundary.diskTtlMs);
+
+      if (boundary.kind === 'steer') {
+        const second = deliver('second');
+        await waitFor(() => prompts().length === 2);
+        if (boundary.expectRotate) {
+          assert.equal(processes.length, 2);
+          assert.equal(prompts()[1].acp, processes[1]);
+          assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+          assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+          assert.ok(isContinuation(promptText(prompts()[1])));
+          assert.ok(promptText(prompts()[1]).split('\n').includes('second'));
+          send(processes[1], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+        } else {
+          assert.equal(processes.length, 1);
+          assert.equal(prompts()[1].acp, processes[0]);
+          assert.deepEqual(tokensAtSpawn, ['token-1']);
+          assert.deepEqual(resumes(), []);
+          assert.equal(promptText(prompts()[1]), 'second');
+          send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+          send(processes[0], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+        }
+        await second;
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(events.filter(e => e.type === 'error').length, 0);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['end_turn']);
+        return;
+      }
+
+      send(processes[0], { id: prompts()[0].id, ...rpcAuthFailure });
+      if (boundary.expectRotate) {
+        await waitFor(() => prompts().length === 2);
+        assert.equal(processes.length, 2);
+        assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+        assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+        send(processes[1], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(events.filter(e => e.type === 'error').length, 0);
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['end_turn']);
+      } else {
+        await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+        assert.equal(processes.length, 1);
+        assert.deepEqual(tokensAtSpawn, ['token-1']);
+        assert.deepEqual(resumes(), []);
+        const errors = events.filter(e => e.type === 'error');
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].data.errorCode, 'auth_invalid');
+        assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+      }
+    });
+  });
+}
+
+test('rejects retired disk token written during stopChild rotation window (TOCTOU)', { timeout: 8_000 }, async () => {
+  await withTokenRotationHarness('agy-toctou-retired-', 'token-1', 20 * 60_000, async ({
+    writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, deliver,
+  }) => {
+    const first = deliver('first');
+    await waitFor(() => prompts().length === 1);
+    updateText(processes[0], 'Working');
+    await first;
+
+    // Disk appears to have a fresh token before rotation begins; onKill reverts disk to retired token-1.
+    writeToken('token-2');
+    send(processes[0], { id: prompts()[0].id, ...rpcAuthFailure });
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+
+    assert.equal(processes.length, 1);
+    assert.deepEqual(tokensAtSpawn, ['token-1']);
+    assert.equal(resumes().length, 0);
+    const errors = events.filter(e => e.type === 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].data.errorCode, 'auth_invalid');
+    assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+  }, {
+    onKill: ({ processes, writeToken }) => {
+      if (processes.length === 1) writeToken('token-1');
+    },
+  });
 });

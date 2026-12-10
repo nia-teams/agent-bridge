@@ -143,10 +143,13 @@ function readLocalAgyToken(agyHome) {
   } catch { return null; }
 }
 
-// ACP can reject an access-only OAuth token before its reported expiry.
-const tokenNearExpiry = token => Number.isFinite(token?.expiryMs) && token.expiryMs <= Date.now() + 120_000;
-const usableDiskToken = token => Boolean(token?.accessToken && (token.hasRefreshToken || (Number.isFinite(token.expiryMs) && !tokenNearExpiry(token))));
-const isReplacementToken = (disk, token) => usableDiskToken(disk) && disk.accessToken !== token.accessToken;
+// ACP can reject an access-only OAuth token several minutes before its reported expiry.
+const TOKEN_ROTATION_LEAD_MS = 10 * 60_000;
+const MIN_USABLE_TOKEN_TTL_MS = 5 * 60_000;
+const tokenNearExpiry = token => Number.isFinite(token?.expiryMs) && token.expiryMs <= Date.now() + TOKEN_ROTATION_LEAD_MS;
+const usableDiskToken = token => Boolean(token?.accessToken && (token.hasRefreshToken || (Number.isFinite(token.expiryMs) && token.expiryMs > Date.now() + MIN_USABLE_TOKEN_TTL_MS)));
+const isReplacementToken = (disk, token) => usableDiskToken(disk) && disk.accessToken !== token?.accessToken;
+const canRotateToToken = (disk, token, retiredTokens) => isReplacementToken(disk, token) && !retiredTokens?.has(disk.accessToken);
 const acpExited = Symbol('AGY ACP process exited');
 const continuationPrompt = '[System] AGY restarted before this turn finished. Review the resumed history and any interrupted subagents, then continue unfinished work without repeating completed steps.';
 const executorWarningLine = /^\s*⚠️?\s+(?:(?:agent\s+)?executor\s+error\s*:|oauth2:\s*token expired and refresh token is not set\b|request failed\b|rpc\s+error\s*:)/i;
@@ -270,7 +273,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   const conversationDir = join(agyHome, 'conversations');
   const cursor = join(stateDir, 'sessions', sessionId);
-  const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredTurns = new Set();
+  const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredExitTurns = new Set();
   let child, runningToken, mainId, mainTurn, owningTurn, ready, model, watcher, scanTimer, scanWork;
   let discoverAfter = 0, lastStartSeq = 0, lastMainId, rootStream = newStream();
   const invocations = new Map(), permissionTasks = new Map();
@@ -847,7 +850,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     });
     return stoppingChild;
   }
-  async function rotateSession(cmd, checkCurrent, resumeId, requiresToken) {
+  async function rotateSession(cmd, checkCurrent, resumeId, requiresToken, retiredTokens) {
     if (isActiveChild(child)) {
       for (const sub of children.values()) if (sub.status === 'running') { interruptedChildren = true; break; }
     }
@@ -855,9 +858,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (scanWork) await scanWork;
     await scan();
     checkCurrent();
-    await ensureSession(cmd, checkCurrent, resumeId, requiresToken);
+    await ensureSession(cmd, checkCurrent, resumeId, requiresToken, retiredTokens);
   }
-  function recoverPrompt(turn, cmd, signal, checkCurrent, resumeId, requiresToken, onFailure, onResume) {
+  function recoverPrompt(turn, cmd, signal, checkCurrent, resumeId, requiresToken, retiredTokens, onFailure, onResume) {
     // Abandon every RPC on the stopped process before it can report an exit.
     // Keep steers behind recovery until the replacement is ready or fails.
     const pending = turn.prompts = new Set();
@@ -878,7 +881,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       try {
         await Promise.race([cancelled, Promise.resolve().then(() => {
           guard();
-          return rotateSession(cmd, guard, resumeId, requiresToken);
+          return rotateSession(cmd, guard, resumeId, requiresToken, retiredTokens);
         })]);
         guard();
         onResume?.();
@@ -892,14 +895,16 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     })();
     return recovery.done;
   }
-  async function ensureSession(cmd, checkCurrent, resumeId, requiresToken) {
+  async function ensureSession(cmd, checkCurrent, resumeId, requiresToken, retiredTokens) {
     if (stoppingChild || child?.retiring) {
       await stopChild();
       checkCurrent();
     }
     if (!child) {
       const disk = readLocalAgyToken(agyHome);
-      if (requiresToken && !usableDiskToken(disk)) throw new Error('Local AGY credential unavailable');
+      if (requiresToken && (!usableDiskToken(disk) || retiredTokens?.has(disk.accessToken))) {
+        throw new Error('Local AGY credential unavailable');
+      }
       startChild(disk);
     }
     await ready;
@@ -1055,7 +1060,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       if (!unhandled.length) return;
       const deliveryIds = unhandled.map(({ id }) => id);
       const messageIds = [...new Set(unhandled.flatMap(({ messageId }) => messageId ? [messageId] : []))];
-      let interrupted, waitedForApproval = false;
+      let interrupted, interruptedActive = false, waitedForApproval = false;
       const dispatchSignal = signal ? AbortSignal.any([generationSignal, signal]) : generationSignal;
       const approvalBarrier = () => {
         if (recoveringPrompt) return recoveringPrompt.done;
@@ -1090,10 +1095,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           // Failed server sync invalidates this file. Do not dispatch using the
           // cached credential in its absence.
           const disk = readLocalAgyToken(agyHome);
-          if ((!disk?.accessToken && mainTurn) || isReplacementToken(disk, runningToken)) {
+          const rotatingToken = canRotateToToken(disk, runningToken, mainTurn?.retiredTokens);
+          if ((!disk?.accessToken && mainTurn) || rotatingToken) {
             interrupted = mainTurn;
             if (interrupted) {
-              const failure = await recoverPrompt(interrupted, cmd, signal, checkCurrent, mainId ?? lastMainId, true, async (error, pending) => {
+              interruptedActive = Boolean(interrupted.prompts.size);
+              if (rotatingToken && runningToken.accessToken) interrupted.retiredTokens.add(runningToken.accessToken);
+              const failure = await recoverPrompt(interrupted, cmd, signal, checkCurrent, mainId ?? lastMainId, true,
+                interrupted.retiredTokens, async (error, pending) => {
                 if (cancelled()) await finish(interrupted, pending, { stopReason: 'cancelled' });
                 else {
                   const failedIds = interrupted.id === cmd.turnId ? deliveryIds : undefined;
@@ -1173,14 +1182,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         let resolveFinished;
         const finished = new Promise(resolve => { resolveFinished = resolve; });
         mainTurn = { id: cmd.turnId, idx: mainIdx, prompts: new Set(), finished, resolveFinished,
+          retiredTokens: new Set(),
           usage: { uncachedInput: 0, cachedRead: 0, output: 0, thought: 0 } };
       }
       const turn = mainTurn;
       busy = true;
       const originalText = unhandled.map(item => item.text).join('\n\n');
       const turnCancelled = () => cancelled() || (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled');
-      const resumeRoot = interrupted === turn && turn.progressed && !turnCancelled() && !recoveredTurns.has(turn.id);
-      if (resumeRoot) remember(recoveredTurns, turn.id);
+      const resumeRoot = interrupted === turn && interruptedActive && turn.progressed && !turnCancelled();
       // Progress or a successful reply proves admission. AGY can answer a
       // prompt it interleaves before the underlying model turn has ended.
       const admitted = new Promise((resolve, reject) => {
@@ -1268,54 +1277,65 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           return warning;
         };
         const prompt = async () => {
-          const token = runningToken;
-          const resumeId = mainId;
+          let token = runningToken;
+          let resumeId = mainId;
           let promptChild = child;
+          let owner = admission;
+          let recovered = false;
           let { result, error } = await sendPrompt(originalText, admission, resumeRoot);
           if (!ownsPrompt()) return;
-          let promptWarning = takeWarning();
-          error ??= promptWarning;
-          let errorCode = classify(error, result);
-          let modelNotFound = isModelNotFoundError(error, result, promptWarning);
-          const failed = error || result?.error || result?.stopReason === 'error';
-          const exited = error?.cause === acpExited;
-          const credentialFailed = !modelNotFound && token && !token.hasRefreshToken && (errorCode === 'auth_invalid' || (failed && !errorCode));
-          // Dispatches are serialized until admission, so at most one old
-          // prompt still has a waiting dispatch. Give its admission to recovery
-          // before replacing the batch; the abandoned RPC will not settle it.
-          let owner = admission;
-          const recoveryOwner = promptAdmission?.promptSet === pending ? promptAdmission : admission;
-          if (resumeId && !modelNotFound && !turn.modelNotFound && !recoveryOwner.turnCancelled() && !recoveredTurns.has(turn.id) && (exited || credentialFailed)) {
-            const disk = readLocalAgyToken(agyHome);
-            const requiresToken = Boolean(token && !token.hasRefreshToken);
-            if (exited || isReplacementToken(disk, token)) {
-              remember(recoveredTurns, turn.id);
-              const renewalErrorCode = errorCode;
-              owner = recoveryOwner;
-              let retry;
-              const failure = await recoverPrompt(turn, owner.cmd, owner.signal, owner.checkCurrent, resumeId, requiresToken, (err, recoveryPending) => {
-                // No replacement RPC was sent, but the transferred admission
-                // still belongs to this recovery batch for terminal settlement.
-                pending = owner.promptSet = recoveryPending;
-                return settle(owner, undefined, err, classify(err) ?? (!runningToken ? renewalErrorCode : undefined), true);
-              }, () => {
-                // Preserve a new steer whose delivery was not yet admitted,
-                // while relying on resumed history for work already started.
-                const text = !turn.progressed || (owner.steer && owner.isPending()) ? owner.originalText : '';
-                promptChild = child;
-                retry = sendPrompt(text, owner, turn.progressed || owner.resumed);
-              });
-              if (failure) return;
-              ({ result, error } = await retry);
-              if (!ownsPrompt()) return;
-              promptWarning = takeWarning();
-              error ??= promptWarning;
-              errorCode = classify(error, result);
-              if (error && !runningToken) errorCode ??= renewalErrorCode;
-              modelNotFound = isModelNotFoundError(error, result, promptWarning);
+
+          while (true) {
+            const promptWarning = takeWarning();
+            error ??= promptWarning;
+            const errorCode = classify(error, result);
+            const modelNotFound = isModelNotFoundError(error, result, promptWarning);
+            const failed = Boolean(error || result?.error || result?.stopReason === 'error');
+            const exited = error?.cause === acpExited;
+            const credentialFailed = !exited && !modelNotFound && Boolean(token && !token.hasRefreshToken)
+              && (errorCode === 'auth_invalid' || (failed && !errorCode));
+            if (credentialFailed && errorCode === 'auth_invalid' && token.accessToken) {
+              turn.retiredTokens.add(token.accessToken);
             }
+            // Dispatches are serialized until admission, so at most one old
+            // prompt still has a waiting dispatch. Give its admission to recovery
+            // before replacing the batch; the abandoned RPC will not settle it.
+            const recoveryOwner = promptAdmission?.promptSet === pending ? promptAdmission : owner;
+            const canRecover = Boolean(resumeId && !modelNotFound && !turn.modelNotFound && !recoveryOwner.turnCancelled());
+            const canRecoverExit = canRecover && exited && !recoveredExitTurns.has(turn.id);
+            const canRecoverCredential = canRecover && !canRecoverExit && credentialFailed
+              && canRotateToToken(readLocalAgyToken(agyHome), token, turn.retiredTokens);
+            if (!canRecoverExit && !canRecoverCredential) {
+              await settle(owner, result, error, errorCode, exited || recovered || recoveredExitTurns.has(turn.id),
+                { promptWarning, modelNotFound, promptChild });
+              return;
+            }
+            if (canRecoverExit) remember(recoveredExitTurns, turn.id);
+            else if (token?.accessToken) turn.retiredTokens.add(token.accessToken);
+            recovered = true;
+            const requiresToken = Boolean(token && !token.hasRefreshToken);
+            const renewalErrorCode = exited ? undefined : errorCode;
+            owner = recoveryOwner;
+            let retry;
+            const failure = await recoverPrompt(turn, owner.cmd, owner.signal, owner.checkCurrent, resumeId, requiresToken,
+              canRecoverCredential ? turn.retiredTokens : undefined, (err, recoveryPending) => {
+              // No replacement RPC was sent, but the transferred admission
+              // still belongs to this recovery batch for terminal settlement.
+              pending = owner.promptSet = recoveryPending;
+              return settle(owner, undefined, err, classify(err) ?? (!runningToken ? renewalErrorCode : undefined), true);
+            }, () => {
+              // Preserve a new steer whose delivery was not yet admitted,
+              // while relying on resumed history for work already started.
+              const text = !turn.progressed || (owner.steer && owner.isPending()) ? owner.originalText : '';
+              token = runningToken;
+              resumeId = mainId;
+              promptChild = child;
+              retry = sendPrompt(text, owner, turn.progressed || owner.resumed);
+            });
+            if (failure) return;
+            ({ result, error } = await retry);
+            if (!ownsPrompt()) return;
           }
-          await settle(owner, result, error, errorCode, exited || recoveredTurns.has(turn.id), { promptWarning, modelNotFound, promptChild });
         };
         void prompt().catch(err => {
           const detail = formatErrorDetail(err);
