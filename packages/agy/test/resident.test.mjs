@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,13 +24,15 @@ test('only opts in to skipping AGY permissions when explicitly enabled', async (
   try {
     for (const skipPermissions of [undefined, false, true]) {
       const calls = [];
-      const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir, profile: '',
+      const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
         ...(skipPermissions !== undefined ? { dangerouslySkipPermissions: skipPermissions } : {}),
         spawnAgy(args) { calls.push(args); throw stop; },
       });
       try {
         await assert.rejects(runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'one', text: 'Task' }] }), stop);
-        assert.deepEqual(calls, [['acp', ...(skipPermissions ? ['--dangerously-skip-permissions'] : []), '--agent', 'nia']]);
+        assert.deepEqual(calls, [['acp', ...(skipPermissions ? ['--dangerously-skip-permissions'] : [])]]);
+        assert.equal(existsSync(join(dir, 'agents')), false);
+        assert.equal(existsSync(join(dir, 'agents', 'nia.md')), false);
       } finally { await runner.close(); }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -42,7 +44,7 @@ test('retries a delivery after initialization or pre-admission prompt failures w
   const events = [], prompts = [];
   let acp, modelAttempts = 0;
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
-  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir, profile: '',
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readConversationStates: async () => new Map(), readUsagePage: async () => [] },
     spawnAgy() {
@@ -89,7 +91,7 @@ test('normalizes ACP tool names and arguments before publishing Bridge events', 
   const events = [];
   let acp, prompt;
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
-  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir, profile: '',
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
     uplink: { emit: (type, data) => events.push({ type, ...JSON.parse(JSON.stringify(data)) }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -205,7 +207,7 @@ test('streams steers, late tool receipts and child activity; gates MCP access on
   const dir = mkdtempSync(join(tmpdir(), 'agy-resident-'));
   const methods = [], events = [], acks = [];
   let acp, subIdle = false;
-  const runner = createResidentRunner({ sessionId: sid, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir, profile: '',
+  const runner = createResidentRunner({ sessionId: sid, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
     uplink: { emit: (type, data) => events.push({ type, data }), waitForAck: async seq => { acks.push(seq); } },
     heartbeatMs: 20, scanMs: 35,
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [],
@@ -287,7 +289,7 @@ test('admits a fresh resident dispatch before canceled ACP initialization return
   let acp;
   const methods = [], events = [];
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
-  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir, profile: '',
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readConversationStates: async () => new Map(), readUsagePage: async () => [] },
     spawnAgy() {
@@ -349,7 +351,7 @@ for (const { name, order, action, stop = 'end_turn', failureAt = 0 } of [
     const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
     const progress = () => send({ method: 'session/update', params: { sessionId: root,
       update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } } } });
-    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
       uplink: { emit: (type, data) => events.push({ type, data }) },
       sqlite: { readUsagePage: async () => [], readConversationStates: async () => new Map() },
       spawnAgy() {
@@ -452,7 +454,7 @@ for (const [termination, expected] of [
     let acp, childUsage, missingUsage = false, missingSummary = false;
     const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
     const update = (sessionId, value) => send({ method: 'session/update', params: { sessionId, update: value } });
-    const runner = createResidentRunner({ sessionId: sid, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+    const runner = createResidentRunner({ sessionId: sid, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
       uplink: { emit: (type, data) => events.push({ type, data }) }, scanMs,
       sqlite: { readUsageTail: async () => -1, readRootConversation: async () => root,
         readConversationStates: async () => { if (missingSummary) throw new Error('missing summary'); return idle; },
@@ -658,7 +660,7 @@ for (const { name, expiryMs = 600_000, steer, preDispatch, response = rpcAuthFai
       update(acp, { sessionUpdate: 'tool_call', toolCallId: 'stale-acp-tool', title: 'Read stale file' });
       update(acp, { sessionUpdate: 'tool_call_update', toolCallId: 'stale-acp-tool', status: 'completed', rawOutput: 'Stale ACP result' });
     };
-    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
       scanMs: 15,
       uplink: { emit: (type, data) => events.push({ type, data }) },
       sqlite: { readConversationStates: async () => states, readUsageTail: async () => -1, readUsagePage: async () => [], readRootConversation: async () => cascadeId },
@@ -977,7 +979,7 @@ for (const { name, ordering, calls, children: specs, identical } of [
         status: 'completed', kind: 'other', title: 'Run invoke_subagent', rawInput: call.rawInput,
       });
     };
-    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+    const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
       scanMs: 30,
       uplink: { emit: (type, data) => events.push({ type, data }) },
       sqlite: {
@@ -1073,7 +1075,7 @@ test('extracts child conversation IDs from prose-prefixed JSON and key-value too
   let acp;
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
   const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
-  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
     scanMs: 30,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: {
@@ -1138,7 +1140,7 @@ async function withSubagentHarness(prefix, metaByFile, run) {
   let acp;
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
   const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
-  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '',
+  const runner = createResidentRunner({ sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
     scanMs: 30,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: {
@@ -1390,7 +1392,7 @@ test('surfaces sanitized prompt, result.error and setup error details without st
   let failSetupAuth = false;
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -1499,7 +1501,7 @@ for (const scenario of [
     const events = [], warnings = [], processes = [], calls = [];
     const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
     const runner = createResidentRunner({
-      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
       uplink: { emit: (type, data) => events.push({ type, data }) },
       sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
       spawnAgy() {
@@ -1636,7 +1638,7 @@ test('stops poisoned ACP child when session/set_model fails with model-not-found
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   let seq = 0;
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
     uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -1735,7 +1737,7 @@ test('settles terminal session/set_model failure during prior turn drain window 
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   let seq = 0;
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 80,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 80,
     uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -1811,7 +1813,7 @@ test('settles same-turnId follow-up hitting session/set_model model-not-found du
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   let seq = 0;
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 80,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 80,
     uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -1921,7 +1923,7 @@ test('does not auto-recover active mainTurn when concurrent session/set_model hi
   const events = [], processes = [], calls = [];
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -1993,7 +1995,7 @@ test('settles unadmitted steer terminally and preserves model-not-found outcome 
   const events = [], processes = [], calls = [];
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -2082,7 +2084,7 @@ test('keeps runner active and defers idle while stoppingChild is in flight', { t
   let releaseExit;
   const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
     uplink: { emit: (type, data) => events.push({ type, data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -2159,7 +2161,7 @@ test('preserves higher-priority promptWarning across separate session/update chu
     const events = [], processes = [], calls = [];
     const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
     const runner = createResidentRunner({
-      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, profile: '', scanMs: 10,
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
       uplink: { emit: (type, data) => events.push({ type, data }) },
       sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
       spawnAgy() {

@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
 import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { createAgyApprovals } from './approval.mjs';
-import { buildAgentProfile } from './profile.js';
 import { createResidentRunner } from './resident.mjs';
 
 export interface AgyAdapterOptions {
@@ -30,7 +29,7 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
       toolNames: mcp.toolNames, warn: (message: string) => console.warn(message) });
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
-      approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, profile: buildAgentProfile(agyHome), logger: console, sqlite: undefined,
+      approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, logger: console, sqlite: undefined,
       mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,

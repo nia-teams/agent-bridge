@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { verify } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -120,6 +121,7 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
     }
     assert.equal(routes.filter(route => route === '/api/bridge/token').length, scoped ? 0 : 1);
     assert.equal(routes.includes('/api/agent-bridge/challenge'), !scoped);
+    assert.equal(existsSync(join(dir, '.gemini', 'antigravity-cli', 'agents')), false);
     assert.match((await exec(process.execPath, [cli, 'status'], { env })).stdout, new RegExp(`Running.+${child.pid}`));
     assert.match((await exec(process.execPath, [cli, 'stop'], { env })).stdout, new RegExp(`Stopped.+${child.pid}`));
     assert.equal((await exec(process.execPath, [cli, 'status'], { env })).stdout.trim(), 'Stopped');

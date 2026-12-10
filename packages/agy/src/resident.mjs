@@ -261,7 +261,7 @@ function terminateChild(child, signal = 'SIGTERM') {
   child.kill(signal);
 }
 
-export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy, profile,
+export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
   stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
@@ -554,10 +554,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
   });
   function startChild(token = readLocalAgyToken(agyHome)) {
-    mkdirSync(join(agyHome, 'agents'), { recursive: true, mode: 0o700 });
-    atomicWrite(join(agyHome, 'agents', 'nia.md'), profile);
     runningToken = token;
-    const acp = spawnAgy(['acp', ...(dangerouslySkipPermissions ? ['--dangerously-skip-permissions'] : []), '--agent', 'nia']);
+    const acp = spawnAgy(['acp', ...(dangerouslySkipPermissions ? ['--dangerously-skip-permissions'] : [])]);
     const running = child = { process: acp, retiring: false, permissions: new Map() };
     function fail() {
       if (child !== running) return;

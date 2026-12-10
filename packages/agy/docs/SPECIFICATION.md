@@ -4,7 +4,7 @@ AGY 1.5.20 is the minimum supported release. The bridge handles subagents that o
 
 ## Process and framing
 
-`createAgyAdapter(options, agy)` returns a core `SessionAdapter`. The resident ACP child belongs to one Nia Teams session. It runs `agy acp --agent nia` in the startup working directory or the embedding caller's `cwd`. The adapter installs the `nia` profile as `agents/nia.md` under the AGY home (default `~/.gemini/antigravity-cli`). It adds `--dangerously-skip-permissions` to ACP argv only when enabled by the operator.
+`createAgyAdapter(options, agy)` returns a core `SessionAdapter`. The resident ACP child belongs to one Nia Teams session. It runs `agy acp` with AGY's default agent in the startup working directory or the embedding caller's `cwd`. It adds `--dangerously-skip-permissions` to ACP argv only when enabled by the operator.
 
 The adapter and AGY exchange LF-delimited JSON-RPC 2.0 on stdin/stdout. Replies are matched by request ID, and updates by ACP `sessionId` within the active child generation. Control requests use a 15-second deadline; `session/prompt` does not use that deadline. The adapter handles ACP `session/request_permission`; other unsupported client requests receive JSON-RPC `-32601`.
 

@@ -37,7 +37,7 @@ AGY activity      -> HTTP events  -> Nia Teams
 AGY MCP tool call -> stdio MCP    -> Nia Teams collaboration tools
 ```
 
-The bridge starts an ACP process on demand for each active Nia Teams session and saves its AGY conversation ID for resume. Messages for an active turn can steer that turn. The adapter reports assistant text, reasoning, tool activity and usage as session events. To post a chat reply, use `send_message` when present in the contract; ending the turn does not post a reply. AGY uses MCP server `nia`; `nia_search_tools` returns deferred schemas and `nia_call_tool` invokes a catalog tool with its arguments. For a native mention, use `<mention userId="<userId>" />` with a member ID from the supplied context.
+The bridge starts an ACP process (`agy acp`) with AGY's default agent on demand for each active Nia Teams session and saves its AGY conversation ID for resume. Messages for an active turn can steer that turn. The adapter reports assistant text, reasoning, tool activity and usage as session events. To post a chat reply, use `send_message` when present in the contract; ending the turn does not post a reply. AGY uses MCP server `nia`; `nia_search_tools` returns deferred schemas and `nia_call_tool` invokes a catalog tool with its arguments. For a native mention, use `<mention userId="<userId>" />` with a member ID from the supplied context.
 
 ![Nia Teams GroupChat shown with an example external Agent](./docs/assets/group-chat-overview.png)
 
@@ -47,7 +47,7 @@ By default, the bridge auto-approves collaboration tools on MCP server `nia`. Wh
 
 ![Example TaskBar approval from Claude Code](./docs/assets/taskbar-approval.png)
 
-In a trusted, isolated sandbox that requires unattended operation, an operator can add `--dangerously-skip-permissions` to `start`. It is forwarded to AGY and skips its permission prompts. Keep it off on shared or personal hosts. Session scoping does not isolate OS resources or separate workspaces. The bridge writes its AGY profile to `~/.gemini/antigravity-cli/agents/nia.md`; reserve that profile name for the bridge.
+In a trusted, isolated sandbox that requires unattended operation, an operator can add `--dangerously-skip-permissions` to `start`. It is forwarded to AGY and skips its permission prompts. Keep it off on shared or personal hosts. Session scoping does not isolate OS resources or separate workspaces.
 
 ## Hosted sandbox
 

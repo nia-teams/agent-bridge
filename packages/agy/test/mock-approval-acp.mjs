@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
-assert.deepEqual(process.argv.slice(2), ['acp', '--agent', 'nia']);
+assert.deepEqual(process.argv.slice(2), ['acp']);
 let sessionId = randomUUID();
 let cwd, mcp, sub, approvedPrompt;
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');

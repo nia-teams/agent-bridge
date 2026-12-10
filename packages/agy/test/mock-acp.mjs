@@ -8,7 +8,7 @@ if (process.argv[2] === '--version') {
   process.exit(0);
 }
 assert.deepEqual(process.argv.slice(2), ['acp',
-  ...(process.env.MOCK_ACP_SKIP_PERMISSIONS === '1' ? ['--dangerously-skip-permissions'] : []), '--agent', 'nia']);
+  ...(process.env.MOCK_ACP_SKIP_PERMISSIONS === '1' ? ['--dangerously-skip-permissions'] : [])]);
 
 let conversationId = randomUUID();
 let mcp, resumed;
@@ -20,6 +20,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const reply = result => send({ id: frame.id, result });
   if (frame.method === 'session/new' || frame.method === 'session/resume') {
     mcp = frame.params.mcpServers[0];
+    assert.equal(mcp?.name, 'nia');
+    assert.equal(frame.params._meta?.antigravity?.systemPrompt?.append, 'Test contract');
     resumed = frame.method === 'session/resume';
     if (resumed) conversationId = frame.params.sessionId;
     reply(resumed ? {} : { sessionId: conversationId });

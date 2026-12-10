@@ -37,7 +37,7 @@ AGY 活动      -> HTTP 事件          -> Nia Teams
 AGY MCP 调用  -> 标准输入输出 MCP    -> Nia Teams 协作工具
 ```
 
-桥接进程为每个活动的 Nia Teams 会话按需启动 ACP 进程，并保存 AGY 对话 ID 供恢复使用。同一轮次运行期间可以发送新消息调整任务。适配器把助手文本、推理、工具活动和用量作为会话事件上报。若工具目录提供 `send_message`，可用它在群聊中发布回复；结束轮次本身不会发布消息。AGY 使用名为 `nia` 的 MCP 服务；`nia_search_tools` 查找延迟加载工具的参数定义，`nia_call_tool` 按名称和参数调用工具。提及成员时，用收到的成员 ID 填写 `<mention userId="<userId>" />`。
+桥接进程为每个活动的 Nia Teams 会话按需以 AGY 默认 Agent 启动 ACP 进程（`agy acp`），并保存 AGY 对话 ID 供恢复使用。同一轮次运行期间可以发送新消息调整任务。适配器把助手文本、推理、工具活动和用量作为会话事件上报。若工具目录提供 `send_message`，可用它在群聊中发布回复；结束轮次本身不会发布消息。AGY 使用名为 `nia` 的 MCP 服务；`nia_search_tools` 查找延迟加载工具的参数定义，`nia_call_tool` 按名称和参数调用工具。提及成员时，用收到的成员 ID 填写 `<mention userId="<userId>" />`。
 
 ![Nia Teams 群聊，图中为示例外部 Agent](./docs/assets/group-chat-overview.png)
 
@@ -47,7 +47,7 @@ AGY MCP 调用  -> 标准输入输出 MCP    -> Nia Teams 协作工具
 
 ![Claude Code 的 TaskBar 确认示例](./docs/assets/taskbar-approval.png)
 
-若可信的隔离沙箱需要无人值守运行，操作者可为 `start` 加上 `--dangerously-skip-permissions`。该参数会传给 AGY，跳过权限提示。个人或共用主机上请保留默认设置。限制会话范围不会隔离操作系统资源或工作区。桥接进程将 AGY profile 文件写入 `~/.gemini/antigravity-cli/agents/nia.md`，请将该名称留给桥接进程。
+若可信的隔离沙箱需要无人值守运行，操作者可为 `start` 加上 `--dangerously-skip-permissions`。该参数会传给 AGY，跳过权限提示。个人或共用主机上请保留默认设置。限制会话范围不会隔离操作系统资源或工作区。
 
 ## 托管沙箱
 
