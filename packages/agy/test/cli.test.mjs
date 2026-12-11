@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { access, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { temp, waitFor } from '../../core/test/helpers.mjs';
+import { json, server, session, sse, temp, waitFor } from '../../core/test/helpers.mjs';
 import { findSupportedAgy, parseAgyVersion } from '../dist/version.js';
 
 const exec = promisify(execFile);
@@ -120,4 +121,63 @@ test('start exposes --chat-store-dir, rejects --session + --chat-store-dir, and 
     return text.includes('done\n') && text;
   });
   assert.deepEqual(JSON.parse(log.split('\n')[0]), ['start', '--chat-store-dir', join(dir, 'rel-chat-store'), '--foreground']);
+});
+
+test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', async t => {
+  const dir = await temp(t);
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+
+  // Paired mode: 401 on stream triggers refresher.refresh() and recovers with the rotated token
+  let tokenCount = 0;
+  const pairedAuths = [];
+  const pairedUrl = await server(t, (req, res, url) => {
+    if (url.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: `c-${tokenCount + 1}`, nonce: `n-${tokenCount + 1}`, expiresInSeconds: 60 });
+    }
+    if (url.pathname === '/api/bridge/token') {
+      return json(res, { token: `paired-${++tokenCount}`, expiresAt: Date.now() + 300_000 });
+    }
+    if (url.pathname === '/api/bridge/stream') {
+      pairedAuths.push(req.headers.authorization);
+      if (req.headers.authorization === 'Bearer paired-1') return res.writeHead(401).end();
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse('supersede'));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const pairedConfig = join(dir, 'paired-config');
+  await saveCredentials({
+    ...generateEd25519KeyPair(), serverUrl: pairedUrl, teamId: session, agentSlug: 'agy', agentName: 'AGY',
+    issuer: pairedUrl, keyGeneration: 1, hostLabel: 'test', pairedAt: new Date().toISOString(),
+  }, pairedConfig);
+  const pairedProc = spawn(process.execPath, [cli, 'start', '--foreground'], {
+    env: { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: pairedConfig },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const pairedExit = once(pairedProc, 'exit');
+  t.after(async () => { if (pairedProc.exitCode === null && pairedProc.signalCode === null) pairedProc.kill('SIGKILL'); await pairedExit; });
+  assert.deepEqual(await pairedExit, [0, null]);
+  assert.equal(tokenCount, 2);
+  assert.deepEqual(pairedAuths, ['Bearer paired-1', 'Bearer paired-2']);
+
+  // Scoped --token-file mode: persistent 401 retries once and exits cleanly without refreshing
+  const tokenFile = join(dir, 'scoped-token');
+  await writeFile(tokenFile, 'stale-token\n');
+  const scopedAuths = [];
+  const scopedUrl = await server(t, (req, res, url) => {
+    assert.equal(url.pathname, '/api/bridge/stream');
+    scopedAuths.push(req.headers.authorization);
+    res.writeHead(401).end();
+  });
+  const scopedProc = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--server', scopedUrl, '--token-file', tokenFile], {
+    env: { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: join(dir, 'scoped-config') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  scopedProc.stderr.on('data', chunk => { stderr += chunk; });
+  const scopedClosed = once(scopedProc, 'close');
+  t.after(async () => { if (scopedProc.exitCode === null && scopedProc.signalCode === null) scopedProc.kill('SIGKILL'); await scopedClosed; });
+  assert.deepEqual(await scopedClosed, [0, null]);
+  assert.deepEqual(scopedAuths, ['Bearer stale-token', 'Bearer stale-token']);
+  assert.match(stderr, /HTTP 401/);
 });

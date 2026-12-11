@@ -84,6 +84,7 @@ export async function main(argv: string[]): Promise<void> {
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
+          refreshToken: refresher ? () => refresher.refresh() : undefined,
           createAdapter: options => createCodexAdapter(options, { binary, stateDir: dir, credentials, onError,
             dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
         });

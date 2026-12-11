@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ChatStore, isChatRequestType } from './chat-store.js';
+import { BridgeHttpError } from './http.js';
 import { BridgeHttp, isEventSeq, readBridgeStream } from './http-uplink.js';
 import { formatError } from './errors.js';
 import { isBridgeSessionId, SessionWorker } from './session-worker.js';
@@ -15,6 +16,7 @@ export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'ses
   reconnectMs?: number;
   chatStoreDir?: string;
   cwd?: string;
+  refreshToken?: () => Promise<unknown>;
 }
 export class BridgeSupervisor {
   private readonly controller = new AbortController();
@@ -116,12 +118,14 @@ export class BridgeSupervisor {
     }, Math.max(10, Math.min(1_000, idleMs / 2)));
     sweep.unref();
     let delay = this.options.reconnectMs ?? 1_000;
+    let authRetried = false;
     try {
       while (!signal.aborted) {
         const attempt = new AbortController();
         const streamSignal = AbortSignal.any([signal, attempt.signal]);
         try {
           for await (const frame of readBridgeStream(this.http, streamSignal, scope, cursor => {
+            authRetried = false;
             if (scope && cursor !== undefined) {
               this.scopedCursor = Math.max(this.scopedCursor ?? 0, cursor);
               this.workers.get(scope)?.seedCursor(this.scopedCursor);
@@ -162,7 +166,30 @@ export class BridgeSupervisor {
             });
           }
         } catch (error) {
-          if (!streamSignal.aborted) this.options.onError?.(error instanceof Error ? error : new Error('Bridge stream failed'));
+          if (!streamSignal.aborted) {
+            if (error instanceof BridgeHttpError && (error.status === 403 || error.status === 404)) {
+              this.options.onError?.(error);
+              return;
+            }
+            if (error instanceof BridgeHttpError && error.status === 401) {
+              if (authRetried) {
+                this.options.onError?.(error);
+                return;
+              }
+              authRetried = true;
+              try {
+                await this.options.refreshToken?.();
+              } catch (refreshError) {
+                if (!signal.aborted) {
+                  this.options.onError?.(refreshError instanceof Error ? refreshError : new Error('Bridge token refresh failed'));
+                }
+                return;
+              }
+              if (signal.aborted) break;
+              continue;
+            }
+            this.options.onError?.(error instanceof Error ? error : new Error('Bridge stream failed'));
+          }
         } finally {
           attempt.abort();
         }

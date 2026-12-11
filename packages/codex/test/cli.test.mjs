@@ -560,3 +560,50 @@ test('start documents --chat-store-dir, enforces --session exclusion, and advert
   assert.deepEqual(await unscopedDaemon.exited, [0, null], unscopedDaemon.output());
   assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
 });
+
+test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', timeout, async t => {
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+
+  // Paired mode: 401 on stream triggers refresher.refresh() and recovers with the rotated token
+  const pairedFixture = await fixture(t);
+  let tokenCount = 0;
+  const pairedAuths = [];
+  const pairedUrl = await server(t, (req, res, request) => {
+    if (request.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: `c-${tokenCount + 1}`, nonce: `n-${tokenCount + 1}`, expiresInSeconds: 60 });
+    }
+    if (request.pathname === '/api/bridge/token') {
+      return json(res, { token: `paired-${++tokenCount}`, expiresAt: Date.now() + 300_000 });
+    }
+    if (request.pathname === '/api/bridge/stream') {
+      pairedAuths.push(req.headers.authorization);
+      if (req.headers.authorization === 'Bearer paired-1') return res.writeHead(401).end();
+      stream(res);
+      res.write(sse('supersede'));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await saveCredentials({
+    ...generateEd25519KeyPair(), serverUrl: pairedUrl, teamId: session, agentSlug: 'codex', agentName: 'Codex',
+    issuer: pairedUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+  }, pairedFixture.state);
+  const pairedDaemon = pairedFixture.start();
+  assert.deepEqual(await pairedDaemon.exited, [0, null], pairedDaemon.output());
+  assert.equal(tokenCount, 2);
+  assert.deepEqual(pairedAuths, ['Bearer paired-1', 'Bearer paired-2']);
+
+  // Scoped --token-file mode: persistent 401 retries once and exits cleanly without refreshing
+  const scopedFixture = await fixture(t);
+  const scopedAuths = [];
+  const scopedUrl = await server(t, (req, res, request) => {
+    assert.equal(request.pathname, '/api/bridge/stream');
+    scopedAuths.push(req.headers.authorization);
+    res.writeHead(401).end();
+  });
+  const scopedDaemon = scopedFixture.start('--session', session, '--server', scopedUrl, '--token-file', scopedFixture.tokenFile);
+  const scopedClosed = once(scopedDaemon.proc, 'close');
+  assert.deepEqual(await scopedClosed, [0, null], scopedDaemon.output());
+  assert.deepEqual(scopedAuths, ['Bearer fixture-mounted', 'Bearer fixture-mounted']);
+  assert.match(scopedDaemon.output(), /HTTP 401/);
+});

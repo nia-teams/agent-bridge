@@ -163,3 +163,63 @@ test('start documents --chat-store-dir, enforces --session exclusion, and suppor
   assert.deepEqual(await unscopedExit, [0, null]);
   assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
 });
+
+test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', { timeout: 15000 }, async t => {
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+
+  // Paired mode: 401 on stream triggers refresher.refresh() and recovers with the rotated token
+  const paired = await setup(t);
+  let tokenCount = 0;
+  const pairedAuths = [];
+  const pairedUrl = await server(t, (req, res, target) => {
+    if (target.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: `c-${tokenCount + 1}`, nonce: `n-${tokenCount + 1}`, expiresInSeconds: 60 });
+    }
+    if (target.pathname === '/api/bridge/token') {
+      return json(res, { token: `paired-${++tokenCount}`, expiresAt: Date.now() + 300_000 });
+    }
+    if (target.pathname === '/api/bridge/stream') {
+      pairedAuths.push(req.headers.authorization);
+      if (req.headers.authorization === 'Bearer paired-1') return res.writeHead(401).end();
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse('supersede'));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await saveCredentials({
+    ...generateEd25519KeyPair(), serverUrl: pairedUrl, teamId: session, agentSlug: 'claude', agentName: 'Claude',
+    issuer: pairedUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+  }, paired.configDir);
+  const envPaired = { ...paired.env };
+  delete envPaired.NIA_MCP_TOKEN_FILE;
+  const pairedChild = spawn(process.execPath, [cli, 'start', '--foreground', '--claude-bin', mock], {
+    cwd: paired.cwd, env: envPaired, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const pairedExit = once(pairedChild, 'exit');
+  t.after(async () => { if (pairedChild.exitCode === null && pairedChild.signalCode === null) pairedChild.kill('SIGKILL'); await pairedExit; });
+  assert.deepEqual(await pairedExit, [0, null]);
+  assert.equal(tokenCount, 2);
+  assert.deepEqual(pairedAuths, ['Bearer paired-1', 'Bearer paired-2']);
+
+  // Scoped --token-file mode: persistent 401 retries once and exits cleanly without refreshing
+  const scoped = await setup(t);
+  const scopedAuths = [];
+  const scopedUrl = await server(t, (req, res, target) => {
+    assert.equal(target.pathname, '/api/bridge/stream');
+    scopedAuths.push(req.headers.authorization);
+    res.writeHead(401).end();
+  });
+  const envScoped = { ...scoped.env };
+  delete envScoped.NIA_MCP_TOKEN_FILE;
+  const scopedChild = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--server', scopedUrl,
+    '--token-file', scoped.tokenFile, '--claude-bin', mock], {
+    cwd: scoped.cwd, env: envScoped, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  scopedChild.stderr.on('data', chunk => { stderr += chunk; });
+  const scopedClosed = once(scopedChild, 'close');
+  t.after(async () => { if (scopedChild.exitCode === null && scopedChild.signalCode === null) scopedChild.kill('SIGKILL'); await scopedClosed; });
+  assert.deepEqual(await scopedClosed, [0, null]);
+  assert.deepEqual(scopedAuths, ['Bearer mounted-bearer', 'Bearer mounted-bearer']);
+  assert.match(stderr, /HTTP 401/);
+});
