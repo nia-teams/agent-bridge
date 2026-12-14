@@ -558,7 +558,7 @@ test('start documents --chat-store-dir, enforces --session exclusion, and advert
   const storeDir = join(f.dir, 'codex-chat-store');
   const unscopedDaemon = f.start('--chat-store-dir', storeDir);
   assert.deepEqual(await unscopedDaemon.exited, [0, null], unscopedDaemon.output());
-  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
+  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store']);
 });
 
 test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', timeout, async t => {

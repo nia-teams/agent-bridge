@@ -1,12 +1,13 @@
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ChatStore, isChatRequestType } from './chat-store.js';
+import { isDocRequestType, LocalDocStore } from './doc-store.js';
 import { BridgeHttpError } from './http.js';
 import { BridgeHttp, isEventSeq, readBridgeStream } from './http-uplink.js';
 import { formatError } from './errors.js';
 import { isBridgeSessionId, SessionWorker } from './session-worker.js';
 import type { SessionWorkerOptions } from './session-worker.js';
-import type { ChatRequest, OriginCommand, OriginResult, WorkspaceRequest } from './types.js';
+import type { ChatRequest, DocRequest, OriginCommand, OriginResult, WorkspaceRequest } from './types.js';
 import { liveOriginSupported, workspaceHandler } from './workspace.js';
 import type { WorkspaceHandler } from './workspace.js';
 
@@ -25,6 +26,7 @@ export class BridgeSupervisor {
   private readonly retiring = new Map<string, Promise<void>>();
   private readonly originTasks = new Set<Promise<void>>();
   private readonly chatStore?: ChatStore;
+  private readonly docStore?: LocalDocStore;
   private readonly workspace?: WorkspaceHandler;
   private readonly capabilities?: readonly string[];
   private scopedCursor?: number;
@@ -40,13 +42,19 @@ export class BridgeSupervisor {
       if (chatStoreDir) {
         this.chatStore = new ChatStore(chatStoreDir, this.http.baseUrl, this.controller.signal,
           error => this.options.onError?.(error), options.fetchImpl);
+        this.docStore = new LocalDocStore(chatStoreDir, {
+          onError: error => this.options.onError?.(error),
+        });
       }
       if (liveOriginSupported) {
         const cwd = resolve(options.cwd ?? process.cwd());
         const exclude = this.chatStore ? (target: string) => this.chatStore!.excludesWorkspaceTarget(target) : undefined;
         this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
       }
-      const capabilities = [...(this.workspace ? ['live-origin'] : []), ...(this.chatStore ? ['external-chat-storage'] : [])];
+      const capabilities = [
+        ...(this.workspace ? ['live-origin'] : []),
+        ...(this.chatStore ? ['external-chat-storage', 'external-doc-store'] : []),
+      ];
       if (capabilities.length) this.capabilities = capabilities;
     }
   }
@@ -63,7 +71,7 @@ export class BridgeSupervisor {
     const raw = command as unknown as Record<string, unknown>;
     if (raw.protocolVersion !== 3 || typeof raw.requestId !== 'string' || !raw.requestId || raw.requestId.length > 128) return;
     const requestId = raw.requestId;
-    let result: OriginResult | undefined;
+    let result: OriginResult | Record<string, unknown> | undefined;
     if (raw.type === 'workspace.stat' || raw.type === 'workspace.read') {
       const resultType = raw.type === 'workspace.stat' ? 'workspace.stat.result' : 'workspace.read.result';
       if (typeof raw.path !== 'string') {
@@ -84,6 +92,15 @@ export class BridgeSupervisor {
       } else {
         result = await this.chatStore.handle(raw, streamSignal);
       }
+    } else if (isDocRequestType(raw.type)) {
+      const resultType = `${raw.type}.result` as `${DocRequest['type']}.result`;
+      if (!this.docStore) {
+        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      } else {
+        result = await this.docStore.handle(raw, streamSignal);
+      }
+    } else if (typeof raw.type === 'string' && raw.type.length > 0 && raw.type.length <= 128) {
+      result = { type: `${raw.type}.result`, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
     } else {
       return;
     }
@@ -109,6 +126,10 @@ export class BridgeSupervisor {
     const scope = this.options.sessionId;
     if (this.chatStore) {
       await this.chatStore.initialize();
+      if (signal.aborted) return;
+    }
+    if (this.docStore) {
+      await this.docStore.initialize();
       if (signal.aborted) return;
     }
     const idleMs = this.options.idleMs ?? 60_000;
@@ -202,6 +223,12 @@ export class BridgeSupervisor {
       clearInterval(sweep);
       for (const [id, worker] of this.workers) this.retire(id, worker);
       await Promise.all([...this.retiring.values(), ...this.originTasks]);
+      if (this.docStore) {
+        await this.docStore.flushAll({ closing: true }).catch(error => {
+          try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge doc store flush failed')); }
+          catch { /* Diagnostics must not reject shutdown cleanup. */ }
+        });
+      }
     }
   }
   async close(): Promise<void> {

@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeServerUrl, BridgeHttpError } from './http.js';
+import { BridgeMessageAssembler } from './message-assembler.js';
 import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
@@ -21,13 +23,44 @@ export class BridgeHttp {
   }
   async postOriginResult(result: OriginResult | Record<string, unknown>, signal?: AbortSignal): Promise<void> {
     const deadline = signalWithTimeout(15_000, signal);
-    const response = await requestWithAuthRetry(this, 'origin-result', deadline, result);
-    if (!response.ok) {
+    let authRetried = false;
+    for (let attempt = 0; ; ) {
+      let response: Response;
+      try {
+        response = await this.request('origin-result', deadline, result);
+      } catch (error) {
+        if (attempt < ORIGIN_RESULT_RETRY_DELAYS_MS.length && isTransientOriginResultError(error, deadline)) {
+          await sleep(ORIGIN_RESULT_RETRY_DELAYS_MS[attempt]!, undefined, { signal: deadline });
+          attempt++;
+          continue;
+        }
+        throw error;
+      }
+      if (response.ok) {
+        await response.body?.cancel();
+        return;
+      }
       await response.body?.cancel();
+      if (response.status === 401 && !authRetried && !deadline.aborted) {
+        authRetried = true;
+        continue;
+      }
+      if (ORIGIN_RESULT_RETRY_STATUSES.has(response.status) && attempt < ORIGIN_RESULT_RETRY_DELAYS_MS.length && !deadline.aborted) {
+        await sleep(ORIGIN_RESULT_RETRY_DELAYS_MS[attempt]!, undefined, { signal: deadline });
+        attempt++;
+        continue;
+      }
       throw new BridgeHttpError(response.status, '/api/bridge/origin-result');
     }
-    await response.body?.cancel();
   }
+}
+const ORIGIN_RESULT_RETRY_STATUSES = new Set([408, 429, 502, 503, 504]);
+const ORIGIN_RESULT_RETRY_DELAYS_MS = [250, 750];
+function isTransientOriginResultError(error: unknown, deadline: AbortSignal): boolean {
+  if (deadline.aborted) return false;
+  if (error instanceof BridgeHttpError) return ORIGIN_RESULT_RETRY_STATUSES.has(error.status);
+  if (error instanceof Error && error.message === 'Invalid Bridge bearer token file') return false;
+  return true;
 }
 async function responseJson<T>(response: Response, route: string): Promise<T> {
   if (!response.ok) {
@@ -148,6 +181,7 @@ export async function* readBridgeStream(http: BridgeHttp, signal: AbortSignal, s
   } finally { clearTimeout(timer); watchdog.abort(); }
 }
 
+const BRIDGE_PROTOCOL_VERSION = 2 as const;
 const immediate = new Set(['ack', 'turn_start', 'turn_end', 'usage', 'idle', 'error']);
 const MAX_BATCH_BYTES = 768 * 1024;
 const transient = new Set([401, 408, 429, 500, 502, 503, 504]);
@@ -158,6 +192,7 @@ export interface HttpUplinkOptions extends BridgeHttpOptions {
 export class HttpUplink {
   private readonly http: BridgeHttp;
   private readonly lifetime = new AbortController();
+  private readonly assembler = new BridgeMessageAssembler();
   private readonly queue: ReturnType<typeof frame>[] = [];
   private readonly waiters = new Set<{ seq: number; done(error?: Error): void }>();
   private nextSeq: number | undefined;
@@ -194,9 +229,20 @@ export class HttpUplink {
   }
   emit(type: string, data: Record<string, unknown> = {}): number {
     if (this.nextSeq === undefined) throw new Error('Bridge event cursor is not seeded');
-    const { nextSeq } = this;
-    if (this.failure) return nextSeq;
-    const event = { timestamp: Date.now(), ...data, type, seq: nextSeq + 1 } as BridgeEvent;
+    if (this.failure) return this.nextSeq;
+    const timestamp = typeof data.timestamp === 'number' && Number.isSafeInteger(data.timestamp) && data.timestamp >= 0
+      ? data.timestamp
+      : Date.now();
+    const assembled = this.assembler.process(type, data, timestamp);
+    let lastSeq = this.nextSeq;
+    for (const item of assembled) {
+      lastSeq = this.enqueueEvent(item.type, item.data, timestamp);
+    }
+    return lastSeq;
+  }
+  private enqueueEvent(type: string, data: Record<string, unknown>, defaultTimestamp: number): number {
+    const nextSeq = this.nextSeq!;
+    const event = { timestamp: defaultTimestamp, ...data, type, seq: nextSeq + 1 } as BridgeEvent;
     const index = this.queue.length - 1;
     const previous = this.queue[index]?.event;
     if (index >= (this.pending?.length ?? 0) && previous?.type === type && (type === 'thinking_delta' || type === 'text_delta') &&
@@ -231,8 +277,8 @@ export class HttpUplink {
       }
     }
     try {
-      const { ok, ackSeq } = await this.http.json<{ ok: boolean; ackSeq: number }>('events', signalWithTimeout(10_000, this.lifetime.signal),
-        { sessionId: this.options.sessionId, events: this.pending });
+      const { ok, ackSeq } = await this.http.json<{ ok: boolean; ackSeq: number }>('events', signalWithTimeout(20_000, this.lifetime.signal),
+        { sessionId: this.options.sessionId, protocolVersion: BRIDGE_PROTOCOL_VERSION, events: this.pending });
       const first = this.pending[0].seq;
       const last = this.pending[this.pending.length - 1].seq;
       if (ok !== true || !Number.isSafeInteger(ackSeq) || ackSeq < first || ackSeq > last) throw new Error('Invalid Bridge events acknowledgement');
@@ -258,7 +304,7 @@ export class HttpUplink {
     if (seq <= this.ackSeq) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const waiter = { seq, done: (error?: Error) => { this.waiters.delete(waiter); clearTimeout(timer); error ? reject(error) : resolve(); } };
-      const timer = setTimeout(() => waiter.done(new Error('Bridge event acknowledgement timed out')), this.options.ackMs ?? 20_000);
+      const timer = setTimeout(() => waiter.done(new Error('Bridge event acknowledgement timed out')), this.options.ackMs ?? 25_000);
       this.waiters.add(waiter);
     });
   }
@@ -266,6 +312,7 @@ export class HttpUplink {
   get failed(): boolean { return !!this.failure; }
   private fail(error: Error): void {
     this.failure = error;
+    this.assembler.clear();
     this.lifetime.abort(error);
     clearTimeout(this.timer);
     for (const waiter of this.waiters) waiter.done(error);

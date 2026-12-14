@@ -114,7 +114,7 @@ test('BridgeSupervisor capability negotiation: unscoped, scoped, and invalid cha
   };
 
   assert.equal(await runOnce({ sessionId: session }), `?sessionId=${session}`);
-  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin,external-chat-storage' : '?capabilities=external-chat-storage');
+  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin,external-chat-storage,external-doc-store' : '?capabilities=external-chat-storage,external-doc-store');
 
   delete process.env.NIA_CHAT_STORE_DIR;
   assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin' : '');
@@ -418,7 +418,7 @@ test('BridgeSupervisor hydrates pre-existing 0.3.22 disk store end-to-end withou
   const dispatched = [];
   const baseUrl = await server(t, async (req, res, url) => {
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.searchParams.get('capabilities'), liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage');
+      assert.equal(url.searchParams.get('capabilities'), liveOriginSupported ? 'live-origin,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store');
       stream = res;
       res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
       return;
@@ -668,3 +668,416 @@ test('throwing onError in origin_request failure path does not cause UnhandledPr
   }
   assert.deepEqual(unhandled, []);
 });
+
+test('BridgeSupervisor routes doc.* origin_requests end-to-end and fast-fails unknown or disabled commands', async t => {
+  const dir = await realpath(await temp(t));
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bearer', { mode: 0o600 });
+  const storeDir = join(dir, 'store');
+
+  let stream;
+  const results = [];
+  const baseUrl = await server(t, async (req, res, url) => {
+    if (url.pathname === '/api/bridge/stream') {
+      stream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+      return;
+    }
+    if (url.pathname === '/api/bridge/origin-result') {
+      results.push(await readJson(req));
+      return json(res, { ok: true });
+    }
+    res.writeHead(404).end();
+  });
+
+  // 1. Without --chat-store-dir: doc.* and unknown commands immediately return unavailable
+  const supDisabled = new BridgeSupervisor({
+    baseUrl, tokenFile, cwd: dir,
+    createAdapter: () => assert.fail('unexpected adapter'),
+  });
+  const runningDisabled = supDisabled.start();
+  try {
+    await waitFor(() => stream, 5000);
+    stream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: 'doc-disabled', type: 'doc.find_one',
+      collection: 'sessions', sessionId: session, filter: { _id: session },
+    }));
+    stream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: 'unknown-cmd', type: 'future.unsupported_op',
+      payload: { hello: 'world' },
+    }));
+    await waitFor(() => results.some(r => r.requestId === 'doc-disabled') && results.some(r => r.requestId === 'unknown-cmd'), 5000);
+    assert.deepEqual(results.find(r => r.requestId === 'doc-disabled'), {
+      protocolVersion: 3, requestId: 'doc-disabled', type: 'doc.find_one.result', ok: false, errorCode: 'unavailable',
+    });
+    assert.deepEqual(results.find(r => r.requestId === 'unknown-cmd'), {
+      protocolVersion: 3, requestId: 'unknown-cmd', type: 'future.unsupported_op.result', ok: false, errorCode: 'unavailable',
+    });
+  } finally {
+    await supDisabled.close();
+    await runningDisabled;
+  }
+
+  // 2. With --chat-store-dir: all 6 doc.* commands work over SSE + POST /api/bridge/origin-result
+  stream = undefined;
+  const supEnabled = new BridgeSupervisor({
+    baseUrl, tokenFile, cwd: dir, chatStoreDir: storeDir,
+    createAdapter: () => assert.fail('unexpected adapter'),
+  });
+  const runningEnabled = supEnabled.start();
+  try {
+    await waitFor(() => stream, 5000);
+    const sendDoc = async (requestId, cmd) => {
+      stream.write(sse('origin_request', { protocolVersion: 3, requestId, sessionId: session, ...cmd }));
+      await waitFor(() => results.some(r => r.requestId === requestId), 5000);
+      return results.find(r => r.requestId === requestId);
+    };
+
+    assert.deepEqual(await sendDoc('d1', {
+      type: 'doc.insert_one', collection: 'sessions',
+      doc: { _id: session, status: 'active', messages: [{ id: 'm1', text: 'hi' }] },
+    }), { protocolVersion: 3, requestId: 'd1', type: 'doc.insert_one.result', ok: true });
+
+    assert.deepEqual(await sendDoc('d2', {
+      type: 'doc.update_one', collection: 'sessions',
+      filter: { _id: session },
+      update: { $push: { messages: { id: 'm2', text: 'bye' } } },
+    }), { protocolVersion: 3, requestId: 'd2', type: 'doc.update_one.result', ok: true, matchedCount: 1, modifiedCount: 1, upserted: false });
+
+    assert.deepEqual(await sendDoc('d3', {
+      type: 'doc.find_one', collection: 'sessions',
+      filter: { _id: session }, projection: { messages: { $slice: -1 }, _id: 0 },
+    }), { protocolVersion: 3, requestId: 'd3', type: 'doc.find_one.result', ok: true, doc: { status: 'active', messages: [{ id: 'm2', text: 'bye' }] } });
+
+    assert.deepEqual(await sendDoc('d4', {
+      type: 'doc.find_one_and_update', collection: 'subagent_runs',
+      filter: { toolCallId: 'call:1' },
+      update: { $set: { status: 'done' } },
+      upsert: true, returnDocument: 'after',
+      projection: { toolCallId: 1, status: 1, sessionId: 1, _id: 0 },
+    }), {
+      protocolVersion: 3, requestId: 'd4', type: 'doc.find_one_and_update.result', ok: true,
+      doc: { toolCallId: 'call:1', status: 'done', sessionId: session },
+    });
+
+    const foundSubs = await sendDoc('d5', {
+      type: 'doc.find', collection: 'subagent_runs',
+      filter: { status: 'done' }, projection: { toolCallId: 1, _id: 0 },
+    });
+    assert.deepEqual(foundSubs, {
+      protocolVersion: 3, requestId: 'd5', type: 'doc.find.result', ok: true, docs: [{ toolCallId: 'call:1' }],
+    });
+
+    assert.deepEqual(await sendDoc('d6', {
+      type: 'doc.delete_many', collection: 'subagent_runs', filter: {},
+    }), { protocolVersion: 3, requestId: 'd6', type: 'doc.delete_many.result', ok: true, deletedCount: 1 });
+
+    // Unknown command also fast-fails when store IS enabled
+    assert.deepEqual(await sendDoc('d7', {
+      type: 'doc.aggregate', collection: 'sessions',
+    }), { protocolVersion: 3, requestId: 'd7', type: 'doc.aggregate.result', ok: false, errorCode: 'unavailable' });
+  } finally {
+    await supEnabled.close();
+    await runningEnabled;
+  }
+});
+
+test('BridgeHttp.postOriginResult retries transient HTTP errors (503 -> 200) and network errors with bounded backoff', async t => {
+  const dir = await temp(t);
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bearer', { mode: 0o600 });
+
+  // 1. 503 -> 200 succeeds on retry
+  let attempts = 0;
+  const baseUrl = await server(t, async (req, res, url) => {
+    assert.equal(url.pathname, '/api/bridge/origin-result');
+    await readJson(req);
+    attempts++;
+    if (attempts === 1) return json(res, { error: 'service unavailable' }, 503);
+    return json(res, { ok: true }, 200);
+  });
+  const http = new BridgeHttp({ baseUrl, tokenFile });
+  await http.postOriginResult({ type: 'doc.update_one.result', protocolVersion: 3, requestId: 'retry-503', ok: true, matchedCount: 1, modifiedCount: 1, upserted: false });
+  assert.equal(attempts, 2);
+
+  // 2. Repeated 503 fails after bounded retries (3 total attempts)
+  let always503Attempts = 0;
+  const failUrl = await server(t, async (req, res) => {
+    await readJson(req);
+    always503Attempts++;
+    return json(res, { error: 'down' }, 503);
+  });
+  const failHttp = new BridgeHttp({ baseUrl: failUrl, tokenFile });
+  await assert.rejects(
+    failHttp.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: 'retry-exhaust', ok: true, doc: null }),
+    /HTTP 503/,
+  );
+  assert.equal(always503Attempts, 3);
+
+  // 3. Transient network error (fetch throws TypeError) -> 200 succeeds on retry
+  let fetchCalls = 0;
+  const netHttp = new BridgeHttp({
+    baseUrl: 'http://127.0.0.1:1',
+    tokenFile,
+    fetchImpl: async () => {
+      fetchCalls++;
+      if (fetchCalls === 1) throw new TypeError('fetch failed');
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  await netHttp.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: 'retry-net', ok: true, doc: null });
+  assert.equal(fetchCalls, 2);
+
+  // 4. Non-transient 400 fails immediately without retrying
+  let badReqCalls = 0;
+  const badHttp = new BridgeHttp({
+    baseUrl: 'http://127.0.0.1:1',
+    tokenFile,
+    fetchImpl: async () => {
+      badReqCalls++;
+      return new Response(JSON.stringify({ error: 'bad' }), { status: 400 });
+    },
+  });
+  await assert.rejects(
+    badHttp.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: 'no-retry-400', ok: true, doc: null }),
+    /HTTP 400/,
+  );
+  assert.equal(badReqCalls, 1);
+
+  // 5. Aborting signal during backoff aborts immediately without retrying
+  let abortCalls = 0;
+  const abortController = new AbortController();
+  const abortHttp = new BridgeHttp({
+    baseUrl: 'http://127.0.0.1:1',
+    tokenFile,
+    fetchImpl: async () => {
+      abortCalls++;
+      setTimeout(() => abortController.abort(new Error('caller cancelled')), 30);
+      return new Response(JSON.stringify({ error: 'busy' }), { status: 503 });
+    },
+  });
+  const started = Date.now();
+  await assert.rejects(
+    abortHttp.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: 'abort-backoff', ok: true, doc: null }, abortController.signal),
+    err => err?.name === 'AbortError' && /caller cancelled/.test(String(err?.cause?.message ?? err?.message)),
+  );
+  assert.equal(abortCalls, 1);
+  assert.ok(Date.now() - started < 200, 'abort during backoff must reject promptly');
+
+  // 6. 401 -> token refresh -> 503 -> backoff retry -> 200
+  const refreshTokenFile = join(dir, 'token-refresh');
+  await writeFile(refreshTokenFile, 'expired-token', { mode: 0o600 });
+  const refreshAuths = [];
+  const refreshUrl = await server(t, async (req, res, url) => {
+    assert.equal(url.pathname, '/api/bridge/origin-result');
+    await readJson(req);
+    refreshAuths.push(req.headers.authorization);
+    if (refreshAuths.length === 1) {
+      await writeFile(refreshTokenFile, 'fresh-token', { mode: 0o600 });
+      return json(res, { error: 'unauthorized' }, 401);
+    }
+    if (refreshAuths.length === 2) {
+      return json(res, { error: 'service unavailable' }, 503);
+    }
+    return json(res, { ok: true }, 200);
+  });
+  const refreshHttp = new BridgeHttp({ baseUrl: refreshUrl, tokenFile: refreshTokenFile });
+  await refreshHttp.postOriginResult({ type: 'doc.update_one.result', protocolVersion: 3, requestId: 'retry-401-503-200', ok: true, matchedCount: 1, modifiedCount: 1, upserted: false });
+  assert.deepEqual(refreshAuths, ['Bearer expired-token', 'Bearer fresh-token', 'Bearer fresh-token']);
+
+  // 7. 401 -> 401 fails immediately after single auth retry without 5xx backoff retries
+  let double401Calls = 0;
+  const double401Url = await server(t, async (req, res) => {
+    await readJson(req);
+    double401Calls++;
+    return json(res, { error: 'unauthorized' }, 401);
+  });
+  const double401Http = new BridgeHttp({ baseUrl: double401Url, tokenFile });
+  const double401Start = Date.now();
+  await assert.rejects(
+    double401Http.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: 'fail-401-401', ok: true, doc: null }),
+    /HTTP 401/,
+  );
+  assert.equal(double401Calls, 2);
+  assert.ok(Date.now() - double401Start < 200, '401 -> 401 must fail immediately without backoff retries');
+
+  // 8. 403 and 404 fail immediately without any retry
+  for (const status of [403, 404]) {
+    let calls = 0;
+    const httpNoRetry = new BridgeHttp({
+      baseUrl: 'http://127.0.0.1:1',
+      tokenFile,
+      fetchImpl: async () => {
+        calls++;
+        return new Response(JSON.stringify({ error: `status-${status}` }), { status });
+      },
+    });
+    const startedAt = Date.now();
+    await assert.rejects(
+      httpNoRetry.postOriginResult({ type: 'doc.find_one.result', protocolVersion: 3, requestId: `no-retry-${status}`, ok: true, doc: null }),
+      new RegExp(`HTTP ${status}`),
+    );
+    assert.equal(calls, 1, `HTTP ${status} must not be retried`);
+    assert.ok(Date.now() - startedAt < 200);
+  }
+
+  // 9. 401 -> 503 -> 401 performs strictly one 401 auth retry across the entire call
+  const interleavedTokenFile = join(dir, 'token-interleaved');
+  await writeFile(interleavedTokenFile, 'tok-a', { mode: 0o600 });
+  const interleavedAuths = [];
+  const interleavedStatuses = [401, 503, 401, 200];
+  const interleavedUrl = await server(t, async (req, res) => {
+    await readJson(req);
+    const idx = interleavedAuths.length;
+    interleavedAuths.push(req.headers.authorization);
+    if (idx === 0) await writeFile(interleavedTokenFile, 'tok-b', { mode: 0o600 });
+    if (idx === 2) await writeFile(interleavedTokenFile, 'tok-c', { mode: 0o600 });
+    const status = interleavedStatuses[idx] ?? 200;
+    return json(res, status === 200 ? { ok: true } : { error: `http-${status}` }, status);
+  });
+  const interleavedHttp = new BridgeHttp({ baseUrl: interleavedUrl, tokenFile: interleavedTokenFile });
+  await assert.rejects(
+    interleavedHttp.postOriginResult({ type: 'doc.update_one.result', protocolVersion: 3, requestId: 'fail-401-503-401', ok: true, matchedCount: 1, modifiedCount: 1, upserted: false }),
+    /HTTP 401/,
+  );
+  assert.deepEqual(interleavedAuths, ['Bearer tok-a', 'Bearer tok-b', 'Bearer tok-b']);
+});
+
+test('BridgeSupervisor.close() flushes pending coalesced LocalDocStore updates to disk before exit', async t => {
+  const dir = await realpath(await temp(t));
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bearer', { mode: 0o600 });
+  const storeDir = join(dir, 'store');
+
+  let stream;
+  const results = [];
+  const baseUrl = await server(t, async (req, res, url) => {
+    if (url.pathname === '/api/bridge/stream') {
+      stream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+      return;
+    }
+    if (url.pathname === '/api/bridge/origin-result') {
+      results.push(await readJson(req));
+      return json(res, { ok: true });
+    }
+    res.writeHead(404).end();
+  });
+
+  const supervisor = new BridgeSupervisor({
+    baseUrl, tokenFile, cwd: dir, chatStoreDir: storeDir,
+    createAdapter: () => assert.fail('unexpected adapter'),
+  });
+  const running = supervisor.start();
+  try {
+    await waitFor(() => stream, 5000);
+    stream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: 'flush-ins', type: 'doc.insert_one',
+      collection: 'sessions', sessionId: session, doc: { _id: session, rev: 1 },
+    }));
+    await waitFor(() => results.some(r => r.requestId === 'flush-ins'), 5000);
+
+    stream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: 'flush-upd', type: 'doc.update_one',
+      collection: 'sessions', sessionId: session, filter: { _id: session },
+      update: { $set: { rev: 42 } },
+    }));
+    await waitFor(() => results.some(r => r.requestId === 'flush-upd'), 5000);
+    assert.equal(results.find(r => r.requestId === 'flush-upd').ok, true);
+  } finally {
+    // Immediately close before the 500ms coalescing timer fires
+    await supervisor.close();
+    await running;
+  }
+
+  // Pending dirty update MUST be flushed to disk during graceful shutdown
+  const persisted = JSON.parse(await readFile(join(storeDir, 'sessions', `${session}.json`), 'utf8'));
+  assert.deepEqual(persisted, { _id: session, rev: 42 });
+});
+
+for (const status of [401, 403, 404]) {
+  test(`BridgeSupervisor flushes pending LocalDocStore dirty writes without lingering timers on persistent HTTP ${status} exit`, async t => {
+    const dir = await realpath(await temp(t));
+    const tokenFile = join(dir, 'token');
+    await writeFile(tokenFile, 'tok-0\n', { mode: 0o600 });
+    const storeDir = join(dir, `store-${status}`);
+
+    let streamAttempts = 0;
+    let firstStream;
+    const results = [];
+    const errors = [];
+    let refreshCalls = 0;
+
+    const baseUrl = await server(t, async (req, res, url) => {
+      if (url.pathname === '/api/bridge/stream') {
+        streamAttempts++;
+        if (streamAttempts === 1) {
+          firstStream = res;
+          res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+          return;
+        }
+        res.writeHead(status).end();
+        return;
+      }
+      if (url.pathname === '/api/bridge/origin-result') {
+        results.push(await readJson(req));
+        return json(res, { ok: true });
+      }
+      res.writeHead(404).end();
+    });
+
+    const supervisor = new BridgeSupervisor({
+      baseUrl,
+      tokenFile,
+      cwd: dir,
+      chatStoreDir: storeDir,
+      reconnectMs: 10,
+      refreshToken: async () => {
+        refreshCalls++;
+        await writeFile(tokenFile, `tok-${refreshCalls}\n`, { mode: 0o600 });
+      },
+      onError: error => errors.push(error.message),
+      createAdapter: () => assert.fail('unexpected adapter'),
+    });
+
+    const running = supervisor.start();
+    await waitFor(() => firstStream, 5000);
+    firstStream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: `ins-${status}`, type: 'doc.insert_one',
+      collection: 'sessions', sessionId: session, doc: { _id: session, rev: 1 },
+    }));
+    await waitFor(() => results.some(r => r.requestId === `ins-${status}`), 5000);
+
+    firstStream.write(sse('origin_request', {
+      protocolVersion: 3, requestId: `upd-${status}`, type: 'doc.update_one',
+      collection: 'sessions', sessionId: session, filter: { _id: session },
+      update: { $set: { rev: 99 } },
+    }));
+    await waitFor(() => results.some(r => r.requestId === `upd-${status}`), 5000);
+    assert.equal(results.find(r => r.requestId === `upd-${status}`).ok, true);
+
+    // End the stream so reconnect hits persistent 401/403/404 before the 500ms coalescing timer fires
+    firstStream.end();
+    await running;
+
+    assert.equal(streamAttempts, status === 401 ? 3 : 2);
+    assert.equal(refreshCalls, status === 401 ? 1 : 0);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], new RegExp(`HTTP ${status}`));
+
+    const persisted = JSON.parse(await readFile(join(storeDir, 'sessions', `${session}.json`), 'utf8'));
+    assert.deepEqual(persisted, { _id: session, rev: 99 });
+
+    const docStore = supervisor.docStore;
+    assert.equal(docStore.closed, true);
+    assert.equal(docStore.sessions.size, 0);
+    for (const entry of docStore.cache.values()) {
+      assert.equal(entry.dirty, false);
+      assert.equal(entry.flushTimer, undefined);
+    }
+    for (const entry of docStore.evicting.values()) {
+      assert.equal(entry.dirty, false);
+      assert.equal(entry.flushTimer, undefined);
+    }
+  });
+}

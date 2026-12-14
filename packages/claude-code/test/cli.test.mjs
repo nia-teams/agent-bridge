@@ -161,7 +161,7 @@ test('start documents --chat-store-dir, enforces --session exclusion, and suppor
   const unscopedExit = once(unscopedChild, 'exit');
   t.after(async () => { if (unscopedChild.exitCode === null && unscopedChild.signalCode === null) unscopedChild.kill('SIGKILL'); await unscopedExit; });
   assert.deepEqual(await unscopedExit, [0, null]);
-  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage' : 'external-chat-storage']);
+  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store']);
 });
 
 test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', { timeout: 15000 }, async t => {

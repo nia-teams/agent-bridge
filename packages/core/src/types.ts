@@ -99,11 +99,78 @@ export type ChatResult = ChatResultBase & (
   | { type: 'chat.append_message.result'; ok: true; status: 'appended' | 'replay'; message: ChatMessage; seq: number }
   | { type: 'chat.update_message.result'; ok: true; message: ChatMessage }
 );
-export type OriginCommand = WorkspaceRequest | ChatRequest;
-export type OriginResult = WorkspaceResult | ChatResult;
+export type DocCollection = 'sessions' | 'subagent_runs';
+interface DocRequestBase { protocolVersion: 3; requestId: string; collection: DocCollection; sessionId: string }
+export type DocRequest = DocRequestBase & (
+  | { type: 'doc.insert_one'; doc: Record<string, unknown> }
+  | { type: 'doc.update_one'; filter: Record<string, unknown>; update: Record<string, unknown>; upsert?: boolean; arrayFilters?: Record<string, unknown>[] }
+  | { type: 'doc.find_one'; filter: Record<string, unknown>; projection?: Record<string, unknown>; sort?: Record<string, 1 | -1> }
+  | { type: 'doc.find'; filter: Record<string, unknown>; projection?: Record<string, unknown>; sort?: Record<string, 1 | -1>; limit?: number }
+  | {
+      type: 'doc.find_one_and_update';
+      filter: Record<string, unknown>;
+      update: Record<string, unknown>;
+      upsert?: boolean;
+      returnDocument?: 'before' | 'after';
+      projection?: Record<string, unknown>;
+      arrayFilters?: Record<string, unknown>[];
+    }
+  | { type: 'doc.delete_many'; filter: Record<string, unknown> }
+);
+export type DocErrorCode =
+  | 'not_found'
+  | 'invalid_path'
+  | 'forbidden'
+  | 'unavailable'
+  | 'invalid_request'
+  | 'conflict'
+  | 'limit_exceeded';
+export type DocResult =
+  | { protocolVersion: 3; requestId: string; type: `${DocRequest['type']}.result`; ok: false; errorCode: DocErrorCode }
+  | { protocolVersion: 3; requestId: string; type: 'doc.insert_one.result'; ok: true }
+  | { protocolVersion: 3; requestId: string; type: 'doc.update_one.result'; ok: true; matchedCount: number; modifiedCount: number; upserted: boolean }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find_one.result'; ok: true; doc: Record<string, unknown> | null }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find.result'; ok: true; docs: Record<string, unknown>[] }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find_one_and_update.result'; ok: true; doc: Record<string, unknown> | null }
+  | { protocolVersion: 3; requestId: string; type: 'doc.delete_many.result'; ok: true; deletedCount: number };
+export type OriginCommand = WorkspaceRequest | ChatRequest | DocRequest;
+export type OriginResult = WorkspaceResult | ChatResult | DocResult;
 export interface BridgeOriginRequest { type: 'origin_request'; command: OriginCommand }
 export type BridgeDeliveryFrame = (BridgeDispatch | (Omit<BridgeDispatch, 'type'> & { type: 'message' }) | BridgeCardAction | BridgeCancel) & { eventSeq?: number };
 export type BridgeFrame = BridgeDeliveryFrame | BridgeOriginRequest | { type: 'supersede'; sessionId?: string };
 export interface ToolCall { turnId: string; toolCallId: string; name: string; arguments: Record<string, unknown> }
 export interface ToolResult { content: string | Array<Record<string, unknown>>; isError?: boolean }
+export type BridgeProtocolVersion = 1 | 2;
+export type BridgeAssistantStopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'error' | 'refusal';
+export interface BridgeToolCallRecord {
+  id: string;
+  name: string;
+  arguments: string;
+}
+export interface BridgeAssistantMessagePayload {
+  type: 'assistant';
+  content: string | null;
+  reasoning?: string;
+  toolCalls?: BridgeToolCallRecord[];
+  model?: string;
+  stopReason?: BridgeAssistantStopReason;
+  inputTokens?: number;
+}
+export interface BridgeToolMessagePayload {
+  type: 'tool';
+  toolCallId: string;
+  content: string;
+  isError?: boolean;
+}
+export interface BridgeCompactionMessagePayload {
+  type: 'compaction';
+  summary: string;
+  droppedCount?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+}
+export type BridgeMessagePayload =
+  | BridgeAssistantMessagePayload
+  | BridgeToolMessagePayload
+  | BridgeCompactionMessagePayload;
 export interface BridgeEvent extends Record<string, unknown> { seq: number; timestamp: number; type: string }

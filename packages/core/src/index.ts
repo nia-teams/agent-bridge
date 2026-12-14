@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './message-assembler.js';
 export * from './http-uplink.js';
 export * from './session-worker.js';
 export * from './supervisor.js';
