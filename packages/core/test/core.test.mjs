@@ -506,3 +506,92 @@ test('fetchBridgeTools retries once on HTTP 401 with reread token and rejects in
   mode = 'invalid';
   await assert.rejects(fetchBridgeTools(http, session), /Invalid Bridge tool catalog/);
 });
+
+test('nia_search_tools lists full compact directory on empty query, ranks name/namespace hits first, and discloses remaining matches above 25', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'bearer');
+  const tool = (name, namespace, description, deferLoading = true, inputSchema = { type: 'object', properties: { x: { type: 'string' } } }) =>
+    ({ name, deferLoading, namespace, description, inputSchema });
+  const longFirstLine = 'A'.repeat(250);
+  const liveTools = [
+    tool('send_message', 'nia-core', 'Eager tool', false),
+    ...Array.from({ length: 26 }, (_, i) =>
+      tool(`alpha_${String(i).padStart(2, '0')}`, 'alpha', `Alpha tool ${i} mentions mac in description\nSecond line details`)),
+    tool('hmac_sign', 'crypto', 'Sign HMAC payload'),
+    tool('mac_shell', 'mac', `\n  Run command on connected Mac\nSecond line omitted`),
+    tool('mac_shell_helper', 'mac', 'Helper for mac_shell'),
+    tool('mac_read', 'mac', `${longFirstLine}\nSecond line`),
+    tool('no_desc_tool', 'custom', undefined),
+  ];
+  const baseUrl = await server(t, async (_req, res, url) => {
+    assert.equal(url.pathname, '/api/bridge/contract');
+    assert.equal(url.searchParams.get('toolsOnly'), '1');
+    return json(res, { tools: liveTools });
+  });
+  const relay = await createMcpSession({ tools: liveTools, getTurnId: async () => 'turn-search' });
+  const child = spawn(process.execPath, [mcpEntry], { env: { ...process.env, NIA_BRIDGE_MCP_SOCKET: relay.socketPath,
+    NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_SESSION_ID: session, NIA_BRIDGE_TOKEN_FILE: tokenFile }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let id = 0;
+  const call = async (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id: ++id }) + '\n');
+    const { value } = await lines.next();
+    const frame = JSON.parse(value);
+    assert.equal(frame.id, id);
+    return frame.result;
+  };
+  try {
+    const listed = await call('tools/list');
+    const searchTool = listed.tools.find(entry => entry.name === 'nia_search_tools');
+    assert.match(searchTool.description, /mid-session/i);
+
+    // Empty / whitespace query returns full untruncated compact catalog (all 31 deferred tools, no inputSchema).
+    const emptyRes = await call('tools/call', { name: 'nia_search_tools', arguments: {} });
+    const catalog = JSON.parse(emptyRes.content[0].text);
+    assert.equal(catalog.length, 31);
+    assert.deepEqual(catalog[27], { name: 'mac_shell', namespace: 'mac', description: 'Run command on connected Mac' });
+    assert.equal(catalog[29].name, 'mac_read');
+    assert.equal(catalog[29].description.length, 200);
+    assert.ok(catalog[29].description.endsWith('...'));
+    assert.deepEqual(catalog[30], { name: 'no_desc_tool', namespace: 'custom', description: '' });
+    assert.equal('inputSchema' in catalog[0], false);
+
+    const blankRes = await call('tools/call', { name: 'nia_search_tools', arguments: { query: '   ', namespace: '  ' } });
+    assert.deepEqual(JSON.parse(blankRes.content[0].text), catalog);
+
+    // Non-string query or namespace is rejected explicitly without hiding errors.
+    assert.equal((await call('tools/call', { name: 'nia_search_tools', arguments: { query: 123 } })).isError, true);
+    assert.equal((await call('tools/call', { name: 'nia_search_tools', arguments: { namespace: true } })).isError, true);
+
+    // Filtered query > 25 matches: ranks namespace/name hits ahead of description-only hits and discloses remaining.
+    const macRes = await call('tools/call', { name: 'nia_search_tools', arguments: { query: 'mac' } });
+    const macPayload = JSON.parse(macRes.content[0].text);
+    assert.equal(macPayload.total, 30);
+    assert.equal(macPayload.tools.length, 25);
+    assert.equal(macPayload.remainingCount, 5);
+    assert.deepEqual(macPayload.tools.slice(0, 4).map(entry => entry.name), ['mac_shell', 'mac_shell_helper', 'mac_read', 'hmac_sign']);
+    assert.equal(macPayload.tools[0].inputSchema.type, 'object');
+    assert.deepEqual(macPayload.remaining, [
+      { name: 'alpha_21', namespace: 'alpha' },
+      { name: 'alpha_22', namespace: 'alpha' },
+      { name: 'alpha_23', namespace: 'alpha' },
+      { name: 'alpha_24', namespace: 'alpha' },
+      { name: 'alpha_25', namespace: 'alpha' },
+    ]);
+
+    // Namespace filter > 25 matches also discloses remaining tools explicitly.
+    const nsRes = await call('tools/call', { name: 'nia_search_tools', arguments: { namespace: 'alpha' } });
+    const nsPayload = JSON.parse(nsRes.content[0].text);
+    assert.equal(nsPayload.total, 26);
+    assert.equal(nsPayload.tools.length, 25);
+    assert.equal(nsPayload.remainingCount, 1);
+    assert.deepEqual(nsPayload.remaining, [{ name: 'alpha_25', namespace: 'alpha' }]);
+
+    // Exact name match ranks ahead of prefix match and returns plain array when <= 25.
+    const exactRes = await call('tools/call', { name: 'nia_search_tools', arguments: { query: 'mac_shell' } });
+    const exactPayload = JSON.parse(exactRes.content[0].text);
+    assert.equal(Array.isArray(exactPayload), true);
+    assert.deepEqual(exactPayload.map(entry => entry.name), ['mac_shell', 'mac_shell_helper']);
+  } finally { child.stdin.end(); await exit; await relay.close(); }
+});

@@ -65,9 +65,27 @@ function readContext<T>(socketPath: string, mode: Mode): Promise<T> {
     });
   });
 }
+const MAX_SEARCH_RESULTS = 25;
+const MAX_SUMMARY_LENGTH = 200;
+const summarizeDescription = (description: unknown): string => {
+  const first = (typeof description === 'string' ? description : '').split(/\r?\n/).find(line => line.trim())?.trim() ?? '';
+  const chars = Array.from(first);
+  return chars.length > MAX_SUMMARY_LENGTH ? `${chars.slice(0, MAX_SUMMARY_LENGTH - 3).join('')}...` : first;
+};
+const searchRank = (tool: BridgeTool, normalizedQuery: string, terms: string[]): number => {
+  const name = (typeof tool.name === 'string' ? tool.name : '').toLowerCase();
+  const namespace = (typeof tool.namespace === 'string' ? tool.namespace : '').toLowerCase();
+  if (name === normalizedQuery) return 0;
+  if (namespace === normalizedQuery) return 1;
+  if (terms.every(term => name.includes(term))) return 2;
+  if (terms.every(term => name.includes(term) || namespace.includes(term))) return 3;
+  if (terms.some(term => name.includes(term) || namespace.includes(term))) return 4;
+  return 5;
+};
 const objectSchema = (properties: object) => ({ type: 'object', properties, additionalProperties: false });
 const progressive = [
-  { name: 'nia_search_tools', description: 'Find platform tools by keyword or namespace and return their argument schemas.',
+  { name: 'nia_search_tools',
+    description: 'Discover deferred platform tools and their argument schemas. Available tools may change mid-session (e.g. newly connected devices or MCP servers). Omit query and namespace to list all deferred tools (name, namespace, summary); pass query or namespace to get full schemas.',
     inputSchema: objectSchema({ query: { type: 'string' }, namespace: { type: 'string' } }) },
   { name: 'nia_call_tool', description: 'Call a platform tool by its exact name with arguments matching its schema.',
     inputSchema: { ...objectSchema({ name: { type: 'string' }, arguments: { type: 'object' } }), required: ['name', 'arguments'] } },
@@ -125,11 +143,35 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
         const args = params.arguments === undefined ? {} : asRecord(params.arguments);
         if (!args) { result(text('Unknown platform tool or invalid arguments', true)); return; }
         if (params.name === 'nia_search_tools') {
+          if ((args.query !== undefined && typeof args.query !== 'string') ||
+              (args.namespace !== undefined && typeof args.namespace !== 'string')) {
+            result(text('Unknown platform tool or invalid arguments', true)); return;
+          }
           const all = await refreshCatalog();
+          const deferred = all.filter(tool => tool.deferLoading === true);
+          const namespace = typeof args.namespace === 'string' ? args.namespace.trim() : '';
           const terms = typeof args.query === 'string' ? args.query.toLowerCase().trim().split(/\s+/).filter(Boolean) : [];
-          const matches = all.filter(tool => tool.deferLoading === true && (!args.namespace || args.namespace === tool.namespace) &&
+          if (!namespace && terms.length === 0) {
+            result(text(JSON.stringify(deferred.map(({ name, namespace: ns, description }) => ({
+              name, namespace: ns, description: summarizeDescription(description),
+            })))));
+            return;
+          }
+          const normalizedQuery = terms.join(' ');
+          const matches = deferred.filter(tool => (!namespace || namespace === tool.namespace) &&
             terms.every(term => `${tool.name} ${tool.namespace} ${tool.description}`.toLowerCase().includes(term)));
-          result(text(JSON.stringify(matches.slice(0, 25))));
+          if (terms.length > 0) matches.sort((a, b) => searchRank(a, normalizedQuery, terms) - searchRank(b, normalizedQuery, terms));
+          if (matches.length <= MAX_SEARCH_RESULTS) {
+            result(text(JSON.stringify(matches)));
+            return;
+          }
+          const remaining = matches.slice(MAX_SEARCH_RESULTS);
+          result(text(JSON.stringify({
+            tools: matches.slice(0, MAX_SEARCH_RESULTS),
+            total: matches.length,
+            remainingCount: remaining.length,
+            remaining: remaining.map(({ name, namespace: ns }) => ({ name, namespace: ns })),
+          })));
           return;
         }
         const indirect = params.name === 'nia_call_tool';
