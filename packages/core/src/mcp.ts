@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { BridgeHttp, callBridgeTool } from './http-uplink.js';
+import { BridgeHttp, callBridgeTool, fetchBridgeTools } from './http-uplink.js';
 import { isBridgeSessionId } from './session-worker.js';
 import type { BridgeTool, ToolResult } from './types.js';
 
@@ -89,11 +89,21 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
   const lifetime = new AbortController();
   const tasks = new Set<Promise<void>>();
   const lines = createInterface({ input, crlfDelay: Infinity });
-  let catalog: Promise<BridgeTool[]> | undefined;
-  const tools = () => catalog ??= readContext<{ tools: BridgeTool[] }>(socketPath, 'catalog').then(response => {
-    if (!Array.isArray(response.tools)) throw new Error('Invalid catalog');
-    return response.tools;
-  }).catch(error => { catalog = undefined; throw error; });
+  let catalog: BridgeTool[] | undefined;
+  let initialCatalog: Promise<BridgeTool[]> | undefined;
+  let refreshing: Promise<BridgeTool[]> | undefined;
+  const loadCatalog = (): Promise<BridgeTool[]> => catalog ? Promise.resolve(catalog) : initialCatalog ??= readContext<{ tools: BridgeTool[] }>(socketPath, 'catalog')
+    .then(response => {
+      if (!Array.isArray(response.tools)) throw new Error('Invalid catalog');
+      return catalog ??= response.tools;
+    })
+    .finally(() => { initialCatalog = undefined; });
+  const refreshCatalog = (): Promise<BridgeTool[]> => refreshing ??= fetchBridgeTools(http, sessionId, lifetime.signal)
+    .then(fresh => {
+      catalog = fresh;
+      return fresh;
+    })
+    .finally(() => { refreshing = undefined; });
   const write = (frame: object) => output.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
   async function receive(line: string): Promise<void> {
     let request: Record<string, unknown> | undefined;
@@ -110,12 +120,12 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
       if (method === 'initialize') result({ protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params.protocolVersion)) ? params.protocolVersion : '2024-11-05',
         capabilities: { tools: {} }, serverInfo: { name: 'nia', version: '0.4.0-next.0' } });
       else if (method === 'ping') result({});
-      else if (method === 'tools/list') result({ tools: listedTools(await tools()) });
+      else if (method === 'tools/list') result({ tools: listedTools(await loadCatalog()) });
       else if (method === 'tools/call') {
         const args = params.arguments === undefined ? {} : asRecord(params.arguments);
         if (!args) { result(text('Unknown platform tool or invalid arguments', true)); return; }
-        const all = await tools();
         if (params.name === 'nia_search_tools') {
+          const all = await refreshCatalog();
           const terms = typeof args.query === 'string' ? args.query.toLowerCase().trim().split(/\s+/).filter(Boolean) : [];
           const matches = all.filter(tool => tool.deferLoading === true && (!args.namespace || args.namespace === tool.namespace) &&
             terms.every(term => `${tool.name} ${tool.namespace} ${tool.description}`.toLowerCase().includes(term)));
@@ -125,8 +135,15 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
         const indirect = params.name === 'nia_call_tool';
         const name = indirect ? args.name : params.name;
         const arguments_ = indirect ? asRecord(args.arguments) : args;
-        if (typeof name !== 'string' || !arguments_ || !all.some(tool => tool.name === name && (indirect || tool.deferLoading === false))) {
+        if (typeof name !== 'string' || !name || !arguments_) {
           result(text('Unknown platform tool or invalid arguments', true)); return;
+        }
+        const hasTool = (list: BridgeTool[]) => list.some(tool => tool.name === name && (indirect || tool.deferLoading === false));
+        let all = await loadCatalog();
+        if (!hasTool(all)) {
+          if (!indirect) { result(text('Unknown platform tool or invalid arguments', true)); return; }
+          all = await refreshCatalog();
+          if (!hasTool(all)) { result(text('Unknown platform tool or invalid arguments', true)); return; }
         }
         const { turnId } = await readContext<{ turnId?: string }>(socketPath, 'turn');
         if (!turnId) { result(text('No active Nia turn', true)); return; }

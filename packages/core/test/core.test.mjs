@@ -6,7 +6,7 @@ import { chmod, readFile, readdir, stat, symlink, writeFile } from 'node:fs/prom
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { BridgeHttp, BridgeSupervisor, Ed25519TokenRefresher, HttpUplink, challengeMessage, createMcpSession, generateEd25519KeyPair, loadCredentials,
+import { BridgeHttp, BridgeSupervisor, Ed25519TokenRefresher, HttpUplink, challengeMessage, createMcpSession, fetchBridgeTools, generateEd25519KeyPair, loadCredentials,
   mcpEntry, parseBridgeSse, readBridgeStream, saveCredentials, signMessage } from '../dist/index.js';
 import { liveOriginSupported } from '../dist/workspace.js';
 import { json, readJson, secondSession, server, session, sse, temp, waitFor } from './helpers.mjs';
@@ -297,15 +297,24 @@ test('multiplexed SSE lets cancel overtake a stuck dispatch and fences only that
 test('stdio MCP exposes direct and progressive tools, rereads tokens and preserves content blocks', async t => {
   const tokenFile = join(await temp(t), 'token');
   await writeFile(tokenFile, 'initial');
+  const tool = (name, deferLoading, namespace) => ({ name, deferLoading, namespace, description: 'Example', inputSchema: { type: 'object' } });
+  const initialTools = [tool('send_message', false, 'nia-core'), tool('list_items', true, 'inventory')];
   const requests = [];
+  const contractRequests = [];
   const baseUrl = await server(t, async (req, res, url) => {
+    if (url.pathname === '/api/bridge/contract') {
+      assert.equal(req.method, 'GET');
+      assert.equal(url.searchParams.get('sessionId'), session);
+      assert.equal(url.searchParams.get('toolsOnly'), '1');
+      contractRequests.push(req.headers.authorization);
+      return json(res, { tools: initialTools });
+    }
     assert.equal(url.pathname, '/api/bridge/tool-call');
     requests.push({ auth: req.headers.authorization, ...await readJson(req) });
     json(res, { content: [{ type: 'text', text: 'success' }], isError: false });
   });
-  const tool = (name, deferLoading, namespace) => ({ name, deferLoading, namespace, description: 'Example', inputSchema: { type: 'object' } });
   let turnLookups = 0;
-  const relay = await createMcpSession({ tools: [tool('send_message', false, 'nia-core'), tool('list_items', true, 'inventory')],
+  const relay = await createMcpSession({ tools: initialTools,
     getTurnId: async () => { turnLookups++; return 'turn'; } });
   const child = spawn(process.execPath, [mcpEntry], { env: { ...process.env, NIA_BRIDGE_MCP_SOCKET: relay.socketPath,
     NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_SESSION_ID: session, NIA_BRIDGE_TOKEN_FILE: tokenFile }, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -322,22 +331,178 @@ test('stdio MCP exposes direct and progressive tools, rereads tokens and preserv
   try {
     assert.equal((await call('initialize', { protocolVersion: '2024-11-05' })).serverInfo.name, 'nia');
     assert.deepEqual((await call('tools/list')).tools.map(tool => tool.name), ['send_message', 'nia_search_tools', 'nia_call_tool']);
+    assert.equal(contractRequests.length, 0, 'tools/list uses the local socket without HTTP');
     const found = await call('tools/call', { name: 'nia_search_tools', arguments: { query: 'items Example', namespace: 'inventory' } });
     assert.equal(JSON.parse(found.content[0].text)[0].inputSchema.type, 'object');
+    assert.equal(contractRequests.length, 1);
     assert.equal((await call('tools/call', { name: 'list_items' })).isError, true);
     assert.equal((await call('tools/call', { name: 'not_in_catalog' })).isError, true);
+    assert.equal(contractRequests.length, 1, 'direct non-eager calls fail locally without refreshing');
     assert.equal((await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'not_in_catalog', arguments: {} } })).isError, true);
+    assert.equal(contractRequests.length, 2, 'nia_call_tool refreshes once on local miss');
     assert.equal((await call('tools/call', { name: 'send_message', arguments: [] })).isError, true);
     assert.equal((await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'send_message', arguments: [] } })).isError, true);
+    assert.equal((await call('tools/call', { name: 'nia_call_tool', arguments: { name: '', arguments: {} } })).isError, true);
+    assert.equal(contractRequests.length, 2, 'invalid arguments and empty names fail without refreshing');
     assert.equal(turnLookups, 0, 'catalog searches and invalid tools cannot prove prompt admission');
     await call('tools/call', { name: 'send_message', arguments: { text: 'hello' } });
     await writeFile(tokenFile, 'rotated');
     const invoked = await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'list_items', arguments: { page: 3 } } });
     assert.deepEqual(invoked.content, [{ type: 'text', text: 'success' }]);
+    assert.equal(contractRequests.length, 2, 'local catalog hit skips extra contract fetch');
     assert.deepEqual(requests.map(({ auth, name }) => [auth, name]), [['Bearer initial', 'send_message'], ['Bearer rotated', 'list_items']]);
     assert.deepEqual(requests[1].arguments, { page: 3 });
     assert.equal(requests[1].sessionId, session);
     assert.equal(requests[1].turnId, 'turn');
     assert.equal(turnLookups, 2);
   } finally { child.stdin.end(); await exit; await relay.close(); }
+});
+
+test('stdio MCP hot-refreshes tools on search, coalesces concurrent searches, refreshes on call miss and surfaces refresh errors', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'bearer');
+  const tool = (name, deferLoading, namespace, description = 'Example', inputSchema = { type: 'object' }) =>
+    ({ name, deferLoading, namespace, description, inputSchema });
+  const initialTools = [
+    tool('send_message', false, 'nia-core'),
+    tool('list_items', true, 'inventory', 'List v1', { type: 'object', properties: { v1: { type: 'string' } } }),
+    tool('legacy_tool', true, 'legacy', 'To be removed'),
+  ];
+  let liveTools = [
+    tool('send_message', false, 'nia-core'),
+    tool('list_items', true, 'inventory', 'List v2', { type: 'object', properties: { v2: { type: 'number' } } }),
+    tool('mac_read', true, 'mac', 'Read Mac file', { type: 'object', properties: { path: { type: 'string' } } }),
+  ];
+  let contractStatus = 200;
+  let contractGate;
+  let contractCalls = 0;
+  const toolCalls = [];
+  const baseUrl = await server(t, async (req, res, url) => {
+    if (url.pathname === '/api/bridge/contract') {
+      assert.equal(req.method, 'GET');
+      assert.equal(url.searchParams.get('sessionId'), session);
+      assert.equal(url.searchParams.get('toolsOnly'), '1');
+      contractCalls++;
+      if (contractGate) await contractGate;
+      if (contractStatus !== 200) return json(res, { error: 'boom' }, contractStatus);
+      return json(res, { tools: liveTools });
+    }
+    assert.equal(url.pathname, '/api/bridge/tool-call');
+    const body = await readJson(req);
+    toolCalls.push(body);
+    return json(res, { content: `called:${body.name}` });
+  });
+  let turnLookups = 0;
+  const relay = await createMcpSession({ tools: initialTools,
+    getTurnId: async () => { turnLookups++; return 'turn-hot'; } });
+  const child = spawn(process.execPath, [mcpEntry], { env: { ...process.env, NIA_BRIDGE_MCP_SOCKET: relay.socketPath,
+    NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_SESSION_ID: session, NIA_BRIDGE_TOKEN_FILE: tokenFile }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const exit = once(child, 'exit');
+  const pending = new Map();
+  const rl = createInterface({ input: child.stdout });
+  rl.on('line', line => {
+    const frame = JSON.parse(line);
+    const resolve = pending.get(frame.id);
+    if (resolve) { pending.delete(frame.id); resolve(frame.result); }
+  });
+  let nextId = 0;
+  const call = (method, params) => {
+    const id = ++nextId;
+    return new Promise(resolve => {
+      pending.set(id, resolve);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
+    });
+  };
+  try {
+    assert.deepEqual((await call('tools/list')).tools.map(entry => entry.name), ['send_message', 'nia_search_tools', 'nia_call_tool']);
+    assert.equal(contractCalls, 0);
+
+    // Direct nia_call_tool on a newly added tool refreshes once on local cache miss and succeeds.
+    const directNew = await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'mac_read', arguments: { path: '/tmp/a' } } });
+    assert.deepEqual(directNew.content, [{ type: 'text', text: 'called:mac_read' }]);
+    assert.equal(contractCalls, 1);
+    assert.equal(turnLookups, 1);
+
+    // Second nia_call_tool on the same tool hits the updated local catalog without another contract request.
+    const cachedHit = await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'mac_read', arguments: { path: '/tmp/b' } } });
+    assert.deepEqual(cachedHit.content, [{ type: 'text', text: 'called:mac_read' }]);
+    assert.equal(contractCalls, 1);
+    assert.equal(turnLookups, 2);
+
+    // Still-missing tool refreshes once, rejects, and never looks up turnId.
+    const stillMissing = await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'does_not_exist', arguments: {} } });
+    assert.equal(stillMissing.isError, true);
+    assert.equal(contractCalls, 2);
+    assert.equal(turnLookups, 2);
+
+    // Dynamic add / schema update / removal + coalescing of concurrent nia_search_tools calls.
+    liveTools = [
+      tool('send_message', false, 'nia-core'),
+      tool('list_items', true, 'inventory', 'List v3', { type: 'object', properties: { v3: { type: 'boolean' } } }),
+      tool('mcp_extra', true, 'custom', 'Added dynamically', { type: 'object', properties: { id: { type: 'string' } } }),
+    ];
+    let release;
+    contractGate = new Promise(resolve => { release = resolve; });
+    const searchA = call('tools/call', { name: 'nia_search_tools', arguments: { query: 'list' } });
+    const searchB = call('tools/call', { name: 'nia_search_tools', arguments: { namespace: 'custom' } });
+    const searchRemoved = call('tools/call', { name: 'nia_search_tools', arguments: { query: 'legacy' } });
+    await waitFor(() => contractCalls === 3);
+    release();
+    contractGate = undefined;
+    const [resA, resB, resRemoved] = await Promise.all([searchA, searchB, searchRemoved]);
+    assert.equal(contractCalls, 3, 'concurrent searches share a single in-flight contract refresh');
+    assert.equal(turnLookups, 2, 'search never looks up turnId');
+    assert.deepEqual(JSON.parse(resA.content[0].text), [liveTools[1]]);
+    assert.deepEqual(JSON.parse(resB.content[0].text), [liveTools[2]]);
+    assert.deepEqual(JSON.parse(resRemoved.content[0].text), []);
+
+    // HTTP 500 during refresh returns an explicit error instead of stale results, and keeps local catalog intact.
+    contractStatus = 500;
+    const failedSearch = await call('tools/call', { name: 'nia_search_tools', arguments: { query: 'list' } });
+    assert.equal(failedSearch.isError, true);
+    assert.equal(contractCalls, 4);
+    const localAfterError = await call('tools/call', { name: 'nia_call_tool', arguments: { name: 'mcp_extra', arguments: { id: '1' } } });
+    assert.deepEqual(localAfterError.content, [{ type: 'text', text: 'called:mcp_extra' }]);
+    assert.equal(contractCalls, 4, 'failed refresh did not clear the last valid local catalog');
+    assert.equal(turnLookups, 3);
+
+    // Subsequent search recovers cleanly once the server returns 200 again.
+    contractStatus = 200;
+    const recoveredSearch = await call('tools/call', { name: 'nia_search_tools', arguments: { namespace: 'custom' } });
+    assert.equal(recoveredSearch.isError, undefined);
+    assert.deepEqual(JSON.parse(recoveredSearch.content[0].text), [liveTools[2]]);
+    assert.equal(contractCalls, 5);
+    assert.deepEqual(toolCalls.map(c => [c.name, c.arguments]), [
+      ['mac_read', { path: '/tmp/a' }],
+      ['mac_read', { path: '/tmp/b' }],
+      ['mcp_extra', { id: '1' }],
+    ]);
+  } finally { rl.close(); child.stdin.end(); await exit; await relay.close(); }
+});
+
+test('fetchBridgeTools retries once on HTTP 401 with reread token and rejects invalid payloads', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'expired');
+  const authHeaders = [];
+  const expectedTools = [{ name: 'mac_read', description: 'Read', namespace: 'mac', deferLoading: true, inputSchema: { type: 'object' } }];
+  let mode = 'rotate';
+  const baseUrl = await server(t, async (req, res, url) => {
+    assert.equal(req.method, 'GET');
+    assert.equal(url.pathname, '/api/bridge/contract');
+    assert.equal(url.searchParams.get('sessionId'), session);
+    assert.equal(url.searchParams.get('toolsOnly'), '1');
+    authHeaders.push(req.headers.authorization);
+    if (mode === 'rotate' && authHeaders.length === 1) {
+      await writeFile(tokenFile, 'rotated');
+      return json(res, { error: 'unauthorized' }, 401);
+    }
+    if (mode === 'invalid') return json(res, { systemPrompt: 'missing tools' });
+    return json(res, { tools: expectedTools });
+  });
+  const http = new BridgeHttp({ baseUrl, tokenFile });
+  const tools = await fetchBridgeTools(http, session);
+  assert.deepEqual(tools, expectedTools);
+  assert.deepEqual(authHeaders, ['Bearer expired', 'Bearer rotated']);
+  mode = 'invalid';
+  await assert.rejects(fetchBridgeTools(http, session), /Invalid Bridge tool catalog/);
 });

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { normalizeServerUrl, BridgeHttpError } from './http.js';
-import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
+import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
 export class BridgeHttp {
@@ -21,7 +21,7 @@ export class BridgeHttp {
   }
   async postOriginResult(result: OriginResult | Record<string, unknown>, signal?: AbortSignal): Promise<void> {
     const deadline = signalWithTimeout(15_000, signal);
-    const response = await requestPostWithAuthRetry(this, 'origin-result', deadline, result);
+    const response = await requestWithAuthRetry(this, 'origin-result', deadline, result);
     if (!response.ok) {
       await response.body?.cancel();
       throw new BridgeHttpError(response.status, '/api/bridge/origin-result');
@@ -38,13 +38,20 @@ async function responseJson<T>(response: Response, route: string): Promise<T> {
 }
 const signalWithTimeout = (ms: number, signal?: AbortSignal) => signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
 
+export async function fetchBridgeTools(http: BridgeHttp, sessionId: string, signal?: AbortSignal): Promise<BridgeTool[]> {
+  const deadline = signalWithTimeout(30_000, signal);
+  const contract = await getWithAuthRetry<{ tools?: unknown }>(http, `contract?sessionId=${encodeURIComponent(sessionId)}&toolsOnly=1`, deadline);
+  if (!Array.isArray(contract?.tools)) throw new Error('Invalid Bridge tool catalog');
+  return contract.tools as BridgeTool[];
+}
+
 export async function callBridgeTool(http: BridgeHttp, sessionId: string, call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
   const deadline = signalWithTimeout(120_000, signal);
   const body = { ...call, sessionId };
   return postWithAuthRetry(http, 'tool-call', deadline, body);
 }
 
-async function requestPostWithAuthRetry(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<Response> {
+async function requestWithAuthRetry(http: BridgeHttp, route: string, signal: AbortSignal, body?: object): Promise<Response> {
   let response = await http.request(route, signal, body);
   // Only retry a definite authentication rejection. An ambiguous failure can have side effects.
   if (response.status === 401) {
@@ -54,8 +61,12 @@ async function requestPostWithAuthRetry(http: BridgeHttp, route: string, signal:
   return response;
 }
 
+async function getWithAuthRetry<T>(http: BridgeHttp, route: string, signal: AbortSignal): Promise<T> {
+  return responseJson(await requestWithAuthRetry(http, route, signal), route);
+}
+
 async function postWithAuthRetry<T>(http: BridgeHttp, route: string, signal: AbortSignal, body: object): Promise<T> {
-  return responseJson(await requestPostWithAuthRetry(http, route, signal, body), route);
+  return responseJson(await requestWithAuthRetry(http, route, signal, body), route);
 }
 
 export async function upsertBridgeCard(http: BridgeHttp, req: BridgeCardUpsertRequest, signal: AbortSignal) {

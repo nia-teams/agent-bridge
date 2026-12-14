@@ -63,7 +63,7 @@ data: {"sessionId":"0123456789abcdef01234567","turnId":"turn-1","eventSeq":4,"de
 
 ## Session contract
 
-`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, eventSeq?, issuer?, teamId?, groupChatId? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events.
+`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, eventSeq?, issuer?, teamId?, groupChatId? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events. `GET /api/bridge/contract?sessionId=<id>&toolsOnly=1` fetches the current `tools` array for live MCP catalog refresh using a 30-second deadline and a single retry after HTTP `401` rereading the token file.
 
 ## TaskBar approval cards
 
@@ -95,9 +95,9 @@ Non-streaming `origin_request` results and all `origin_request` failures are pos
 
 The `nia-bridge-mcp` command takes its configuration from `NIA_BRIDGE_SESSION_ID`, `NIA_BRIDGE_SERVER_URL`, `NIA_BRIDGE_TOKEN_FILE` and `NIA_BRIDGE_MCP_SOCKET`. The client and server exchange one JSON-RPC 2.0 message per line. `initialize`, `ping`, `tools/list` and `tools/call` are implemented. `initialize` echoes protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`; otherwise it selects `2024-11-05`. A local socket (named pipe on Windows) supplies the catalog and current turn ID to the stdio process; it does not proxy HTTP calls.
 
-- `tools/list` returns entries with `deferLoading: false` plus the two tools below.
-- `nia_search_tools({ query?, namespace? })` searches only entries with `deferLoading: true`. It filters by exact namespace if supplied and requires every whitespace-separated, case-insensitive query term to occur in the name, namespace or description. The first 25 matching full definitions are returned as JSON in an MCP text item. Search does not need an active turn.
-- `nia_call_tool({ name, arguments })` invokes an exact name from the catalog. Eager entries can also be called by name through `tools/call`. Both paths require a turn ID for an active root or subagent run; the stdio process supplies the session ID and turn ID and creates a fresh tool call ID. String results become MCP text items; content arrays pass through and a true `isError` is preserved.
+- `tools/list` loads the initial catalog from the local socket and returns entries with `deferLoading: false` plus the two tools below.
+- `nia_search_tools({ query?, namespace? })` refreshes the local catalog from `GET /api/bridge/contract?sessionId=<id>&toolsOnly=1` (coalescing concurrent refreshes and returning `isError: true` on refresh failure instead of stale entries), then searches only entries with `deferLoading: true`. It filters by exact namespace if supplied and requires every whitespace-separated, case-insensitive query term to occur in the name, namespace or description. The first 25 matching full definitions are returned as JSON in an MCP text item. Search does not need an active turn.
+- `nia_call_tool({ name, arguments })` checks the local catalog first and refreshes it once from `GET /api/bridge/contract?sessionId=<id>&toolsOnly=1` on a cache miss before rejecting unknown names. Eager entries can also be called by name through `tools/call`. Both paths require a turn ID for an active root or subagent run; the stdio process supplies the session ID and turn ID and creates a fresh tool call ID. String results become MCP text items; content arrays pass through and a true `isError` is preserved.
 
 ## WeChat connect
 
