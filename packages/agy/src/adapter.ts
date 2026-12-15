@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
 import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { createAgyApprovals } from './approval.mjs';
 import { createResidentRunner } from './resident.mjs';
+import { ensureSearchWebHook } from './search-web-hook.js';
 
 export interface AgyAdapterOptions {
   binary: string;
@@ -20,6 +21,10 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
   const { sessionId, baseUrl, tokenFile, fetchImpl, contract, uplink } = options;
   const cwd = agy.cwd ?? process.cwd();
   const agyHome = agy.agyHome ?? join(homedir(), '.gemini', 'antigravity-cli');
+  const hooksDir = agy.agyHome
+    ? join(basename(dirname(agy.agyHome)) === '.gemini' ? dirname(agy.agyHome) : agy.agyHome, 'config')
+    : join(homedir(), '.gemini', 'config');
+  await ensureSearchWebHook(hooksDir);
   let runner: ReturnType<typeof createResidentRunner> | undefined;
   const mcp = await createMcpSession({ tools: contract.tools, getTurnId: async () => {
     if (!runner) throw new Error('AGY runner unavailable');
