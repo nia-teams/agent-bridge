@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RpcError } from '../dist/app-server.js';
-import { codexFailure, toolItem, Transcript, usage } from '../dist/events.js';
+import { codexFailure, isModelNotFoundError, toolItem, Transcript, usage } from '../dist/events.js';
 
 test('Codex structured errors classify before sanitizing the diagnostic', () => {
   assert.deepEqual(codexFailure(new RpcError({ message: 'token=do-not-log\ntry again', code: 401 })), {
@@ -11,6 +11,70 @@ test('Codex structured errors classify before sanitizing the diagnostic', () => 
   assert.equal(codexFailure({ codexErrorInfo: 'contextWindowExceeded' }).code, 'context_window_exceeded');
   assert.equal(codexFailure({ code: 'auth_invalid' }).errorCode, 'auth_invalid');
   assert.equal(codexFailure(new Error('unclassified')).errorCode, undefined);
+
+  for (const sample of [
+    { code: 403, message: 'Forbidden' },
+    { message: 'HTTP 403 forbidden' },
+    { message: 'HTTP/2 403' },
+    { message: 'status_code=403' },
+    { message: '403 Forbidden' },
+    { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 403 } }, message: 'stream closed' },
+    { message: 'refresh_token_reused' },
+    { message: 'refresh_token_invalidated' },
+    { message: 'token_revoked' },
+    { message: 'account_deactivated' },
+    { message: 'invalid_token' },
+    { message: 'Invalid managed ChatGPT auth file (auth_invalid)' },
+  ]) {
+    assert.equal(codexFailure(sample).errorCode, 'auth_invalid', JSON.stringify(sample));
+  }
+
+  for (const sample of [
+    { message: 'Retry after 403 seconds' },
+    { message: 'Exceeded context by 403 tokens' },
+    { message: 'Command forbidden by approval policy' },
+  ]) {
+    assert.equal(codexFailure(sample).errorCode, undefined, JSON.stringify(sample));
+  }
+
+  assert.deepEqual(
+    codexFailure({ codexErrorInfo: 'contextWindowExceeded', message: 'Exceeded context by 403 tokens' }),
+    { message: 'Exceeded context by 403 tokens', code: 'context_window_exceeded' },
+  );
+  assert.deepEqual(
+    codexFailure({ codexErrorInfo: 'rateLimitExceeded', message: 'Retry after 403 seconds' }),
+    { message: 'Retry after 403 seconds', errorCode: 'quota_exhausted' },
+  );
+
+  for (const sample of [
+    { message: 'usage_limit_reached' },
+    { message: 'usage_limit_exceeded' },
+    { codexErrorInfo: 'sessionBudgetExceeded', message: 'Budget reached' },
+    { codexErrorInfo: 'apiKeySpendLimitExceeded', message: 'Limit reached' },
+    { codexErrorInfo: 'projectSpendLimitExceeded', message: 'Limit reached' },
+    { codexErrorInfo: 'organizationSpendLimitExceeded', message: 'Limit reached' },
+  ]) {
+    assert.equal(codexFailure(sample).errorCode, 'quota_exhausted', JSON.stringify(sample));
+  }
+
+  for (const sample of [
+    new RpcError({ code: -32600, message: 'modelNotFound' }),
+    { codexErrorInfo: 'modelNotFound', message: 'HTTP 403 Forbidden: model not found' },
+    new RpcError({ code: 403, message: "The model 'gpt-99' does not exist or is forbidden" }),
+    new RpcError({ code: -32600, message: 'unknown model key: model not found' }),
+  ]) {
+    assert.equal(isModelNotFoundError(sample), true, JSON.stringify(sample));
+    assert.equal(codexFailure(sample).errorCode, undefined, JSON.stringify(sample));
+  }
+
+  for (const sample of [
+    new RpcError({ code: 401, message: 'Unauthorized' }),
+    new RpcError({ code: 503, message: 'The model is currently unavailable' }),
+    new RpcError({ code: 503, message: 'Model temporarily unavailable (503)' }),
+    new RpcError({ code: 503, message: 'Model not available right now' }),
+  ]) {
+    assert.equal(isModelNotFoundError(sample), false, JSON.stringify(sample));
+  }
 });
 
 test('usage rejects negative, missing and inconsistent counts', () => {

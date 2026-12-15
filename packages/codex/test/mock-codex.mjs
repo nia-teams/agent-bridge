@@ -87,12 +87,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   log(msg);
   const { id, method, params } = msg;
   if (method === 'initialize') reply(id, { userAgent: 'codex-fixture' });
+  if (method === 'account/login/start') reply(id, { type: params.type });
   if (method === 'thread/start') {
     if (process.env.MOCK_SETUP_FAILURE === '1') write({ id, error: { code: 401, message: 'Not logged in' } });
+    else if (process.env.MOCK_THREAD_MODEL_NOT_FOUND === '1') write({ id, error: { code: -32600, message: 'modelNotFound: unknown model', data: { codexErrorInfo: 'modelNotFound' } } });
     else if (process.env.MOCK_DELAY_THREAD !== '1') reply(id, { thread: { id: threadId }, model: 'fixture-model' });
   }
   if (method === 'thread/resume') {
-    if (params.threadId !== threadId) write({ id, error: { code: -32600, message: 'no rollout found for thread' } });
+    if (process.env.MOCK_THREAD_MODEL_NOT_FOUND === '1') write({ id, error: { code: -32600, message: 'modelNotFound: unknown model', data: { codexErrorInfo: 'modelNotFound' } } });
+    else if (params.threadId !== threadId) write({ id, error: { code: -32600, message: 'no rollout found for thread' } });
     else {
       reply(id, { thread: { id: threadId }, model: 'fixture-model' });
       if (process.env.MOCK_RESUME_USAGE === '1') notify('thread/tokenUsage/updated', {
@@ -104,6 +107,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const text = params.input[0].text;
     turnId = `native-${++nativeCount}`;
     if (text === 'auth') { write({ id, error: { code: 401, message: 'Unauthorized: token=fixture-sensitive' } }); continue; }
+    if (text === 'model-not-found-rpc') { write({ id, error: { code: -32600, message: 'HTTP 403 Forbidden: modelNotFound', data: { codexErrorInfo: 'modelNotFound' } } }); continue; }
     if (text === 'exit') process.exit(3);
     notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
     reply(id, { turn: { id: turnId, status: 'inProgress', items: [] } });
@@ -121,7 +125,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else if (text === 'rate') {
       notify('error', { turnId, willRetry: false, error: { message: 'Provider rejected request', codexErrorInfo: 'rateLimitExceeded' } });
       complete('failed', { error: { message: 'Request failed' } });
-    } else if (text === 'finish') complete('completed');
+    } else if (text === 'model-not-found-completed') {
+      notify('error', { turnId, willRetry: false, error: { message: 'HTTP 403 Forbidden: model not found', codexErrorInfo: 'modelNotFound' } });
+      complete('failed', { error: { message: 'HTTP 403 Forbidden: model not found', codexErrorInfo: 'modelNotFound' } });
+    } else if (text === 'refresh-auth') {
+      write({ id: `refresh-${nativeCount}`, method: 'account/chatgptAuthTokens/refresh', params: { reason: 'unauthorized', previousAccountId: 'acct-1' } });
+    } else if (text === 'hold') {
+      // Stays active until steered or interrupted.
+    } else if (text === 'v2-full') {
+      notify('item/reasoning/summaryTextDelta', { turnId, itemId: 'r1', delta: 'Plan step' });
+      notify('item/completed', { turnId, item: { id: 'r1', type: 'reasoning', summary: ['Plan step'] } });
+      const cmd = { id: 'cmd-1', type: 'commandExecution', command: 'echo hi', status: 'inProgress' };
+      notify('item/started', { turnId, item: cmd });
+      notify('item/completed', { turnId, item: { ...cmd, status: 'completed', aggregatedOutput: 'hi\n' } });
+      notify('item/agentMessage/delta', { turnId, itemId: 'm1', delta: 'First part' });
+      reportUsage(latest, latest);
+    } else if (text === 'finish' || text.startsWith('steer-')) complete('completed');
     else if (text === 'run tools') {
       notify('item/reasoning/summaryTextDelta', { turnId, itemId: 'r1', delta: 'Thinking summary' });
       notify('item/completed', { turnId, item: { id: 'r1', type: 'reasoning', content: ['private reasoning'], summary: ['Thinking summary'] } });
@@ -229,10 +248,46 @@ for await (const line of createInterface({ input: process.stdin })) {
     complete('completed');
     elicit('elicitation-inactive', { turnId: null });
   }
+  if (typeof id === 'string' && id.startsWith('refresh-')) {
+    if (msg.error) {
+      notify('error', { turnId, willRetry: false, error: { message: 'Unauthorized', codexErrorInfo: 'unauthorized' } });
+      complete('failed', { error: { message: 'Unauthorized', codexErrorInfo: 'unauthorized' } });
+    } else {
+      complete('completed');
+    }
+  }
   if (method === 'turn/steer') {
     if (params.expectedTurnId !== turnId) throw new Error('Steer did not target active turn');
-    if (params.input[0].text === 'steer and finish') complete('completed');
-    reply(id, { turnId });
+    const steerText = params.input[0].text;
+    if (steerText === 'steer-race-completed-first') {
+      complete('completed');
+      write({ id, error: { code: -32600, message: 'No active turn' } });
+    } else if (steerText === 'steer-race-error-first') {
+      write({ id, error: { code: -32600, message: 'expectedTurnId mismatch: turn already completed' } });
+      setTimeout(() => complete('completed'), 25);
+    } else if (steerText === 'steer-non-steerable') {
+      write({ id, error: { code: -32600, message: 'Active turn is not steerable', data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } } } } });
+      setTimeout(() => complete('completed'), 30);
+    } else if (steerText === 'steer-invalid-active') {
+      write({ id, error: { code: -32602, message: 'Invalid steer payload' } });
+    } else if (steerText === 'steer-same-chunk-reply-first') {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', id, result: { turnId } }) + '\n' +
+        JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } }) + '\n',
+      );
+    } else if (steerText === 'steer-same-chunk-complete-first') {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } }) + '\n' +
+        JSON.stringify({ jsonrpc: '2.0', id, result: { turnId } }) + '\n',
+      );
+    } else if (steerText === 'steer-v2-finish') {
+      reply(id, { turnId });
+      notify('item/agentMessage/delta', { turnId, itemId: 'm2', delta: 'Steered follow-up' });
+      complete('completed');
+    } else {
+      if (steerText === 'steer and finish') complete('completed');
+      reply(id, { turnId });
+    }
   }
   if (method === 'turn/interrupt') {
     if (params.threadId === childThread && params.turnId === childTurn) {

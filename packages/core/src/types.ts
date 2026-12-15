@@ -25,7 +25,7 @@ export interface BridgeTool {
   namespace: string;
   deferLoading: boolean;
 }
-export interface BridgeContract { systemPrompt: string; tools: BridgeTool[]; model?: string; eventSeq?: number; issuer?: string; teamId?: string; groupChatId?: string }
+export interface BridgeContract { systemPrompt: string; tools: BridgeTool[]; model?: string; effort?: string; eventSeq?: number; issuer?: string; teamId?: string; groupChatId?: string }
 export interface BridgeLocalPull {
   groupChatId: string;
   afterSeq?: number;

@@ -1,8 +1,19 @@
 import { diagnosticText, executableCommand } from '@nia-teams/agent-bridge-core';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
+
+function readPackageVersion(): string {
+  try {
+    const parsed = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+const packageVersion = readPackageVersion();
 
 // Codable payloads are owned by Codex. Consumers validate IDs and event fields
 // before using them to associate work with a Nia turn.
@@ -59,7 +70,7 @@ export class AppServer {
         fail(new Error('Invalid Codex app-server message', { cause: error }));
       }
     });
-    await this.request('initialize', { clientInfo: { name: 'nia-teams-codex-bridge', title: 'Nia Teams Codex Bridge', version: '0.4.0-next.0' }, capabilities: { experimentalApi: true } });
+    await this.request('initialize', { clientInfo: { name: 'nia-teams-codex-bridge', title: 'Nia Teams Codex Bridge', version: packageVersion }, capabilities: { experimentalApi: true } });
     this.write({ method: 'initialized' });
   }
 
@@ -68,15 +79,16 @@ export class AppServer {
     this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
   }
 
-  request(method: string, params: JsonObject, timeoutMs = 30_000): Promise<JsonObject> {
+  request(method: string, params: JsonObject, timeoutMs = 30_000, onSettle?: (error?: Error) => void): Promise<JsonObject> {
     const id = ++this.nextId;
     return new Promise<JsonObject>((resolve, reject) => {
-      const settle = (complete: () => void) => {
+      const settle = (complete: () => void, error?: Error) => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
-        complete();
+        try { onSettle?.(error); }
+        finally { complete(); }
       };
-      const fail = (error: unknown) => settle(() => reject(error));
+      const fail = (error: unknown) => settle(() => reject(error), error instanceof Error ? error : new Error(String(error)));
       const timer = setTimeout(() => fail(new Error(`Codex request timed out: ${method}`)), timeoutMs);
       this.pending.set(id, { resolve: result => settle(() => resolve(result)), reject: fail });
       try { this.write({ id, method, params }); } catch (error) { fail(error); }
@@ -85,6 +97,10 @@ export class AppServer {
 
   respond(id: string | number, result?: JsonObject): void {
     this.write(result ? { id, result } : { id, error: { code: -32601, message: 'Unsupported Codex server request' } });
+  }
+
+  respondError(id: string | number, code: number, message: string): void {
+    this.write({ id, error: { code, message } });
   }
 
   close(): Promise<void> {

@@ -60,6 +60,33 @@ test('uplink seeds and resumes event sequence; retries exact batch, honors parti
   await uplink.waitForAck(13);
 });
 
+test('HttpUplink.contract preserves non-empty effort and omits empty or non-string effort', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'bearer');
+  const payloads = [
+    { systemPrompt: 'p', tools: [], effort: 'high' },
+    { systemPrompt: 'p', tools: [], effort: '  medium  ' },
+    { systemPrompt: 'p', tools: [], effort: '' },
+    { systemPrompt: 'p', tools: [], effort: '   ' },
+    { systemPrompt: 'p', tools: [], effort: null },
+    { systemPrompt: 'p', tools: [] },
+  ];
+  let index = 0;
+  const baseUrl = await server(t, (_req, res, url) => {
+    assert.equal(url.pathname, '/api/bridge/contract');
+    json(res, payloads[index++]);
+  });
+  const uplink = new HttpUplink({ baseUrl, tokenFile, sessionId: session });
+  t.after(() => uplink.close());
+  assert.equal((await uplink.contract()).effort, 'high');
+  assert.equal((await uplink.contract()).effort, 'medium');
+  for (let i = 2; i < payloads.length; i++) {
+    const c = await uplink.contract();
+    assert.equal(Object.hasOwn(c, 'effort'), false);
+    assert.equal(c.effort, undefined);
+  }
+});
+
 test('Ed25519 exchange verifies exact challenge signature, rotates the atomically replaced 0600 token', async t => {
   const dir = await temp(t);
   const tokenFile = join(dir, 'token');

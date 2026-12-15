@@ -11,14 +11,74 @@ function args(value: unknown): JsonObject {
 }
 export const bounded = (value: unknown, limit = 32_000) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').slice(0, limit);
 
-export function codexFailure(error: unknown): { message: string; errorCode?: 'auth_invalid' | 'quota_exhausted'; code?: string } {
+const quotaErrorInfos = new Set([
+  'rateLimitExceeded', 'usageLimitExceeded', 'sessionBudgetExceeded',
+  'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded',
+]);
+
+function extractErrorInfo(wire: JsonObject): unknown {
+  return wire.codexErrorInfo ?? object(wire.data).codexErrorInfo;
+}
+
+function numericHttpStatus(value: unknown): number | undefined {
+  const status = typeof value === 'number' ? value : typeof value === 'string' && /^\d{3}$/.test(value) ? Number(value) : undefined;
+  return status !== undefined && status >= 100 && status <= 599 ? status : undefined;
+}
+
+function extractHttpStatus(wire: JsonObject, info: unknown): number | undefined {
+  const direct = numericHttpStatus(wire.code) ?? numericHttpStatus(object(wire.data).httpStatusCode);
+  if (direct !== undefined) return direct;
+  if (info && typeof info === 'object' && !Array.isArray(info)) {
+    for (const value of Object.values(info as JsonObject)) {
+      const nested = numericHttpStatus(object(value).httpStatusCode);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+export function isModelNotFoundError(error: unknown): boolean {
   const wire: JsonObject = error instanceof RpcError ? error.rpc : object(error);
+  const info = extractErrorInfo(wire);
+  if (info === 'modelNotFound' || wire.code === 'modelNotFound' || wire.code === 'model_not_found') return true;
   const details = bounded([wire.code, wire.codexErrorInfo, wire.data], 4000);
   const message = bounded(wire.message ?? (error instanceof Error ? error.message : error), 4000);
   const combined = `${details} ${message}`;
-  const classification = /\b(?:401|auth[_ -]?invalid|unauthorized|unauthenticated|authentication required|not logged in|invalid[_ ](?:api[_ ]key|grant|token)|(?:token[_ ]expired|expired[_ ]token))\b/i.test(combined) ? 'auth_invalid'
-    : /\b(?:429|rateLimitExceeded|usageLimitExceeded|rate[_ -]?limit(?:ed)?|too many requests|quota exceeded)\b/i.test(combined) ? 'rate_limit'
-    : /\bcontextWindowExceeded\b/.test(combined) ? 'context_window_exceeded' : undefined;
+  return /\b(?:modelNotFound|model[_ -]?not[_ -]?found|unknown model(?: key)?|model\b[^\n]{0,80}\b(?:does not exist|not found|not supported))\b/i.test(combined);
+}
+
+const authTextPattern = /\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?)\s*[:=]?\s*(?:401|403)|403\s+forbidden|401\s+unauthorized|auth[_ -]?invalid|unauthorized|unauthenticated|authentication required|not logged in|invalid[_ -](?:api[_ -]?key|grant|token)|token[_ -](?:expired|revoked)|expired[_ -]token|refresh[_ -]token[_ -](?:reused|invalidated)|account[_ -]deactivated)\b/i;
+const quotaTextPattern = /\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?)\s*[:=]?\s*429|429\s+too many requests|rateLimitExceeded|usageLimitExceeded|sessionBudgetExceeded|apiKeySpendLimitExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded|usage[_ -]?limit[_ -]?(?:reached|exceeded)|rate[_ -]?limit(?:ed)?|too many requests|quota[_ -]?exceeded)\b/i;
+
+export function codexFailure(error: unknown): { message: string; errorCode?: 'auth_invalid' | 'quota_exhausted'; code?: string } {
+  const wire: JsonObject = error instanceof RpcError ? error.rpc : object(error);
+  const info = extractErrorInfo(wire);
+  const httpStatus = extractHttpStatus(wire, info);
+  const details = bounded([wire.code, wire.codexErrorInfo, wire.data], 4000);
+  const message = bounded(wire.message ?? (error instanceof Error ? error.message : error), 4000);
+  const combined = `${details} ${message}`;
+
+  let classification: 'auth_invalid' | 'rate_limit' | 'context_window_exceeded' | undefined;
+  if (info === 'modelNotFound' || isModelNotFoundError(error)) {
+    classification = undefined;
+  } else if (typeof info === 'string' && quotaErrorInfos.has(info)) {
+    classification = 'rate_limit';
+  } else if (info === 'contextWindowExceeded') {
+    classification = 'context_window_exceeded';
+  } else if (info === 'unauthorized') {
+    classification = 'auth_invalid';
+  } else if (httpStatus === 429) {
+    classification = 'rate_limit';
+  } else if (httpStatus === 401 || httpStatus === 403) {
+    classification = 'auth_invalid';
+  } else if (authTextPattern.test(combined)) {
+    classification = 'auth_invalid';
+  } else if (quotaTextPattern.test(combined)) {
+    classification = 'rate_limit';
+  } else if (/\bcontextWindowExceeded\b/.test(combined)) {
+    classification = 'context_window_exceeded';
+  }
+
   return { message: diagnosticText(message).slice(0, 350) || 'Codex turn failed', ...(classification === 'auth_invalid' ? { errorCode: classification }
     : classification === 'rate_limit' ? { errorCode: 'quota_exhausted' as const }
     : classification && { code: classification }) };
@@ -101,6 +161,11 @@ export class Transcript {
       this.thinking = false;
       this.publish('thinking_end');
     }
+  }
+
+  endSegment() {
+    this.endThinking();
+    this.textBlockOpen = false;
   }
 
   private text(itemId: string, delta: string) {

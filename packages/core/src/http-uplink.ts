@@ -218,6 +218,15 @@ export class HttpUplink {
   async contract(signal?: AbortSignal): Promise<BridgeContract> {
     const contract = await this.http.json<BridgeContract>(`contract?sessionId=${encodeURIComponent(this.options.sessionId)}`, signalWithTimeout(30_000, signal));
     if (!Array.isArray(contract?.tools) || typeof contract.systemPrompt !== 'string') throw new Error('Invalid Bridge contract');
+    const effort = (contract as unknown as Record<string, unknown>).effort;
+    if (typeof effort === 'string' && effort.trim()) {
+      const trimmed = effort.trim();
+      return trimmed === effort ? contract : { ...contract, effort: trimmed };
+    }
+    if ('effort' in contract) {
+      const { effort: _omitted, ...rest } = contract;
+      return rest;
+    }
     return contract;
   }
   get cursor(): number | undefined { return this.nextSeq; }
