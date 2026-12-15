@@ -152,7 +152,7 @@ const isReplacementToken = (disk, token) => usableDiskToken(disk) && disk.access
 const canRotateToToken = (disk, token, retiredTokens) => isReplacementToken(disk, token) && !retiredTokens?.has(disk.accessToken);
 const acpExited = Symbol('AGY ACP process exited');
 const continuationPrompt = '[System] AGY restarted before this turn finished. Review the resumed history and any interrupted subagents, then continue unfinished work without repeating completed steps.';
-const executorWarningLine = /^\s*⚠️?\s+(?:(?:agent\s+)?executor\s+error\s*:|oauth2:\s*token expired and refresh token is not set\b|request failed\b|rpc\s+error\s*:)/i;
+const executorWarningLine = /^\s*⚠️?\s+(?:(?:agent\s+)?executor\s+error\s*:|oauth2:\s*token expired and refresh token is not set\b|request failed\b|rpc\s+error\s*:|(?:(?:individual|third[- ]party|model|daily|weekly|monthly|user|account)\s+)?quota(?:[_ ]exhausted|\s+(?:reached|exceeded))\b|rate\s+limit\s+exceeded\b|too\s+many\s+requests\b|resource[_ ]exhausted\b)/i;
 
 function authErrorCode(error) {
   const status = error?.data?.status ?? error?.data?.statusCode ?? error?.status ?? error?.code;
@@ -162,7 +162,7 @@ function authErrorCode(error) {
     try { parts.push(JSON.stringify(error.data)); } catch { /* ignore */ }
   }
   const message = parts.filter(Boolean).join('\n') || String(error ?? '');
-  if (/^(?:429|RESOURCE_EXHAUSTED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)429\b|\b(?:too many requests|resource[_ ]exhausted|quota[_ ]exhausted|quota exceeded|rate limit exceeded)\b/i.test(message)) return 'quota_exhausted';
+  if (/^(?:429|RESOURCE_EXHAUSTED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)429\b|\b(?:too many requests|resource[_ ]exhausted|quota[_ ]exhausted|quota\s+(?:exceeded|reached)|rate\s+limit\s+exceeded)\b/i.test(message)) return 'quota_exhausted';
   if (/^(?:401|UNAUTHENTICATED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)401\b|\b(?:unauthenticated|unauthorized|authentication required|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
 }
 
@@ -1292,9 +1292,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
             const modelNotFound = isModelNotFoundError(error, result, promptWarning);
             const failed = Boolean(error || result?.error || result?.stopReason === 'error');
             const exited = error?.cause === acpExited;
-            const credentialFailed = !exited && !modelNotFound && Boolean(token && !token.hasRefreshToken)
-              && (errorCode === 'auth_invalid' || (failed && !errorCode));
-            if (credentialFailed && errorCode === 'auth_invalid' && token.accessToken) {
+            const credentialFailed = !exited && !modelNotFound && failed && Boolean(token && !token.hasRefreshToken);
+            if (credentialFailed && errorCode && token.accessToken) {
               turn.retiredTokens.add(token.accessToken);
             }
             // Dispatches are serialized until admission, so at most one old

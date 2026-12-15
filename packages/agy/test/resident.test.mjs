@@ -433,7 +433,7 @@ for (const [termination, expected] of [
   ['async-child-inactive', 'end_turn'], ['child-inactive-after-root-idle', 'end_turn'],
   ['invocation-failed', 'error'], ['invocation-cancelled', 'cancelled'],
   ['ACP-exit', 'error'], ['background-oauth-warning', 'error'], ['background-oauth-text', 'error'],
-  ['background-load-quota', 'error'],
+  ['background-quota-warning', 'error'], ['background-load-quota', 'error'],
 ]) {
   test(`settles child cascades on ${termination}`, { timeout: 8_000 }, async () => {
     const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -536,9 +536,13 @@ for (const [termination, expected] of [
           const load = methods.find(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub);
           send({ id: load.id, error: { code: -32603, message: 'Internal error', data: { status: 429 } } });
         } else {
+          const backgroundText = termination === 'background-oauth-warning'
+            ? `${productionExpiryWarning}Final progress`
+            : termination === 'background-quota-warning'
+              ? '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h11m.\nFinal progress'
+              : expiredMessage;
           update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking whether the token expired' } });
-          update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text',
-            text: termination === 'background-oauth-warning' ? `${productionExpiryWarning}Final progress` : expiredMessage } });
+          update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: backgroundText } });
         }
       } else if (termination === 'ACP-exit') {
         missingUsage = missingSummary = true;
@@ -555,12 +559,12 @@ for (const [termination, expected] of [
 
       if (backgroundAuth) {
         const [error] = childEvents().filter(event => event.type === 'error');
-        assert.equal(error.data.errorCode, termination === 'background-load-quota' ? 'quota_exhausted' : 'auth_invalid');
+        assert.equal(error.data.errorCode, termination === 'background-load-quota' || termination === 'background-quota-warning' ? 'quota_exhausted' : 'auth_invalid');
         assert.equal(error.data.turnId, 'turn1');
         assert.equal(events.filter(event => event.type === 'error').length, 1);
         assert.deepEqual(childEvents().filter(event => event.type === 'text_delta').map(event => event.data.delta),
           termination === 'background-load-quota' ? [] : ['Checking whether the token expired',
-            ...(termination === 'background-oauth-warning' ? ['\nFinal progress'] : [])]);
+            ...(termination === 'background-oauth-warning' || termination === 'background-quota-warning' ? ['\nFinal progress'] : [])]);
         idle.set(sub, true);
       }
 
@@ -633,6 +637,8 @@ for (const { name, expiryMs = 1_200_000, steer, preDispatch, response = rpcAuthF
   { name: 'plain warning-symbol model text streams normally', warning: '\n⚠ 注意\n', visibleText: '\n⚠ 注意\n', rotate: false,
     response: { result: { stopReason: 'end_turn' } } },
   { name: 'ordinary caution mentioning token expiry stays visible', warning: '⚠ 注意：token expired', visibleText: '⚠ 注意：token expired',
+    zeroProgress: true, rotate: false, response: { result: { stopReason: 'end_turn' } } },
+  { name: 'ordinary caution mentioning quota reached stays visible', warning: '⚠ 注意：Individual quota reached', visibleText: '⚠ 注意：Individual quota reached',
     zeroProgress: true, rotate: false, response: { result: { stopReason: 'end_turn' } } },
   { name: 'generic and bare error prose pass through untouched', warning: errorProse, visibleText: errorProse,
     zeroProgress: true, rotate: false, response: { result: { stopReason: 'end_turn' } } },
@@ -2581,5 +2587,78 @@ test('rejects retired disk token written during stopChild rotation window (TOCTO
     onKill: ({ processes, writeToken }) => {
       if (processes.length === 1) writeToken('token-1');
     },
+  });
+});
+
+for (const warningText of [
+  '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h11m.\n',
+  '\n⚠️ Third-party quota reached. Resets in 2h.\n',
+  '\n⚠ Quota exceeded for model.\n',
+  '\n⚠ Rate limit exceeded. Try again later.\n',
+  '\n⚠ Too many requests.\n',
+  '\n⚠ RESOURCE_EXHAUSTED: quota limit\n',
+]) {
+  test(`classifies streamed quota warning as quota_exhausted and reloads disk token when available: ${warningText.trim()}`, { timeout: 8_000 }, async () => {
+    await withTokenRotationHarness('agy-quota-reload-', 'token-1', 20 * 60_000, async ({
+      cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, promptText, deliver,
+    }) => {
+      const first = deliver('d1', 'do work');
+      await waitFor(() => prompts().length === 1);
+
+      // Disk already holds a fresh replacement token -> sandbox reloads in place and replays seamlessly.
+      writeToken('token-2');
+      updateText(processes[0], warningText);
+      send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+      await waitFor(() => prompts().length === 2);
+      assert.equal(prompts()[1].acp, processes[1]);
+      assert.equal(promptText(prompts()[1]), 'do work');
+      assert.deepEqual(events.filter(e => e.type === 'text_delta'), []);
+
+      // Second token also hits quota without a newer unseen disk token -> settles as quota_exhausted.
+      updateText(processes[1], warningText);
+      send(processes[1], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+      await first;
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+
+      assert.equal(processes.length, 2);
+      assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+      assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+      assert.deepEqual(events.filter(e => e.type === 'text_delta'), []);
+      const errors = events.filter(e => e.type === 'error');
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].data.errorCode, 'quota_exhausted');
+      assert.deepEqual(errors[0].data.deliveryIds, ['d1']);
+      assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
+    });
+  });
+}
+
+test('retires quota_exhausted token and stops on disk oscillation back to retired token', { timeout: 8_000 }, async () => {
+  await withTokenRotationHarness('agy-quota-oscillation-', 'token-1', 20 * 60_000, async ({
+    cascadeId, writeToken, events, processes, tokensAtSpawn, send, updateText, prompts, resumes, deliver,
+  }) => {
+    const first = deliver('d1', 'long task');
+    await waitFor(() => prompts().length === 1);
+    updateText(processes[0], 'Step 1');
+    await first;
+
+    writeToken('token-2');
+    updateText(processes[0], '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h11m.\n');
+    send(processes[0], { id: prompts()[0].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => prompts().length === 2);
+
+    // Disk reverts to retired token-1 -> must not loop and must report quota_exhausted.
+    writeToken('token-1');
+    updateText(processes[1], '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h11m.\n');
+    send(processes[1], { id: prompts()[1].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+
+    assert.equal(processes.length, 2);
+    assert.deepEqual(tokensAtSpawn, ['token-1', 'token-2']);
+    assert.deepEqual(resumes().map(rpc => rpc.params.sessionId), [cascadeId]);
+    const errors = events.filter(e => e.type === 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].data.errorCode, 'quota_exhausted');
+    assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
   });
 });
