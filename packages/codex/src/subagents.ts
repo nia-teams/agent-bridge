@@ -5,9 +5,16 @@ import type { Publish, UsageCursor } from './events.js';
 
 type Result = 'end_turn' | 'error' | 'cancelled';
 interface Metadata { task?: string; title?: string; model?: string }
+interface CardInput { task: string; title: string; mode: string }
 interface Child {
   toolCallId: string;
   nativeId?: string;
+  title: string;
+  hasTitle: boolean;
+  task?: string;
+  mode: string;
+  lastCardInput?: CardInput;
+  pendingEvents: Array<[string, JsonObject | undefined]>;
   transcript: Transcript;
   startTurn?: (task?: string) => void;
   startSeq?: number;
@@ -18,6 +25,8 @@ interface Child {
 
 const methods = new Set(['turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta',
   'item/reasoning/summaryTextDelta', 'thread/tokenUsage/updated', 'error']);
+const DEFAULT_TITLE = 'Codex subagent';
+const DEFAULT_MODE = 'async';
 const taskLimit = 32_000;
 const text = (value: unknown, max: number) => typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
 
@@ -30,10 +39,12 @@ export function bufferChildFrame(pending: Map<string, ServerMessage[]>, thread: 
 }
 
 function promptText(item: JsonObject | undefined): string | undefined {
-  if (item?.type !== 'userMessage' || !Array.isArray(item.content)) return;
+  if (item?.type !== 'userMessage') return;
+  if (typeof item.content === 'string') return text(item.content, taskLimit);
+  if (!Array.isArray(item.content)) return;
   let task = '';
   for (const block of item.content) {
-    if (block?.type !== 'text' && block?.type !== 'inputText') continue;
+    if (block?.type !== 'text' && block?.type !== 'inputText' && block?.type !== 'input_text') continue;
     const separator = task ? '\n\n' : '';
     const remaining = taskLimit - task.length - separator.length;
     if (remaining <= 0) break;
@@ -52,6 +63,22 @@ function promptFrom(message: ServerMessage): string | undefined {
       const prompt = promptText(item);
       if (prompt) return prompt;
     }
+  }
+}
+
+function bufferedPrompt(buffered: readonly ServerMessage[]): string | undefined {
+  // Prefer a prompt already buffered for this native turn, even if a
+  // transcript-producing frame arrived before it. Never look past completion.
+  let nativeId: string | undefined;
+  for (const message of buffered) {
+    const params = message.params;
+    const incoming = params?.turnId ?? params?.turn?.id;
+    if (!id(incoming)) continue;
+    nativeId ??= incoming;
+    if (incoming !== nativeId) continue;
+    const task = promptFrom(message);
+    if (task) return task;
+    if (message.method === 'turn/completed' && params?.turn) break;
   }
 }
 
@@ -100,46 +127,66 @@ export class Subagents {
     }
   }
 
+  private syncParentCard(child: Child, update?: { task?: string; title?: string }) {
+    if (child.terminal) return;
+    if (update?.task && !child.task) child.task = update.task;
+    if (update?.title && !child.hasTitle) {
+      child.title = update.title;
+      child.hasTitle = true;
+    }
+    const next: CardInput = { task: child.task ?? child.title, title: child.title, mode: child.mode };
+    const prev = child.lastCardInput;
+    if (prev && prev.task === next.task && prev.title === next.title && prev.mode === next.mode) return;
+    child.lastCardInput = next;
+    this.publish('tool_call_start', { toolCallId: child.toolCallId, name: 'subagent', input: next });
+  }
+
   private link(thread: string, nativeCall: string | undefined, metadata: Metadata) {
     const existing = this.children.get(thread);
     if (existing) {
+      this.syncParentCard(existing, metadata);
       if (metadata.task) existing.startTurn?.(metadata.task);
       return;
     }
     const toolCallId = nativeCall && !this.toolCallIds.has(nativeCall) ? nativeCall
       : `codex-subagent:${createHash('sha256').update(JSON.stringify([this.bridgeTurnId, thread])).digest('hex')}`;
     this.toolCallIds.add(toolCallId);
-    const title = metadata.title ?? 'Codex subagent';
-    const model = metadata.model ?? this.rootModel;
-    const mode = 'async';
-    const publish = (type: string, data?: JsonObject) => this.publish(type, { ...data, subagentToolCallId: toolCallId });
-    const cursor = this.usageCursors.get(thread) ?? {};
-    this.usageCursors.set(thread, cursor);
-    const child: Child = { toolCallId, transcript: new Transcript(publish, model, [this.bridgeTurnId, 'child', thread], cursor), publish };
-    child.startTurn = (task = title) => {
-      child.startTurn = undefined;
-      child.startSeq = publish('turn_start', { deliveryIds: [], model, meta: { task, title, mode } });
-    };
-    this.children.set(thread, child);
-    this.publish('tool_call_start', { toolCallId, name: 'subagent', input: { task: metadata.task ?? title, title, mode } });
     const buffered = this.pending.get(thread) ?? [];
     this.pending.delete(thread);
-    if (metadata.task) child.startTurn(metadata.task);
-    else {
-      // Prefer a prompt already buffered for this native turn, even if a
-      // transcript-producing frame arrived before it. Never look past completion.
-      let nativeId: string | undefined;
-      for (const message of buffered) {
-        const params = message.params;
-        const incoming = params?.turnId ?? params?.turn?.id;
-        if (!id(incoming)) continue;
-        nativeId ??= incoming;
-        if (incoming !== nativeId) continue;
-        const task = promptFrom(message);
-        if (task) { child.startTurn(task); break; }
-        if (message.method === 'turn/completed' && params?.turn) break;
-      }
-    }
+    const initialTask = metadata.task ?? bufferedPrompt(buffered);
+    const title = metadata.title ?? DEFAULT_TITLE;
+    const model = metadata.model ?? this.rootModel;
+    const mode = DEFAULT_MODE;
+    const rawPublish = (type: string, data?: JsonObject) => this.publish(type, { ...data, subagentToolCallId: toolCallId });
+    const cursor = this.usageCursors.get(thread) ?? {};
+    this.usageCursors.set(thread, cursor);
+    const child: Child = {
+      toolCallId,
+      title,
+      hasTitle: Boolean(metadata.title),
+      task: initialTask,
+      mode,
+      pendingEvents: [],
+      transcript: new Transcript((type, data) => {
+        if (child.startTurn) {
+          if (type === 'usage') {
+            child.pendingEvents.push([type, data]);
+            return;
+          }
+          child.startTurn();
+        }
+        rawPublish(type, data);
+      }, model, [this.bridgeTurnId, 'child', thread], cursor),
+      publish: rawPublish,
+    };
+    child.startTurn = (task = child.task ?? child.title) => {
+      child.startTurn = undefined;
+      child.startSeq = rawPublish('turn_start', { deliveryIds: [], model, meta: { task, title: child.title, mode } });
+      for (const [type, data] of child.pendingEvents.splice(0)) rawPublish(type, data);
+    };
+    this.children.set(thread, child);
+    this.syncParentCard(child);
+    if (initialTask) child.startTurn(initialTask);
     for (const message of buffered) {
       if (child.terminal) break;
       this.receive(thread, message);
@@ -161,17 +208,19 @@ export class Subagents {
     if (child.nativeId !== nativeId) return;
     if (message.method === 'turn/started') return;
     const isItem = itemNotification(message.method);
-    const task = child.startTurn && !cancelled ? promptFrom(message) : undefined;
+    const task = !child.task && !cancelled ? promptFrom(message) : undefined;
     if (isItem && p.item?.type === 'userMessage') {
-      if (task) child.startTurn?.(task);
+      if (task) {
+        this.syncParentCard(child, { task });
+        child.startTurn?.(task);
+      }
       return;
     }
-    // Start before forwarding transcript or terminal events. An empty or
-    // missing user message must not prevent the child transcript from starting.
-    if (!cancelled || message.method === 'thread/tokenUsage/updated' || message.method === 'turn/completed') {
-      child.startTurn?.(task);
-    }
     if (message.method === 'turn/completed' && p.turn) {
+      if (task) {
+        this.syncParentCard(child, { task });
+        child.startTurn?.(task);
+      }
       if (!cancelled && Array.isArray(p.turn.items)) for (const item of p.turn.items) {
         this.observeItem(thread, item, true);
         child.transcript.item(item, true);
@@ -185,7 +234,6 @@ export class Subagents {
       this.observeItem(thread, p.item, message.method === 'item/completed', cancelled);
     }
     child.transcript.receive(message.method, p, nativeId, cancelled);
-    return;
   }
 
   private finish(child: Child, result: Result, error?: unknown) {

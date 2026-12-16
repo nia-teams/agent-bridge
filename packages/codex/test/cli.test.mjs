@@ -381,7 +381,9 @@ for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close'
     assert.equal(card.subagentToolCallId, undefined);
     assert.deepEqual(card.input, scenario === 'v1'
       ? { task: 'Investigate the fixture', title: 'Codex subagent', mode: 'async' }
-      : { task: 'checker', title: 'checker', mode: 'async' });
+      : scenario === 'v2'
+        ? { task: 'Investigate the fixture and report the results.', title: 'checker', mode: 'async' }
+        : { task: 'checker', title: 'checker', mode: 'async' });
     if (scenario === 'close') {
       // Supersede must still stop promptly while a detached child is live.
       await waitFor(() => h.events.some(event => event.type === 'idle'));
@@ -401,9 +403,7 @@ for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close'
     assert.equal(childEvents[0].type, 'turn_start');
     assert.deepEqual(childEvents[0].deliveryIds, []);
     assert.equal(childEvents[0].model, 'child-model');
-    assert.deepEqual(childEvents[0].meta, scenario === 'v2'
-      ? { ...card.input, task: 'Investigate the fixture and report the results.' }
-      : card.input);
+    assert.deepEqual(childEvents[0].meta, card.input);
     assert.ok(card.seq < childEvents[0].seq);
     for (const type of ['thinking_start', 'thinking_delta', 'thinking_end', 'tool_call_start', 'tool_call_end', 'turn_end']) {
       assert.equal(childEvents.filter(event => event.type === type).length, 1, type);
