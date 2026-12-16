@@ -132,12 +132,20 @@ export async function readUsageTail(db) {
   return Number(await query(db, 'SELECT coalesce(max(idx), -1) FROM gen_metadata'));
 }
 
-export async function readConversationStates(db, ids) {
+export async function readConversationSummaries(db, ids) {
   if (!ids.length) return new Map();
   if (!ids.every(isCascadeId)) throw new Error('Invalid conversation ID');
   const rows = await query(db, `SELECT conversation_id,status,not_fully_idle,killed FROM conversation_summaries WHERE conversation_id IN (${ids.map(id => `'${id}'`).join(',')})`);
   return new Map(rows ? rows.split('\n').map(row => {
-    const [id, status, busy, killed] = row.split('|');
-    return [id, killed === '1' ? 'cancelled' : (status === 'CASCADE_RUN_STATUS_IDLE' && busy === '0')];
+    const [id, status, notFullyIdle, killed] = row.split('|');
+    return [id, { status, notFullyIdle, killed }];
   }) : []);
+}
+
+export async function readConversationStates(db, ids) {
+  const summaries = await readConversationSummaries(db, ids);
+  return new Map([...summaries].map(([id, { status, notFullyIdle, killed }]) => [
+    id,
+    killed === '1' ? 'cancelled' : (status === 'CASCADE_RUN_STATUS_IDLE' && notFullyIdle === '0'),
+  ]));
 }

@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { diagnosticText } from '@nia-teams/agent-bridge-core';
 import { permissionOption } from './approval.mjs';
-import { isCascadeId, parseGenMetadata, readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
+import { isCascadeId, parseGenMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
 function remember(ids, id) {
   ids.add(id);
@@ -38,6 +38,7 @@ const nativeToolNames = new Map(Object.entries({
 }).flatMap(([name, aliases]) => [name, ...aliases].map(alias => [alias, name])));
 const nativeToolKinds = new Map([['read', 'read'], ['edit', 'edit'], ['search', 'grep'], ['fetch', 'web_fetch']]);
 const isToolIdentifier = value => typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9_.-]/.test(value);
+const isMcpWrapperName = value => typeof value === 'string' && /^(?:(?:MCP Tool|Run)\s+)?call_mcp_tool$/i.test(value.trim());
 function parseToolInput(input) {
   if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* opaque ACP argument */ } }
   if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) return { value: input };
@@ -46,9 +47,53 @@ function parseToolInput(input) {
 function qualifiedMcpName(name) {
   if (typeof name !== 'string') return;
   const identifier = name.trim().replace(/^(?:MCP Tool|Run)\s+/i, '');
+  const niaSlashed = /^nia\/([A-Za-z0-9_.-]+)$/.exec(identifier);
+  if (niaSlashed) return niaSlashed[1].slice(0, 512);
   if (!isToolIdentifier(identifier)) return;
   const qualified = /^mcp__([A-Za-z0-9_.-]+?)__(.+)$/.exec(identifier) ?? /^mcp_([A-Za-z0-9.-]+)_(.+)$/.exec(identifier);
   if (qualified) return (qualified[1] === 'nia' ? qualified[2] : identifier).slice(0, 512);
+}
+function formatWrappedMcpName(serverName, toolName) {
+  if (typeof serverName !== 'string' || typeof toolName !== 'string') return;
+  const server = serverName.trim();
+  const identifier = toolName.trim().replace(/^(?:MCP Tool|Run)\s+/i, '');
+  if (!server || !identifier || isMcpWrapperName(identifier)) return;
+  const qualified = qualifiedMcpName(identifier);
+  if (server === 'nia') {
+    const resolved = qualified ?? identifier;
+    return isToolIdentifier(resolved) ? resolved.slice(0, 512) : undefined;
+  }
+  if (qualified) return qualified;
+  if (!isToolIdentifier(server)) return;
+  const bare = identifier.startsWith(`${server}/`) ? identifier.slice(server.length + 1) : identifier;
+  return isToolIdentifier(bare) ? `mcp__${server}__${bare}`.slice(0, 512) : undefined;
+}
+function extractMcpHints(update, rawInput, argsInput, priorIsWrapper = false) {
+  const isWrapper = [update.toolName, update.tool, update.name].some(isMcpWrapperName);
+  const wrapperCall = isWrapper || priorIsWrapper;
+  const directName = [update.toolName, update.tool, update.name]
+    .map(value => clean(value, 512))
+    .find(value => value && !isMcpWrapperName(value));
+  const nestedName = [rawInput?.ToolName, rawInput?.toolName, rawInput?.tool_name, rawInput?.tool,
+    argsInput?.ToolName, argsInput?.toolName, argsInput?.tool_name, argsInput?.tool]
+    .map(value => clean(value, 512))
+    .find(value => value && !isMcpWrapperName(value));
+  const inputServer = firstText(512, rawInput?.server, rawInput?.serverName, rawInput?.ServerName,
+    argsInput?.server, argsInput?.serverName, argsInput?.ServerName);
+  const inputWrapped = wrapperCall || (!directName && Boolean(inputServer && nestedName));
+  const serverName = firstText(512, update.serverName, inputWrapped ? inputServer : undefined);
+  const fallbackInputName = inputWrapped
+    ? [rawInput?.name, argsInput?.name].map(value => clean(value, 512)).find(value => value && !isMcpWrapperName(value))
+    : undefined;
+  return {
+    isWrapper,
+    wrapperCall,
+    inputWrapped,
+    serverName,
+    directName,
+    nestedName,
+    toolName: directName ?? (inputWrapped ? nestedName ?? fallbackInputName : undefined),
+  };
 }
 const isInputRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function mergeToolInput(previous, patch) {
@@ -65,21 +110,31 @@ function mergeToolInput(previous, patch) {
 }
 function normalizeToolCall(update, rawInput, prior) {
   const { title, kind } = update;
-  const rawName = update.toolName ?? update.tool ?? update.name ?? rawInput?.toolName ?? rawInput?.tool_name ?? rawInput?.tool ?? rawInput?.ToolName;
+  const argsInput = parseToolInput(update.args);
+  const { wrapperCall, inputWrapped, serverName, directName, nestedName, toolName } =
+    extractMcpHints(update, rawInput, argsInput, isMcpWrapperName(prior?.name));
+  const rawName = directName ?? nestedName;
   const titleText = typeof title === 'string' ? title : undefined;
-  const serverName = rawInput?.server ?? rawInput?.serverName ?? rawInput?.ServerName;
-  const wrappedName = serverName === 'nia' ? rawName ?? rawInput?.name : undefined;
-  const titledName = /^MCP Tool ([A-Za-z0-9_.-]+)$/.exec(titleText ?? '')?.[1];
-  const mcpName = [qualifiedMcpName(wrappedName) ?? wrappedName, qualifiedMcpName(titledName) ?? titledName,
-    qualifiedMcpName(rawName), qualifiedMcpName(titleText), prior?.mcpName]
+  const titledMatch = /^MCP Tool ([A-Za-z0-9_./-]+)$/.exec(titleText ?? '')?.[1];
+  const titledName = titledMatch && !isMcpWrapperName(titledMatch) ? titledMatch : undefined;
+  const wrappedName = formatWrappedMcpName(serverName, toolName ?? titledName);
+  const priorMcpName = prior?.mcpName && !isMcpWrapperName(prior.mcpName) ? prior.mcpName : undefined;
+  const mcpName = [wrappedName, qualifiedMcpName(titledName), qualifiedMcpName(rawName), qualifiedMcpName(titleText),
+    qualifiedMcpName(priorMcpName), titledName, priorMcpName]
     .find(name => isToolIdentifier(name) && name.length <= 512);
   if (mcpName) {
     const previous = prior?.mcpName === mcpName ? prior.input : undefined;
-    const envelope = rawInput?.Arguments ?? rawInput?.args ?? rawInput?.parameters ?? rawInput?.input;
+    const payload = rawInput !== undefined ? rawInput : argsInput;
+    const envelope = rawInput?.Arguments ?? rawInput?.args ?? rawInput?.parameters ?? rawInput?.input
+      ?? argsInput?.Arguments ?? argsInput?.args ?? argsInput?.parameters ?? argsInput?.input;
     // An unwrapped nia_call_tool already has its own { name, arguments } payload.
-    const directCall = mcpName === 'nia_call_tool' && !wrappedName && envelope === undefined &&
-      (typeof rawInput?.name === 'string' || typeof previous?.name === 'string');
-    const patch = directCall ? rawInput : envelope ?? rawInput?.arguments ?? rawInput;
+    const directCall = mcpName === 'nia_call_tool' && !inputWrapped && envelope === undefined &&
+      (typeof payload?.name === 'string' || typeof previous?.name === 'string');
+    const wrappedArgs = rawInput?.arguments ?? argsInput?.arguments;
+    const patch = directCall ? payload
+      : envelope !== undefined ? envelope
+      : wrappedArgs !== undefined ? wrappedArgs
+      : inputWrapped ? undefined : payload;
     return { name: mcpName, mcpName, input: mergeToolInput(previous, parseToolInput(patch)) };
   }
 
@@ -89,8 +144,9 @@ function normalizeToolCall(update, rawInput, prior) {
     ? nativeToolNames.get(value.trim().replace(/^(?:Run|Running)\s+/i, '').toLowerCase()) : undefined;
   // An execute title is the command itself, which could also be a tool name (e.g. "ls").
   // Other broad ACP kinds can describe several tools, e.g. "edit" for a file write.
-  const nativeName = kind === 'execute' ? 'shell' : nativeAlias(rawName) ?? prior?.nativeName ?? nativeAlias(titleText)
-    ?? nativeToolKinds.get(kind) ?? (isFileTitle ? 'read' : undefined);
+  const nativeName = wrapperCall ? undefined
+    : kind === 'execute' ? 'shell' : nativeAlias(rawName) ?? prior?.nativeName ?? nativeAlias(titleText)
+      ?? nativeToolKinds.get(kind) ?? (isFileTitle ? 'read' : undefined);
   if (nativeName) {
     const previous = prior?.name === nativeName ? prior.input : undefined;
     const input = { ...mergeToolInput(previous, rawInput) };
@@ -124,7 +180,8 @@ function normalizeToolCall(update, rawInput, prior) {
     return { name: nativeName, nativeName, input };
   }
 
-  const name = [rawName, titleText, prior?.name, kind].find(isToolIdentifier)?.slice(0, 128) ?? 'tool';
+  const name = wrapperCall ? 'call_mcp_tool'
+    : [rawName, titleText, prior?.name, kind].find(isToolIdentifier)?.slice(0, 128) ?? 'tool';
   const label = titleText !== name ? clean(titleText?.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' '), 160) : undefined;
   return { name, input: mergeToolInput(prior?.name === name ? prior.input : undefined, rawInput), label };
 }
@@ -267,7 +324,7 @@ function terminateChild(child, signal = 'SIGTERM') {
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
   stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
-  sqlite = { readConversationStates, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
+  sqlite = { readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
     throw new Error('Invalid AGY approval timeout');
   }
@@ -282,10 +339,37 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   let turnAbort, turnSignal, groupChatId, promptAdmission, stoppingChild, recoveringPrompt;
   let interruptedChildren = false;
   let mainIdx = -1, commands = Promise.resolve(), busy = false, closed = false;
+  let mainDisplayWaiting = false, mainDisplayBgCount = 0, mainDisplayEpoch = 0;
   const heartbeat = setInterval(() => {
-    if (busy && owningTurn) uplink?.emit('heartbeat', { turnId: owningTurn });
+    if (busy && owningTurn) {
+      uplink?.emit('heartbeat', {
+        turnId: owningTurn,
+        ...(mainDisplayWaiting ? { displayState: 'waiting', backgroundTaskCount: mainDisplayBgCount } : {}),
+      });
+    }
   }, heartbeatMs);
   heartbeat.unref();
+  function countOpenShellCalls() {
+    let count = 0;
+    for (const call of rootStream.calls.values()) {
+      if (!call.ended && call.name === 'shell') count++;
+    }
+    return Math.max(1, count);
+  }
+  function resetMainDisplayWaiting() {
+    mainDisplayEpoch++;
+    mainDisplayWaiting = false;
+    mainDisplayBgCount = 0;
+  }
+  function exitMainDisplayWaiting(turn = mainTurn) {
+    mainDisplayEpoch++;
+    if (!mainDisplayWaiting) return;
+    mainDisplayWaiting = false;
+    mainDisplayBgCount = 0;
+    if (turn && mainTurn === turn && !closed && !(turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled')) {
+      emit('activity', { turnId: turn.id, displayState: 'executing' });
+    }
+  }
   const warning = message => logger.warn(message);
   const db = id => join(conversationDir, `${id}.db`);
   const emit = (type, data) => uplink?.emit(type, data);
@@ -426,7 +510,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     // Keep huge binary ACP blocks out of HTTP and Mongo.
     if (Buffer.byteLength(JSON.stringify(update)) > 256 * 1024) {
       const { sessionUpdate, toolCallId, name, title, kind, status, content, rawOutput } = update;
+      const { serverName, toolName } = extractMcpHints(update, parseToolInput(update.rawInput), parseToolInput(update.args));
       update = { sessionUpdate, toolCallId, name, title, kind, status,
+        ...(serverName ? { serverName } : {}),
+        ...(toolName ? { toolName } : {}),
         ...((content || rawOutput !== undefined) ? { rawOutput: '[AGY content exceeds recording limit]' } : {}),
       };
     }
@@ -441,6 +528,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const publish = (type, data) => sub ? emitChild(sub, type, data) : emit(type, { ...data, turnId });
     if (sessionUpdate === 'agent_message_chunk' || sessionUpdate === 'agent_thought_chunk') {
       if (content?.type !== 'text' || typeof content.text !== 'string' || !content.text) return;
+      if (!sub && mainTurn?.id === turnId) exitMainDisplayWaiting(mainTurn);
       if (sessionUpdate === 'agent_thought_chunk') {
         if (!state.thinking) { state.thinking = true; publish('thinking_start'); }
         publish('thinking_delta', { delta: content.text });
@@ -464,6 +552,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       invocations.set(toolCallId, info);
     }
     const prior = state.calls.get(toolCallId);
+    if (!sub && mainTurn?.id === turnId && (sessionUpdate === 'tool_call' || (sessionUpdate === 'tool_call_update' && !terminal(status) && !prior?.ended))) {
+      exitMainDisplayWaiting(mainTurn);
+    }
     const info = !sub && invocations.get(toolCallId);
     const entry = info?.entries?.[0] ?? info?.input;
     const { name, input, label, mcpName, nativeName } = info
@@ -563,6 +654,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     function fail() {
       if (child !== running) return;
       child = ready = model = runningToken = undefined;
+      resetMainDisplayWaiting();
       abortPermissions(running);
       lastMainId = mainId ?? lastMainId;
       mainId = undefined;
@@ -720,8 +812,44 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         catch { current.schemaError = true; warning('AGY main gen_metadata read/schema error; retrying'); }
         mainIdx = current.idx;
       }
-      const inactive = await sqlite.readConversationStates(join(agyHome, 'conversation_summaries.db'), [...children.keys()])
-        .catch(() => { warning('AGY conversation states unreadable; retrying'); return new Map(); });
+      const summariesDb = join(agyHome, 'conversation_summaries.db');
+      const queryIds = [...children.keys()];
+      const canQueryMain = Boolean(current && mainTurn === current && mainId);
+      if (canQueryMain && !queryIds.includes(mainId)) queryIds.push(mainId);
+      const displayEpoch = mainDisplayEpoch;
+      let inactive, mainSummary;
+      if (typeof sqlite.readConversationSummaries === 'function') {
+        const skipMissingDb = children.size === 0 && sqlite.readConversationSummaries === readConversationSummaries && !existsSync(summariesDb);
+        const summaries = skipMissingDb
+          ? new Map()
+          : await sqlite.readConversationSummaries(summariesDb, queryIds)
+              .catch(() => { if (children.size > 0) warning('AGY conversation states unreadable; retrying'); return new Map(); });
+        inactive = new Map();
+        for (const [id, summary] of summaries) {
+          if (children.has(id)) {
+            inactive.set(id, summary.killed === '1' ? 'cancelled' : (summary.status === 'CASCADE_RUN_STATUS_IDLE' && summary.notFullyIdle === '0'));
+          }
+        }
+        mainSummary = canQueryMain ? summaries.get(mainId) : undefined;
+      } else {
+        inactive = await sqlite.readConversationStates(summariesDb, [...children.keys()])
+          .catch(() => { warning('AGY conversation states unreadable; retrying'); return new Map(); });
+      }
+      if (mainSummary && child === scanningChild && current && mainTurn === current && !closed) {
+        const turnCancelled = turnAbort?.turnId === current.id && turnAbort.status === 'cancelled';
+        const canReportWaiting = displayEpoch === mainDisplayEpoch && !recoveringPrompt && !promptAdmission && !turnCancelled && current.prompts.size > 0;
+        const isWaiting = mainSummary.status === 'CASCADE_RUN_STATUS_IDLE' && mainSummary.notFullyIdle === '1' && mainSummary.killed !== '1';
+        if (canReportWaiting && isWaiting) {
+          const backgroundTaskCount = countOpenShellCalls();
+          if (!mainDisplayWaiting || mainDisplayBgCount !== backgroundTaskCount) {
+            mainDisplayWaiting = true;
+            mainDisplayBgCount = backgroundTaskCount;
+            emit('activity', { turnId: current.id, displayState: 'waiting', backgroundTaskCount });
+          }
+        } else if (mainSummary.status === 'CASCADE_RUN_STATUS_RUNNING' || mainSummary.notFullyIdle === '0') {
+          exitMainDisplayWaiting(current);
+        }
+      }
       for (const [id, sub] of children) {
         try { await scanUsage(id, sub, sub.turnId); }
         catch { warning('AGY child gen_metadata read/schema error'); }
@@ -806,6 +934,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     attachChildren();
     for (const sub of children.values()) ensureChildLink(sub);
     busy = false;
+    resetMainDisplayWaiting();
     closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
     rootStream = newStream();
     idleSeq = emit('idle', { turnId: owningTurn });
@@ -865,6 +994,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     // Keep steers behind recovery until the replacement is ready or fails.
     const pending = turn.prompts = new Set();
     turn.promptWarning = undefined;
+    resetMainDisplayWaiting();
     const controller = new AbortController();
     let cancel;
     const cancelled = new Promise((_, reject) => {
@@ -981,6 +1111,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   async function finish(turn, pending, { stopReason, error, errorCode, promptWarning, deliveryIds }) {
     const ownsPrompt = () => !closed && mainTurn === turn && turn.prompts === pending && !pending.size;
     if (!ownsPrompt()) return;
+    resetMainDisplayWaiting();
     await scan();
     if (!ownsPrompt()) return;
     // Force one post-response scan: another scan might have read before ACP's
@@ -1027,6 +1158,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   function accept(cmd, signal) {
     if (closed || cmd.sessionId !== sessionId) throw new Error('Invalid resident session');
     if (cmd.type === 'cancel') {
+      resetMainDisplayWaiting();
       dispatchGeneration.controller.abort();
       dispatchGeneration = newDispatchGeneration();
       // Future dispatches must not wait for an abandoned initialization to
@@ -1137,6 +1269,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           attachChildren();
           for (const sub of children.values()) ensureChildLink(sub);
           busy = false;
+          resetMainDisplayWaiting();
           closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
           rootStream = newStream();
           invocations.clear();
@@ -1165,6 +1298,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       }
       const steer = isSteer();
       if (!steer) {
+        resetMainDisplayWaiting();
         if (mainId) abortPermissions(child, mainId);
         attachChildren();
         for (const sub of children.values()) ensureChildLink(sub);
@@ -1187,6 +1321,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       }
       const turn = mainTurn;
       busy = true;
+      if (steer) exitMainDisplayWaiting(turn);
       const originalText = unhandled.map(item => item.text).join('\n\n');
       const turnCancelled = () => cancelled() || (turnAbort?.turnId === turn.id && turnAbort.status === 'cancelled');
       const resumeRoot = interrupted === turn && interruptedActive && turn.progressed && !turnCancelled();
@@ -1372,6 +1507,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   return { accept, getTurnId, scan, isActive: () => hasWork() || dispatchGeneration.queued > 0 || permissionTasks.size > 0 || Boolean(stoppingChild && turnAbort?.status !== 'cancelled'), async close() {
     abortPermissions();
     closed = true;
+    resetMainDisplayWaiting();
     dispatchGeneration.controller.abort();
     recoveringPrompt?.cancel();
     promptAdmission?.reject(new Error('AGY resident closed'));

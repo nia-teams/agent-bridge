@@ -137,6 +137,41 @@ test('normalizes ACP tool names and arguments before publishing Bridge events', 
         'nia_call_tool', { name: 'send_message', arguments: { content: 'hi' } }],
       [{ kind: 'search', title: 'mcp__nia__nia_search_tools', rawInput: { query: 'chat' } }, 'nia_search_tools', { query: 'chat' }],
       [{ kind: 'execute', title: 'Run mcp_nia_send_message', rawInput: { content: 'hi' } }, 'send_message', { content: 'hi' }],
+      [{ name: 'mcp_nia_send_message', kind: 'execute', rawInput: { content: 'legacy-1523' } }, 'send_message', { content: 'legacy-1523' }],
+      [{ name: 'call_mcp_tool', kind: 'execute', status: 'in_progress', title: 'MCP Tool send_message',
+        args: { Arguments: { content: 'hi' }, ServerName: 'nia', ToolName: 'send_message' },
+        rawInput: { Arguments: { content: 'hi' }, ServerName: 'nia', ToolName: 'send_message' } },
+        'send_message', { content: 'hi' }],
+      [{ name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool nia_call_tool',
+        rawInput: { ServerName: 'nia', ToolName: 'nia_call_tool', Arguments: { name: 'chat_list', arguments: { limit: 10 } } } },
+        'nia_call_tool', { name: 'chat_list', arguments: { limit: 10 } }],
+      [{ name: 'call_mcp_tool', kind: 'execute',
+        args: { serverName: 'nia', tool_name: 'nia/send_message', Arguments: { content: 'via-args' } } },
+        'send_message', { content: 'via-args' }],
+      [{ name: 'call_mcp_tool', kind: 'execute',
+        rawInput: { ServerName: 'nia', name: 'chat_history', Arguments: { limit: 5 } } },
+        'chat_history', { limit: 5 }],
+      [{ serverName: 'nia', name: 'nia/send_message', rawInput: { content: 'slashed' } }, 'send_message', { content: 'slashed' }],
+      [{ serverName: 'nia', name: 'nia_call_tool', rawInput: { name: 'chat_list', arguments: {} } },
+        'nia_call_tool', { name: 'chat_list', arguments: {} }],
+      [{ name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool send_message',
+        rawInput: { ServerName: 'nia', ToolName: 'send_message' } }, 'send_message', undefined],
+      [{ name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool list_prs',
+        args: { ServerName: 'github', ToolName: 'list_prs', Arguments: { repository: 'example' } },
+        rawInput: { ServerName: 'github', ToolName: 'list_prs', Arguments: { repository: 'example' } } },
+        'mcp__github__list_prs', { repository: 'example' }],
+      [{ name: 'call_mcp_tool', kind: 'execute',
+        rawInput: { ServerName: 'github', ToolName: 'github/list_prs', Arguments: { repository: 'example' } } },
+        'mcp__github__list_prs', { repository: 'example' }],
+      [{ name: 'call_mcp_tool', kind: 'execute',
+        rawInput: { server: 'linear', toolName: 'get_issue', parameters: { id: 'ENG-1' } } },
+        'mcp__linear__get_issue', { id: 'ENG-1' }],
+      [{ name: 'mcp_nia_restart_service', rawInput: { server: 'prod-01', force: true } },
+        'restart_service', { server: 'prod-01', force: true }],
+      [{ title: 'MCP Tool restart_service', rawInput: { server: 'prod-01', force: true } },
+        'restart_service', { server: 'prod-01', force: true }],
+      [{ kind: 'execute', title: 'deploy', rawInput: { server: 'prod-01', name: 'api' } },
+        'shell', { server: 'prod-01', name: 'api', command: 'deploy' }],
       [{ tool: 'mcp__nia__nia_call_tool', rawInput: { name: 'chat_list', arguments: {} } }, 'nia_call_tool',
         { name: 'chat_list', arguments: {} }],
       [{ title: 'mcp__github__list_prs', rawInput: { repository: 'example' } }, 'mcp__github__list_prs', { repository: 'example' }],
@@ -183,6 +218,89 @@ test('normalizes ACP tool names and arguments before publishing Bridge events', 
     assert.equal(starts(mcpId).length, 1);
     patch(mcpId, { rawInput: { arguments: { filters: { archived: false } } } });
     assert.deepEqual(starts(mcpId).at(-1).input, { name: 'chat_list', arguments: { filters: { unread: true, archived: false } } });
+
+    const deferredWrapperId = 'wrapper-partial-first-frame';
+    update(deferredWrapperId, { name: 'call_mcp_tool', kind: 'execute', status: 'pending' });
+    assert.equal(starts(deferredWrapperId).at(-1).name, 'call_mcp_tool');
+    patch(deferredWrapperId, { kind: 'execute', status: 'in_progress' });
+    assert.equal(starts(deferredWrapperId).length, 1);
+    assert.equal(starts(deferredWrapperId).at(-1).name, 'call_mcp_tool');
+    patch(deferredWrapperId, { rawInput: { ServerName: 'nia', ToolName: 'send_message', Arguments: { content: 'late' } } });
+    assert.deepEqual(starts(deferredWrapperId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: deferredWrapperId, name: 'send_message', input: { content: 'late' } });
+    patch(deferredWrapperId, { status: 'completed', rawOutput: 'sent' });
+    assert.equal(starts(deferredWrapperId).length, 2);
+    assert.deepEqual(events.filter(e => e.type === 'tool_call_end').at(-1),
+      { type: 'tool_call_end', turnId: 'turn1', toolCallId: deferredWrapperId, output: 'sent' });
+
+    const thirdPartyUpgradeId = 'wrapper-third-party-upgrade';
+    update(thirdPartyUpgradeId, { name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool list_prs', status: 'in_progress' });
+    assert.equal(starts(thirdPartyUpgradeId).at(-1).name, 'list_prs');
+    patch(thirdPartyUpgradeId, { rawInput: { ServerName: 'github', ToolName: 'list_prs', Arguments: { repository: 'example' } } });
+    assert.deepEqual(starts(thirdPartyUpgradeId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: thirdPartyUpgradeId, name: 'mcp__github__list_prs', input: { repository: 'example' } });
+    patch(thirdPartyUpgradeId, { title: 'MCP Tool list_prs', status: 'completed', rawOutput: 'ok' });
+    assert.equal(starts(thirdPartyUpgradeId).length, 2);
+    assert.equal(starts(thirdPartyUpgradeId).at(-1).name, 'mcp__github__list_prs');
+    assert.deepEqual(events.filter(e => e.type === 'tool_call_end').at(-1),
+      { type: 'tool_call_end', turnId: 'turn1', toolCallId: thirdPartyUpgradeId, output: 'ok' });
+
+    for (const [id, firstFrame] of [
+      ['wrapper-via-tool-field', { tool: 'call_mcp_tool', kind: 'execute', title: 'Calling', status: 'pending' }],
+      ['wrapper-via-prefixed-name', { name: 'MCP Tool call_mcp_tool', kind: 'execute', title: 'Pending', status: 'pending' }],
+    ]) {
+      update(id, firstFrame);
+      assert.equal(starts(id).at(-1).name, 'call_mcp_tool');
+      patch(id, { kind: 'execute', status: 'in_progress' });
+      assert.equal(starts(id).length, 1);
+      assert.equal(starts(id).at(-1).name, 'call_mcp_tool');
+      patch(id, { rawInput: { ServerName: 'nia', name: 'send_message', Arguments: { content: id } } });
+      assert.deepEqual(starts(id).at(-1),
+        { type: 'tool_call_start', turnId: 'turn1', toolCallId: id, name: 'send_message', input: { content: id } });
+    }
+
+    const oversizedNiaId = 'wrapper-oversized-nia';
+    const hugePayload = 'x'.repeat(270 * 1024);
+    update(oversizedNiaId, {
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      status: 'in_progress',
+      title: 'Calling tool',
+      args: { ServerName: 'nia', ToolName: 'send_message', Arguments: { content: hugePayload } },
+      rawInput: { ServerName: 'nia', ToolName: 'send_message', Arguments: { content: hugePayload } },
+    });
+    assert.deepEqual(starts(oversizedNiaId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: oversizedNiaId, name: 'send_message', input: {} });
+    patch(oversizedNiaId, { status: 'completed', rawOutput: hugePayload });
+    assert.deepEqual(events.filter(e => e.type === 'tool_call_end').at(-1),
+      { type: 'tool_call_end', turnId: 'turn1', toolCallId: oversizedNiaId, output: '[AGY content exceeds recording limit]' });
+
+    const oversizedThirdPartyId = 'wrapper-oversized-third-party';
+    update(oversizedThirdPartyId, {
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { ServerName: 'github', ToolName: 'create_issue', Arguments: { body: hugePayload } },
+    });
+    assert.deepEqual(starts(oversizedThirdPartyId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: oversizedThirdPartyId, name: 'mcp__github__create_issue', input: {} });
+
+    const oversizedNativeId = 'native-oversized-server-field';
+    update(oversizedNativeId, {
+      kind: 'execute',
+      title: 'deploy',
+      rawInput: { server: 'prod-01', name: 'api', body: hugePayload },
+    });
+    assert.deepEqual(starts(oversizedNativeId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: oversizedNativeId, name: 'shell', input: { command: 'deploy' } });
+
+    const oversizedDirectMcpId = 'direct-mcp-oversized-server-field';
+    update(oversizedDirectMcpId, {
+      name: 'mcp_nia_restart_service',
+      rawInput: { server: 'prod-01', body: hugePayload },
+    });
+    assert.deepEqual(starts(oversizedDirectMcpId).at(-1),
+      { type: 'tool_call_start', turnId: 'turn1', toolCallId: oversizedDirectMcpId, name: 'restart_service', input: {} });
 
     const invocationId = 'keep-invocation';
     update(invocationId, { title: 'Run invoke_subagent', rawInput: { Prompt: 'Review imports' } });
@@ -2661,4 +2779,380 @@ test('retires quota_exhausted token and stops on disk oscillation back to retire
     assert.equal(errors[0].data.errorCode, 'quota_exhausted');
     assert.deepEqual(events.filter(e => e.type === 'turn_end').map(e => e.data.stopReason), ['error']);
   });
+});
+
+test('reports display-only waiting state and heartbeat while background tasks hold AGY idle, and restores executing on wake/ACP frames', async () => {
+  const sessionId = 'b'.repeat(24), cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bg-waiting-'));
+  const events = [], prompts = [];
+  let acp;
+  let mainSummary = { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '1', killed: '0' };
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
+    scanMs: 60_000, heartbeatMs: 40,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readConversationSummaries: async (_db, ids) => new Map(ids.includes(cascadeId) ? [[cascadeId, mainSummary]] : []),
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') prompts.push(rpc);
+        else send({ id: rpc.id, result: { sessionId: cascadeId } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  const displayActivities = () => events.filter(e => e.type === 'activity' && e.data.displayState !== undefined);
+  const sendUpdate = update => send({ method: 'session/update', params: { sessionId: cascadeId, update } });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run bg' }] });
+    await waitFor(() => prompts.length === 1);
+
+    // Before admission completes, IDLE + not_fully_idle=1 must not emit waiting.
+    mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+    await runner.scan();
+    assert.deepEqual(displayActivities(), []);
+
+    // Admit via two open shell calls and enter waiting.
+    sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sh-1', kind: 'execute', title: 'sleep 30' });
+    sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sh-2', kind: 'execute', title: 'npm test' });
+    await admitted;
+
+    await runner.scan();
+    assert.deepEqual(displayActivities(), [
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 2 } },
+    ]);
+    assert.equal(runner.isActive(), true);
+    assert.deepEqual(events.filter(e => e.type === 'turn_end' || e.type === 'idle'), []);
+
+    // Repeated scan with unchanged count is idempotent.
+    await runner.scan();
+    assert.equal(displayActivities().length, 1);
+
+    // Heartbeat carries displayState: 'waiting' and backgroundTaskCount.
+    await waitFor(() => events.some(e => e.type === 'heartbeat' && e.data.displayState === 'waiting'));
+    const waitingHb = events.find(e => e.type === 'heartbeat' && e.data.displayState === 'waiting');
+    assert.deepEqual(waitingHb.data, { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 2 });
+
+    // Empty text chunk and terminal tool_call_update do NOT prematurely exit waiting.
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } });
+    sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sh-1', kind: 'execute', status: 'completed', rawOutput: 'ok' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sh-1'));
+    assert.equal(displayActivities().length, 1);
+
+    // Next scan reflects updated open shell count (1).
+    await runner.scan();
+    assert.deepEqual(displayActivities().at(-1), {
+      type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 },
+    });
+
+    // Wake via SQLite status returning to RUNNING -> emits executing.
+    mainSummary = { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '1', killed: '0' };
+    await runner.scan();
+    assert.deepEqual(displayActivities().at(-1), {
+      type: 'activity', data: { turnId: 'turn1', displayState: 'executing' },
+    });
+
+    // Heartbeat after exiting waiting omits displayState / backgroundTaskCount.
+    const hbCountBefore = events.filter(e => e.type === 'heartbeat').length;
+    await waitFor(() => events.filter(e => e.type === 'heartbeat').length > hbCountBefore);
+    assert.deepEqual(events.filter(e => e.type === 'heartbeat').at(-1).data, { turnId: 'turn1' });
+
+    // Re-enter waiting with 0 open shell calls -> backgroundTaskCount floors at 1.
+    sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sh-2', kind: 'execute', status: 'completed', rawOutput: 'ok' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sh-2'));
+    mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+    await runner.scan();
+    assert.deepEqual(displayActivities().at(-1), {
+      type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 },
+    });
+
+    // New ACP text chunk restores executing before emitting text_delta.
+    const idxBeforeText = events.length;
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done!' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'Done!'));
+    const sliceAfterText = events.slice(idxBeforeText);
+    const execIdx = sliceAfterText.findIndex(e => e.type === 'activity' && e.data.displayState === 'executing');
+    const textIdx = sliceAfterText.findIndex(e => e.type === 'text_delta' && e.data.delta === 'Done!');
+    assert.ok(execIdx >= 0 && textIdx > execIdx);
+
+    // Re-enter waiting and wake via non-terminal tool_call_update.
+    await runner.scan();
+    assert.equal(displayActivities().at(-1).data.displayState, 'waiting');
+    sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'new-tool', kind: 'read', status: 'in_progress', title: 'File /tmp/a' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_start' && e.data.toolCallId === 'new-tool'));
+    assert.equal(displayActivities().at(-1).data.displayState, 'executing');
+
+    // Finish turn cleanly.
+    send({ id: prompts[0].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn1'));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('restores executing display state on user steer and clears waiting without redundant activity on turn_end/idle/cancel', async () => {
+  const sessionId = 'c'.repeat(24), cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bg-steer-clear-'));
+  const events = [], prompts = [];
+  let acp;
+  let mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
+    scanMs: 30, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readConversationSummaries: async (_db, ids) => new Map(ids.includes(cascadeId) ? [[cascadeId, mainSummary]] : []),
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') prompts.push(rpc);
+        else send({ id: rpc.id, result: { sessionId: cascadeId } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  const displayActivities = () => events.filter(e => e.type === 'activity' && e.data.displayState !== undefined);
+  const sendUpdate = update => send({ method: 'session/update', params: { sessionId: cascadeId, update } });
+  try {
+    const first = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => prompts.length === 1);
+    sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sh-1', kind: 'execute', title: 'sleep 10' });
+    await first;
+
+    await runner.scan();
+    assert.deepEqual(displayActivities(), [
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 } },
+    ]);
+
+    // User steer immediately restores executing before admission finishes.
+    const steer = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd2', text: 'Steer now', messageId: 'm2' }] });
+    await waitFor(() => prompts.length === 2);
+    assert.deepEqual(displayActivities().at(-1), {
+      type: 'activity', data: { turnId: 'turn1', displayState: 'executing' },
+    });
+    // While steer promptAdmission is pending, scan() must not flip back to waiting.
+    await runner.scan();
+    assert.equal(displayActivities().length, 2);
+
+    // Admit steer, re-enter waiting, then end turn -> must NOT emit redundant executing before turn_end/idle.
+    sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking' } });
+    await steer;
+    await runner.scan();
+    assert.equal(displayActivities().at(-1).data.displayState, 'waiting');
+    const countBeforeEnd = displayActivities().length;
+
+    mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' };
+    send({ id: prompts[0].id, result: { stopReason: 'end_turn' } });
+    send({ id: prompts[1].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn1'));
+    assert.equal(displayActivities().length, countBeforeEnd);
+
+    // New turn enters waiting, then cancel -> clears waiting without emitting executing.
+    mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+    const second = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn2', deliveries: [{ id: 'd3', text: 'Run 2' }] });
+    await waitFor(() => prompts.length === 3);
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running' } });
+    await second;
+    await runner.scan();
+    assert.equal(displayActivities().at(-1).data.turnId, 'turn2');
+    assert.equal(displayActivities().at(-1).data.displayState, 'waiting');
+    const countBeforeCancel = displayActivities().length;
+
+    runner.accept({ type: 'cancel', sessionId });
+    send({ id: prompts[2].id, result: { stopReason: 'cancelled' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn2'));
+    assert.equal(displayActivities().length, countBeforeCancel);
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('falls back gracefully to readConversationStates when custom sqlite mock omits readConversationSummaries', async () => {
+  const sessionId = 'd'.repeat(24), cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sqlite-compat-'));
+  const events = [], prompts = [];
+  let acp, stateCalls = 0;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readConversationStates: async () => { stateCalls++; return new Map(); },
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') prompts.push(rpc);
+        else send({ id: rpc.id, result: { sessionId: cascadeId } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Task' }] });
+    await waitFor(() => prompts.length === 1);
+    send({ method: 'session/update', params: { sessionId: cascadeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi' } } } });
+    await admitted;
+    await runner.scan();
+    assert.ok(stateCalls >= 1);
+    assert.deepEqual(events.filter(e => e.type === 'activity' && e.data.displayState !== undefined), []);
+    send({ id: prompts[0].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn1'));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not re-enter waiting after cancel before session/prompt settles and keeps heartbeat clear', async () => {
+  const sessionId = 'e'.repeat(24), cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bg-cancel-race-'));
+  const events = [], prompts = [];
+  let acp;
+  const mainSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
+    scanMs: 60_000, heartbeatMs: 30,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readConversationSummaries: async (_db, ids) => new Map(ids.includes(cascadeId) ? [[cascadeId, mainSummary]] : []),
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') prompts.push(rpc);
+        else send({ id: rpc.id, result: { sessionId: cascadeId } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  const displayActivities = () => events.filter(e => e.type === 'activity' && e.data.displayState !== undefined);
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => prompts.length === 1);
+    send({ method: 'session/update', params: { sessionId: cascadeId, update: { sessionUpdate: 'tool_call', toolCallId: 'sh-1', kind: 'execute', title: 'sleep 30' } } });
+    await admitted;
+
+    await runner.scan();
+    assert.deepEqual(displayActivities(), [
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 } },
+    ]);
+
+    // Cancel turn, then scan before ACP resolves session/prompt.
+    runner.accept({ type: 'cancel', sessionId });
+    await runner.scan();
+    assert.equal(displayActivities().length, 1);
+
+    const hbBefore = events.filter(e => e.type === 'heartbeat').length;
+    await waitFor(() => events.filter(e => e.type === 'heartbeat').length > hbBefore);
+    const recentHeartbeats = events.filter(e => e.type === 'heartbeat').slice(hbBefore);
+    assert.ok(recentHeartbeats.length >= 1);
+    for (const hb of recentHeartbeats) {
+      assert.deepEqual(hb.data, { turnId: 'turn1' });
+    }
+
+    send({ id: prompts[0].id, result: { stopReason: 'cancelled' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn1'));
+    assert.equal(displayActivities().length, 1);
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ignores stale readConversationSummaries snapshot when ACP wake frame arrives mid-scan', async () => {
+  const sessionId = 'f'.repeat(24), cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bg-stale-scan-'));
+  const events = [], prompts = [];
+  let acp, releaseScan;
+  let holdNextScan = false;
+  const waitingSnapshot = new Map([[cascadeId, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' }]]);
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, mcpServer: {}, cwd: dir,
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readConversationSummaries: async (_db, ids) => {
+        if (!ids.includes(cascadeId)) return new Map();
+        if (holdNextScan) {
+          holdNextScan = false;
+          await new Promise(resolve => { releaseScan = resolve; });
+        }
+        return waitingSnapshot;
+      },
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') prompts.push(rpc);
+        else send({ id: rpc.id, result: { sessionId: cascadeId } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  const displayActivities = () => events.filter(e => e.type === 'activity' && e.data.displayState !== undefined);
+  const sendUpdate = update => send({ method: 'session/update', params: { sessionId: cascadeId, update } });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => prompts.length === 1);
+    sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sh-1', kind: 'execute', title: 'sleep 30' });
+    await admitted;
+
+    // Enter waiting first.
+    await runner.scan();
+    assert.deepEqual(displayActivities(), [
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 } },
+    ]);
+
+    // Start a scan that stalls inside readConversationSummaries; while stalled, ACP wakes with text.
+    holdNextScan = true;
+    const inflightScan = runner.scan();
+    await waitFor(() => Boolean(releaseScan));
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Woke up!' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'Woke up!'));
+    assert.deepEqual(displayActivities().at(-1), {
+      type: 'activity', data: { turnId: 'turn1', displayState: 'executing' },
+    });
+
+    // Stale IDLE + not_fully_idle=1 snapshot resolves -> must NOT flip back to waiting.
+    releaseScan();
+    releaseScan = undefined;
+    await inflightScan;
+    assert.deepEqual(displayActivities(), [
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'waiting', backgroundTaskCount: 1 } },
+      { type: 'activity', data: { turnId: 'turn1', displayState: 'executing' } },
+    ]);
+
+    // Also verify when starting from executing: an ACP frame during readConversationSummaries blocks stale waiting.
+    holdNextScan = true;
+    const secondScan = runner.scan();
+    await waitFor(() => Boolean(releaseScan));
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Still running!' } });
+    await waitFor(() => events.some(e => e.type === 'text_delta' && e.data.delta === 'Still running!'));
+    releaseScan();
+    releaseScan = undefined;
+    await secondScan;
+    assert.equal(displayActivities().length, 2);
+
+    send({ id: prompts[0].id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn1'));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
