@@ -26,8 +26,8 @@ async function setup(t, opts = {}) {
       emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {},
     } }, { binary, cwd, stateDir: cwd, codexHome, onError: error => errors.push(error), ...opts.codex });
   t.after(() => adapter.close());
-  const dispatch = (turnId, text, deliveryId = turnId, messageId = undefined) => adapter.dispatch(
-    { type: 'dispatch', sessionId: session, turnId, deliveries: [{ id: deliveryId, text, ...(messageId ? { messageId } : {}) }] },
+  const dispatch = (turnId, text, deliveryId = turnId, messageId = undefined, extra = undefined) => adapter.dispatch(
+    { type: 'dispatch', sessionId: session, turnId, deliveries: [{ id: deliveryId, text, ...(messageId ? { messageId } : {}) }], ...extra },
     new AbortController().signal,
   );
   const idle = turnId => waitFor(() => events.some(event => event.type === 'idle' && event.turnId === turnId));
@@ -110,7 +110,7 @@ test('managed ChatGPT auth logs in on start, hot-rotates on disk update without 
   assert.ok(turnStarts.every(e => e.params.effort === 'high'));
 });
 
-test('account/chatgptAuthTokens/refresh returns -32000 when unchanged or missing', { timeout: 8000 }, async t => {
+test('account/chatgptAuthTokens/refresh returns -32000 when unchanged, and removing auth file between turns fails closed', { timeout: 8000 }, async t => {
   const { codexHome, dispatch, idle, events, errors, readLog, launches } = await setup(t);
   const authFile = join(codexHome, 'nia-chatgpt-auth-tokens.json');
   await writeFile(authFile, JSON.stringify({ access_token: 'tok-1', account_id: 'acct-1', plan_type: 'plus' }));
@@ -127,17 +127,24 @@ test('account/chatgptAuthTokens/refresh returns -32000 when unchanged or missing
   assert.deepEqual(entriesAfterT2.find(e => e.id === 'refresh-2' && !e.method)?.error, {
     code: -32000, message: 'No fresher managed ChatGPT auth token available',
   });
+  const turnStartsBeforeRemoval = entriesAfterT2.filter(e => e.method === 'turn/start').length;
 
-  // Remove auth file -> refresh replies -32000 cleanly without crashing.
+  // Remove auth file after managed token was applied -> syncManagedAuth fails closed, retires app-server, emits auth_invalid.
   await rm(authFile, { force: true });
-  await dispatch('t3', 'refresh-auth');
+  await dispatch('t3', 'finish');
   await idle('t3');
+  assert.equal(events.find(e => e.type === 'error' && e.turnId === 't3')?.errorCode, 'auth_invalid');
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't3')?.stopReason, 'error');
   const entriesAfterT3 = await readLog();
-  assert.deepEqual(entriesAfterT3.find(e => e.id === 'refresh-3' && !e.method)?.error, {
-    code: -32000, message: 'No fresher managed ChatGPT auth token available',
-  });
-
+  assert.equal(entriesAfterT3.filter(e => e.method === 'turn/start').length, turnStartsBeforeRemoval, 'fail-closed must not run turn/start with stale in-memory token');
   assert.equal(await launches(), 1);
+
+  // Restoring a fresh auth file launches a new app-server and succeeds.
+  await writeFile(authFile, JSON.stringify({ access_token: 'tok-2', account_id: 'acct-2', plan_type: 'pro' }));
+  await dispatch('t4', 'finish');
+  await idle('t4');
+  assert.equal(await launches(), 2);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't4')?.stopReason, 'end_turn');
   assert.equal(errors.length, 0);
 });
 
@@ -403,17 +410,22 @@ test('turn/steer unrelated RpcError while turn stays active reports error withou
 for (const scenario of ['thread-start', 'thread-resume', 'turn-start-rpc', 'turn-completed']) {
   test(`modelNotFound (${scenario}) retires app-server, clears session cursor, and opens fresh thread/start next turn`, { timeout: 8000 }, async t => {
     const prev = process.env.MOCK_THREAD_MODEL_NOT_FOUND;
+    const prevExitOnContinue = process.env.MOCK_EXIT_ON_CONTINUE;
     t.after(() => {
       if (prev === undefined) delete process.env.MOCK_THREAD_MODEL_NOT_FOUND;
       else process.env.MOCK_THREAD_MODEL_NOT_FOUND = prev;
+      if (prevExitOnContinue === undefined) delete process.env.MOCK_EXIT_ON_CONTINUE;
+      else process.env.MOCK_EXIT_ON_CONTINUE = prevExitOnContinue;
     });
     const { dispatch, idle, events, launches, readLog } = await setup(t);
     if (scenario === 'thread-resume') {
-      // Seed a saved thread first, then crash to force thread/resume on the next turn.
+      // Seed a saved thread first, then crash twice (exhausting single auto-recovery) to force thread/resume on t1.
       await dispatch('seed', 'finish');
       await idle('seed');
+      process.env.MOCK_EXIT_ON_CONTINUE = '1';
       await dispatch('crash', 'exit');
       await idle('crash');
+      delete process.env.MOCK_EXIT_ON_CONTINUE;
       process.env.MOCK_THREAD_MODEL_NOT_FOUND = '1';
     } else if (scenario === 'thread-start') {
       process.env.MOCK_THREAD_MODEL_NOT_FOUND = '1';
@@ -426,12 +438,12 @@ for (const scenario of ['thread-start', 'thread-resume', 'turn-start-rpc', 'turn
     assert.ok(err);
     assert.equal(err.errorCode, undefined);
     const beforeRecovery = await launches();
-    assert.equal(beforeRecovery, scenario === 'thread-resume' ? 2 : 1);
+    assert.equal(beforeRecovery, scenario === 'thread-resume' ? 3 : 1);
     const logBeforeRecovery = await readLog();
     const resumeCountBefore = logBeforeRecovery.filter(e => e.method === 'thread/resume').length;
     const startCountBefore = logBeforeRecovery.filter(e => e.method === 'thread/start').length;
     if (scenario === 'thread-resume') {
-      assert.equal(resumeCountBefore, 1);
+      assert.equal(resumeCountBefore, 2);
     }
 
     delete process.env.MOCK_THREAD_MODEL_NOT_FOUND;
@@ -525,4 +537,381 @@ test('Codex adapter events assemble end-to-end through HttpUplink protocol v2 (t
 
   const errEvent = allEvents.find(e => e.type === 'error' && e.turnId === 't-err');
   assert.equal(errEvent?.errorCode, 'quota_exhausted');
+});
+
+test('in-place reload retries once on quota_exhausted when disk holds a fresher token, and stops after 1 retry', { timeout: 8000 }, async t => {
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+  const authFile = join(codexHome, 'nia-chatgpt-auth-tokens.json');
+  await writeFile(authFile, JSON.stringify({ access_token: 'tok-1', account_id: 'acct-1', plan_type: 'plus' }));
+
+  const customMock = join(cwd, 'quota-reload-mock.mjs');
+  const log = join(cwd, 'quota-reload-mock.jsonl');
+  await writeFile(customMock, `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    let nativeCount = 0;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg) + '\\n');
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'account/login/start') write({ id: msg.id, result: { type: msg.params.type } });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-1' }, model: 'fixture' } });
+      else if (msg.method === 'turn/start') {
+        const tid = 'native-' + (++nativeCount);
+        const text = msg.params.input[0].text;
+        write({ method: 'turn/started', params: { threadId: 'thr-1', turn: { id: tid, status: 'inProgress', items: [] } } });
+        write({ id: msg.id, result: { turn: { id: tid, status: 'inProgress', items: [] } } });
+        if (text === 'recover-once' && nativeCount === 1) {
+          writeFileSync(${JSON.stringify(authFile)}, JSON.stringify({ access_token: 'tok-2', account_id: 'acct-2', plan_type: 'pro' }));
+          write({ method: 'error', params: { threadId: 'thr-1', turnId: tid, willRetry: false, error: { message: 'Individual quota reached' } } });
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: tid, status: 'failed', items: [], error: { message: 'Individual quota reached' } } } });
+        } else if (text === 'recover-once') {
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: tid, status: 'completed', items: [] } } });
+        } else if (text === 'fail-twice') {
+          const nextTok = nativeCount === 3 ? 'tok-3' : 'tok-4';
+          writeFileSync(${JSON.stringify(authFile)}, JSON.stringify({ access_token: nextTok, account_id: 'acct-' + nativeCount, plan_type: 'pro' }));
+          write({ method: 'error', params: { threadId: 'thr-1', turnId: tid, willRetry: false, error: { message: 'quota_exhausted' } } });
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: tid, status: 'failed', items: [], error: { message: 'quota_exhausted' } } } });
+        } else if (text === 'no-fresh-token') {
+          write({ method: 'error', params: { threadId: 'thr-1', turnId: tid, willRetry: false, error: { message: 'quota reached' } } });
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: tid, status: 'failed', items: [], error: { message: 'quota reached' } } } });
+        }
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  // 1. Fresh token on disk -> reloads in place and succeeds without error event.
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't1', deliveries: [{ id: 'd1', text: 'recover-once' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't1'));
+  assert.equal(events.some(e => e.type === 'error' && e.turnId === 't1'), false);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'end_turn');
+
+  // 2. Retry also fails even though disk keeps rotating -> stops after 1 retry and reports quota_exhausted.
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't2', deliveries: [{ id: 'd2', text: 'fail-twice' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't2'));
+  assert.equal(events.filter(e => e.type === 'error' && e.turnId === 't2').length, 1);
+  assert.equal(events.find(e => e.type === 'error' && e.turnId === 't2')?.errorCode, 'quota_exhausted');
+  assert.equal(events.filter(e => e.type === 'turn_end' && e.turnId === 't2').length, 1);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't2')?.stopReason, 'error');
+
+  // 3. No fresher token on disk -> fails immediately without retrying.
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't3', deliveries: [{ id: 'd3', text: 'no-fresh-token' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't3'));
+  assert.equal(events.find(e => e.type === 'error' && e.turnId === 't3')?.errorCode, 'quota_exhausted');
+
+  const entries = (await readFile(log, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(entries.filter(e => e.method === 'initialize').length, 1, 'in-place reload must not restart app-server');
+  // t1: 2 starts (1 + 1 retry), t2: 2 starts (1 + 1 retry cap), t3: 1 start (no fresh token on disk after t2's tok-4 is synced? Wait: t2 wrote tok-4 on retry, so t3 syncs tok-4 in ensureThread then fails with no newer token)
+  assert.equal(entries.filter(e => e.method === 'turn/start').length, 5);
+});
+
+test('in-place reload retries once on turn/start RPC auth_invalid when disk holds a fresher token', { timeout: 8000 }, async t => {
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+  const authFile = join(codexHome, 'nia-chatgpt-auth-tokens.json');
+  await writeFile(authFile, JSON.stringify({ access_token: 'tok-1', account_id: 'acct-1', plan_type: 'plus' }));
+
+  const customMock = join(cwd, 'rpc-auth-reload-mock.mjs');
+  const log = join(cwd, 'rpc-auth-reload-mock.jsonl');
+  await writeFile(customMock, `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    let startAttempts = 0;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg) + '\\n');
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'account/login/start') write({ id: msg.id, result: { type: msg.params.type } });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-1' }, model: 'fixture' } });
+      else if (msg.method === 'turn/start') {
+        startAttempts++;
+        if (startAttempts === 1) {
+          writeFileSync(${JSON.stringify(authFile)}, JSON.stringify({ access_token: 'tok-2', account_id: 'acct-2', plan_type: 'pro' }));
+          write({ id: msg.id, error: { code: 401, message: 'Unauthorized' } });
+        } else {
+          write({ method: 'turn/started', params: { threadId: 'thr-1', turn: { id: 'native-2', status: 'inProgress', items: [] } } });
+          write({ id: msg.id, result: { turn: { id: 'native-2', status: 'inProgress', items: [] } } });
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: 'native-2', status: 'completed', items: [] } } });
+        }
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't1', deliveries: [{ id: 'd1', text: 'go' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't1'));
+
+  assert.equal(events.some(e => e.type === 'error'), false);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'end_turn');
+  const entries = (await readFile(log, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(entries.filter(e => e.method === 'account/login/start').length, 2);
+  assert.equal(entries.filter(e => e.method === 'turn/start').length, 2);
+});
+
+test('dispatch.model switches model and effort live without restarting app-server and persists into thread/resume', { timeout: 8000 }, async t => {
+  const { dispatch, idle, events, readLog, launches } = await setup(t, {
+    contract: { model: 'gpt-5.4', effort: 'high' },
+  });
+
+  // Turn 1: inherits contract model + effort.
+  await dispatch('t1', 'finish');
+  await idle('t1');
+
+  // Turn 2: switch via dispatch.model with codex-sandbox/ prefix + effort suffix.
+  await dispatch('t2', 'finish', 't2', undefined, { model: 'codex-sandbox/gpt-5.4-xhigh' });
+  await idle('t2');
+
+  // Turn 2b: bare prefix 'codex-sandbox/' must not clear current model or effort ('xhigh').
+  await dispatch('t2-noop', 'finish', 't2-noop', undefined, { model: 'codex-sandbox/' });
+  await idle('t2-noop');
+
+  // Turn 3: switch to a different model with no effort suffix -> effort omitted.
+  await dispatch('t3', 'finish', 't3', undefined, { model: 'gpt-5.3-codex' });
+  await idle('t3');
+
+  // Turn 4: switch with colon effort suffix, then trigger exit to verify thread/resume uses updated model.
+  await dispatch('t4', 'exit', 't4', undefined, { model: 'gpt-5.4:low' });
+  await idle('t4');
+
+  assert.equal(await launches(), 2, 'live model switches must not restart; only crash recovery restarts');
+  const entries = await readLog();
+  const threadStart = entries.find(e => e.method === 'thread/start');
+  assert.equal(threadStart.params.model, 'gpt-5.4');
+  const threadResume = entries.find(e => e.method === 'thread/resume');
+  assert.equal(threadResume.params.model, 'gpt-5.4');
+
+  const turnStarts = entries.filter(e => e.method === 'turn/start').map(e => e.params);
+  assert.equal(turnStarts.length, 6);
+  assert.deepEqual({ model: turnStarts[0].model, effort: turnStarts[0].effort }, { model: 'gpt-5.4', effort: 'high' });
+  assert.deepEqual({ model: turnStarts[1].model, effort: turnStarts[1].effort }, { model: 'gpt-5.4', effort: 'xhigh' });
+  assert.deepEqual({ model: turnStarts[2].model, effort: turnStarts[2].effort }, { model: 'gpt-5.4', effort: 'xhigh' });
+  assert.equal(turnStarts[3].model, 'gpt-5.3-codex');
+  assert.equal(Object.hasOwn(turnStarts[3], 'effort'), false);
+  assert.deepEqual({ model: turnStarts[4].model, effort: turnStarts[4].effort }, { model: 'gpt-5.4', effort: 'low' });
+  assert.deepEqual({ model: turnStarts[5].model, effort: turnStarts[5].effort }, { model: 'gpt-5.4', effort: 'low' });
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't3')?.model, 'gpt-5.3-codex');
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't4')?.stopReason, 'end_turn');
+});
+
+test('app-server unexpected exit recovers once automatically via thread/resume with continuation prompt', { timeout: 8000 }, async t => {
+  const { dispatch, idle, events, readLog, launches } = await setup(t);
+
+  await dispatch('t1', 'exit');
+  await idle('t1');
+
+  assert.equal(await launches(), 2);
+  const entries = await readLog();
+  assert.equal(entries.filter(e => e.method === 'thread/resume').length, 1);
+  const turnStarts = entries.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text);
+  assert.equal(turnStarts.length, 2);
+  assert.equal(turnStarts[0], 'exit');
+  assert.match(turnStarts[1], /^\[System\] Codex restarted/);
+  assert.equal(events.some(e => e.type === 'error' && e.turnId === 't1'), false);
+  assert.equal(events.filter(e => e.type === 'turn_end' && e.turnId === 't1').length, 1);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'end_turn');
+  assert.equal(events.filter(e => e.type === 'idle' && e.turnId === 't1').length, 1);
+});
+
+test('app-server second crash during recovery terminates with a single error and turn_end', { timeout: 8000 }, async t => {
+  const prev = process.env.MOCK_EXIT_ON_CONTINUE;
+  process.env.MOCK_EXIT_ON_CONTINUE = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.MOCK_EXIT_ON_CONTINUE;
+    else process.env.MOCK_EXIT_ON_CONTINUE = prev;
+  });
+
+  const { dispatch, idle, events, readLog, launches } = await setup(t);
+
+  await dispatch('t1', 'exit');
+  await idle('t1');
+
+  assert.equal(await launches(), 2, 'must attempt recovery at most once');
+  const entries = await readLog();
+  assert.equal(entries.filter(e => e.method === 'thread/resume').length, 1);
+  assert.equal(entries.filter(e => e.method === 'turn/start').length, 2);
+  assert.equal(events.filter(e => e.type === 'error' && e.turnId === 't1').length, 1);
+  assert.equal(events.filter(e => e.type === 'turn_end' && e.turnId === 't1').length, 1);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'error');
+  assert.equal(events.filter(e => e.type === 'idle' && e.turnId === 't1').length, 1);
+});
+
+test('complete() re-entrancy from failed turn/start reply plus turn/completed does not abort in-place auth retry', { timeout: 8000 }, async t => {
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+  const authFile = join(codexHome, 'nia-chatgpt-auth-tokens.json');
+  await writeFile(authFile, JSON.stringify({ access_token: 'tok-1', account_id: 'acct-1', plan_type: 'plus' }));
+
+  const customMock = join(cwd, 'reentrant-complete-mock.mjs');
+  const log = join(cwd, 'reentrant-complete-mock.jsonl');
+  await writeFile(customMock, `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    let nativeCount = 0;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg) + '\\n');
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'account/login/start') write({ id: msg.id, result: { type: msg.params.type } });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-1' }, model: 'fixture' } });
+      else if (msg.method === 'turn/start') {
+        const tid = 'native-' + (++nativeCount);
+        if (nativeCount === 1) {
+          writeFileSync(${JSON.stringify(authFile)}, JSON.stringify({ access_token: 'tok-2', account_id: 'acct-2', plan_type: 'pro' }));
+          const failedTurn = { id: tid, status: 'failed', items: [], error: { message: 'Individual quota reached' } };
+          // Emit both failed turn/start reply AND turn/completed notification back-to-back in the same chunk.
+          process.stdout.write(
+            JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: failedTurn } }) + '\\n' +
+            JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-1', turn: failedTurn } }) + '\\n',
+          );
+        } else {
+          write({ method: 'turn/started', params: { threadId: 'thr-1', turn: { id: tid, status: 'inProgress', items: [] } } });
+          write({ id: msg.id, result: { turn: { id: tid, status: 'inProgress', items: [] } } });
+          write({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: tid, status: 'completed', items: [] } } });
+        }
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't1', deliveries: [{ id: 'd1', text: 'go' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't1'));
+
+  assert.equal(events.some(e => e.type === 'error'), false);
+  assert.equal(events.filter(e => e.type === 'turn_end' && e.turnId === 't1').length, 1);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'end_turn');
+  assert.equal(events.filter(e => e.type === 'idle' && e.turnId === 't1').length, 1);
+  const entries = (await readFile(log, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(entries.filter(e => e.method === 'account/login/start').length, 2);
+  assert.equal(entries.filter(e => e.method === 'turn/start').length, 2);
+});
+
+test('onExit recovery falling back to fresh thread/start replays original input instead of continuation prompt', { timeout: 8000 }, async t => {
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+
+  const customMock = join(cwd, 'exit-fallback-thread-mock.mjs');
+  const log = join(cwd, 'exit-fallback-thread-mock.jsonl');
+  await writeFile(customMock, `
+    import { appendFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg) + '\\n');
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-' + process.pid }, model: 'fixture' } });
+      else if (msg.method === 'thread/resume') write({ id: msg.id, error: { code: -32600, message: 'no rollout found for thread' } });
+      else if (msg.method === 'turn/start') {
+        const entries = (await import('node:fs')).readFileSync(${JSON.stringify(log)}, 'utf8').trim().split('\\n').map(l => JSON.parse(l));
+        const starts = entries.filter(e => e.method === 'turn/start').length;
+        if (starts === 1) process.exit(3);
+        write({ method: 'turn/started', params: { threadId: msg.params.threadId, turn: { id: 'native-2', status: 'inProgress', items: [] } } });
+        write({ id: msg.id, result: { turn: { id: 'native-2', status: 'inProgress', items: [] } } });
+        write({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: 'native-2', status: 'completed', items: [] } } });
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't1', deliveries: [{ id: 'd1', text: 'original prompt' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't1'));
+
+  assert.equal(events.some(e => e.type === 'error'), false);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'end_turn');
+  const entries = (await readFile(log, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(entries.filter(e => e.method === 'thread/resume').length, 1);
+  assert.equal(entries.filter(e => e.method === 'thread/start').length, 2);
+  assert.deepEqual(entries.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['original prompt', 'original prompt']);
+});
+
+test('adapter.cancel() during onExit automatic recovery emits one cancelled turn_end and leaves no child process behind', { timeout: 8000 }, async t => {
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+
+  const customMock = join(cwd, 'cancel-during-recovery-mock.mjs');
+  const log = join(cwd, 'cancel-during-recovery-mock.jsonl');
+  await writeFile(customMock, `
+    import { appendFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ process: process.pid }) + '\\n');
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg) + '\\n');
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-1' }, model: 'fixture' } });
+      else if (msg.method === 'turn/start') process.exit(3);
+      else if (msg.method === 'thread/resume') {
+        // Hold thread/resume open so adapter.cancel() lands mid-recovery.
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  const readEntries = async () => (await readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't1', deliveries: [{ id: 'd1', text: 'go' }] }, new AbortController().signal);
+  await waitFor(async () => (await readEntries()).some(e => e.method === 'thread/resume'));
+
+  adapter.cancel();
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't1'));
+  await waitFor(() => !adapter.isActive());
+
+  const entries = await readEntries();
+  const pids = entries.filter(e => e.process).map(e => e.process);
+  assert.equal(pids.length, 2);
+  if (process.platform !== 'win32') {
+    await waitFor(() => pids.every(pid => {
+      try { process.kill(pid, 0); return false; } catch (err) { return err.code === 'ESRCH'; }
+    }));
+  }
+  assert.equal(entries.filter(e => e.method === 'turn/start').length, 1, 'cancelled recovery must not submit a second turn/start');
+  assert.equal(events.some(e => e.type === 'error'), false);
+  assert.equal(events.filter(e => e.type === 'turn_end' && e.turnId === 't1').length, 1);
+  assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'cancelled');
+  assert.equal(events.filter(e => e.type === 'idle' && e.turnId === 't1').length, 1);
 });

@@ -48,7 +48,7 @@ export function isModelNotFoundError(error: unknown): boolean {
 }
 
 const authTextPattern = /\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?)\s*[:=]?\s*(?:401|403)|403\s+forbidden|401\s+unauthorized|auth[_ -]?invalid|unauthorized|unauthenticated|authentication required|not logged in|invalid[_ -](?:api[_ -]?key|grant|token)|token[_ -](?:expired|revoked)|expired[_ -]token|refresh[_ -]token[_ -](?:reused|invalidated)|account[_ -]deactivated)\b/i;
-const quotaTextPattern = /\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?)\s*[:=]?\s*429|429\s+too many requests|rateLimitExceeded|usageLimitExceeded|sessionBudgetExceeded|apiKeySpendLimitExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded|usage[_ -]?limit[_ -]?(?:reached|exceeded)|rate[_ -]?limit(?:ed)?|too many requests|quota[_ -]?exceeded)\b/i;
+const quotaTextPattern = /\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?)\s*[:=]?\s*429|429\s+too many requests|rateLimitExceeded|usageLimitExceeded|sessionBudgetExceeded|apiKeySpendLimitExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded|usage[_ -]?limit[_ -]?(?:reached|exceeded)|rate[_ -]?limit(?:ed)?|too many requests|quota[_ -]?(?:exceeded|reached|exhausted))\b/i;
 
 export function codexFailure(error: unknown): { message: string; errorCode?: 'auth_invalid' | 'quota_exhausted'; code?: string } {
   const wire: JsonObject = error instanceof RpcError ? error.rpc : object(error);

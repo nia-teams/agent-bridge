@@ -25,11 +25,26 @@ export interface CodexAdapterOptions {
 }
 
 const MANAGED_AUTH_FILE = 'nia-chatgpt-auth-tokens.json';
+const CONTINUATION_PROMPT = '[System] Codex restarted before this turn finished. Review the resumed history and continue unfinished work without repeating completed steps.';
+const EFFORT_SUFFIX = /^(.*?)[:-](none|minimal|low|medium|high|xhigh)$/i;
 const textInput = (text: string) => [{ type: 'text', text, text_elements: [] }];
 const deliveryInput = (deliveries: BridgeDelivery[]) => textInput(deliveries.map(d => d.text).join('\n\n'));
 interface PendingApproval { thread: string; controller: AbortController }
 interface ManagedChatgptAuth { accessToken: string; chatgptAccountId: string; chatgptPlanType: string | null; fingerprint: string }
 interface ManagedAuthState { applied?: string; inFlight?: string; epoch: number }
+type CodexDispatch = BridgeDispatch & { model?: string; effort?: string };
+
+function parseModelSpec(rawModel?: string, rawEffort?: string): { model?: string; effort?: string } {
+  const explicitEffort = typeof rawEffort === 'string' && rawEffort.trim() ? rawEffort.trim() : undefined;
+  if (typeof rawModel !== 'string') return { effort: explicitEffort };
+  const trimmed = rawModel.trim().replace(/^codex-sandbox\//, '');
+  if (!trimmed) return { effort: explicitEffort };
+  const match = EFFORT_SUFFIX.exec(trimmed);
+  if (match && match[1]) {
+    return { model: match[1], effort: explicitEffort ?? match[2].toLowerCase() };
+  }
+  return { model: trimmed, effort: explicitEffort };
+}
 
 function isSteerFallbackError(error: RpcError): boolean {
   const details = bounded([error.rpc.code, error.rpc.codexErrorInfo, error.rpc.data, error.rpc.message], 4000);
@@ -41,6 +56,10 @@ interface Turn {
   nativeId?: string;
   model: string;
   submitted?: boolean;
+  input?: ReturnType<typeof textInput>;
+  authRetried?: boolean;
+  authRetrying?: boolean;
+  exitRecovered?: boolean;
   startSeq: number;
   ended: Promise<void>;
   done(): void;
@@ -69,7 +88,9 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     if (!state) authStates.set(server, state = { epoch: 0 });
     return state;
   };
-  const contractEffort = typeof contract.effort === 'string' && contract.effort.trim() ? contract.effort.trim() : undefined;
+  const initialSpec = parseModelSpec(contract.model, contract.effort);
+  let requestedModel = initialSpec.model;
+  let effectiveEffort = initialSpec.effort;
   const baseUrl = normalizeServerUrl(options.baseUrl);
   const originKey = createHash('sha256').update(baseUrl).digest('hex');
   const sessionDir = await configDirectory(join(codex.stateDir, 'sessions', originKey), true);
@@ -79,7 +100,7 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
   let app: AppServer | undefined;
   let retiring = Promise.resolve();
   let threadId: string | undefined;
-  let model = contract.model || 'external';
+  let model = requestedModel || 'external';
   let rootUsage: UsageCursor = {};
   let resumingThread: string | undefined;
   const childFrames = new Map<string, ServerMessage[]>();
@@ -214,7 +235,14 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     const auth = await readManagedAuth();
     check();
     const state = authState(server);
-    if (!auth || state.applied === auth.fingerprint) return;
+    if (!auth) {
+      if (state.applied) {
+        await retire(server);
+        throw new Error('Managed ChatGPT auth file is missing (auth_invalid)');
+      }
+      return;
+    }
+    if (state.applied === auth.fingerprint) return;
     const myEpoch = ++state.epoch;
     state.inFlight = auth.fingerprint;
     try {
@@ -267,11 +295,56 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     });
   }
 
+  async function retryWithFreshAuth(
+    turn: Turn,
+    server: AppServer,
+    thread: string,
+    failure: ReturnType<typeof codexFailure>,
+  ): Promise<boolean> {
+    if (turn.authRetried) return false;
+    if (failure.errorCode !== 'auth_invalid' && failure.errorCode !== 'quota_exhausted') return false;
+    if (closed || turn.cancelled || turn.signal.aborted || active !== turn || app !== server) return false;
+    let diskAuth: ManagedChatgptAuth | undefined;
+    try {
+      diskAuth = await readManagedAuth();
+    } catch {
+      return false;
+    }
+    if (closed || turn.cancelled || turn.signal.aborted || active !== turn || app !== server) return false;
+    const state = authState(server);
+    if (!diskAuth || diskAuth.fingerprint === state.applied) return false;
+    const input = turn.input;
+    if (!input) return false;
+    turn.authRetried = true;
+    turn.nativeId = undefined;
+    turn.submitted = false;
+    if (turn.transcript) turn.transcript.failure = undefined;
+    const check = () => { checkTurn(turn); if (app !== server) throw new Error('Codex app-server unavailable'); };
+    try {
+      await syncManagedAuth(server, check);
+    } catch (syncError) {
+      if (closed || turn.cancelled || turn.signal.aborted || active !== turn) return true;
+      finish(turn, 'error', codexFailure(syncError));
+      if (app === server) void retire(server);
+      return true;
+    }
+    if (closed || turn.cancelled || turn.signal.aborted || active !== turn || app !== server) return true;
+    turn.authRetrying = false;
+    await submitTurn(turn, server, thread, input);
+    return true;
+  }
+
   async function submitTurn(turn: Turn, server: AppServer, thread: string, input: ReturnType<typeof textInput>) {
     resumingThread = undefined;
     turn.submitted = true;
+    turn.input = input;
     try {
-      const result = await server.request('turn/start', { threadId: thread, input, ...(contractEffort && { effort: contractEffort }) });
+      const result = await server.request('turn/start', {
+        threadId: thread,
+        input,
+        ...(requestedModel && { model: requestedModel }),
+        ...(effectiveEffort && { effort: effectiveEffort }),
+      });
       if (app !== server || active !== turn || turn.cancelled || turn.signal.aborted) return;
       const returned = result.turn?.id ?? result.turnId;
       if (!id(returned) || (turn.nativeId && turn.nativeId !== returned)) throw new Error('Codex did not return the expected turn ID');
@@ -280,7 +353,19 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     } catch (error) {
       // onExit owns a lost connection, including a lost turn/start reply.
       if (app !== server || active !== turn || turn.cancelled || turn.signal.aborted) return;
-      finish(turn, 'error', codexFailure(error));
+      const failure = codexFailure(error);
+      if (error instanceof RpcError && !turn.authRetried && !turn.authRetrying) {
+        turn.authRetrying = true;
+        let retried = false;
+        try {
+          retried = await retryWithFreshAuth(turn, server, thread, failure);
+        } finally {
+          turn.authRetrying = false;
+        }
+        if (retried) return;
+      }
+      if (app !== server || active !== turn || turn.cancelled || turn.signal.aborted) return;
+      finish(turn, 'error', failure);
       // An RPC rejection leaves the connection usable except for stale-model errors.
       // A missing or invalid reply leaves the outcome ambiguous; never submit that input again.
       const staleModel = isModelNotFoundError(error);
@@ -299,6 +384,7 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
   }
 
   function complete(turn: Turn, server: AppServer, result: JsonObject) {
+    if (turn.authRetrying) return;
     const cancelled = turn.cancelled || turn.signal.aborted || result.status === 'interrupted';
     const error = turn.transcript?.failure ?? result.error;
     if (cancelled || result.status === 'failed' || error) {
@@ -306,7 +392,22 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
       if (!turn.cancelled) void interrupt(server, turn.subagents?.runningTurns() ?? []);
       if (cancelled) finish(turn, 'cancelled');
       else {
-        finish(turn, 'error', codexFailure(error ?? new Error('Codex turn failed')));
+        const failure = codexFailure(error ?? new Error('Codex turn failed'));
+        if (!turn.authRetried && !turn.authRetrying && (failure.errorCode === 'auth_invalid' || failure.errorCode === 'quota_exhausted') && threadId) {
+          const thread = threadId;
+          turn.authRetrying = true;
+          void (async () => {
+            try {
+              if (await retryWithFreshAuth(turn, server, thread, failure)) return;
+            } finally {
+              turn.authRetrying = false;
+            }
+            if (app !== server || active !== turn || turn.cancelled || turn.signal.aborted || closed) return;
+            finish(turn, 'error', failure);
+          })();
+          return;
+        }
+        finish(turn, 'error', failure);
         if (isModelNotFoundError(error)) void retire(server, { clearCursor: true });
       }
     } else finish(turn, 'end_turn');
@@ -429,19 +530,19 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
 
-  async function ensureThread(checkTurn: () => void) {
+  async function ensureThread(assertTurn: () => void) {
     if (app && threadId) {
       const server = app;
-      const check = () => { checkTurn(); if (app !== server) throw new Error('Codex app-server unavailable'); };
+      const check = () => { assertTurn(); if (app !== server) throw new Error('Codex app-server unavailable'); };
       await syncManagedAuth(server, check);
       if (!threadId) throw new Error('Codex app-server unavailable');
       return { server, thread: threadId };
     }
     await retiring;
-    checkTurn();
+    assertTurn();
     // Codex rejects an explicitly set CODEX_HOME until the directory exists.
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    checkTurn();
+    assertTurn();
     const env = { HOME: home, CODEX_HOME: codexHome };
     const mcpEnv = { NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
       NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: resolve(options.tokenFile) };
@@ -452,20 +553,61 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
       onMessage: message => receive(server, message), onError: report,
       onExit(error) {
         if (app !== server) return;
+        const turn = active;
+        const canRecover = Boolean(
+          turn?.submitted &&
+          threadId &&
+          !turn.exitRecovered &&
+          !closed &&
+          !cancelling &&
+          !turn.cancelled &&
+          !turn.signal.aborted,
+        );
+        if (canRecover && turn) {
+          const prevThread = threadId;
+          const prevInputTokens = turn.transcript?.inputTokens;
+          turn.exitRecovered = true;
+          turn.submitted = false;
+          turn.nativeId = undefined;
+          turn.steering = false;
+          turn.deferredCompletion = undefined;
+          revokeApprovals(turn);
+          turn.subagents?.close('error');
+          turn.transcript?.close();
+          const retired = retire(server);
+          report(error);
+          void (async () => {
+            try {
+              await retired;
+              checkTurn(turn);
+              const { server: nextServer, thread } = await ensureThread(() => checkTurn(turn));
+              checkTurn(turn);
+              beginTranscript(turn, thread);
+              if (prevInputTokens !== undefined && turn.transcript) turn.transcript.inputTokens = prevInputTokens;
+              const retryInput = thread !== prevThread && turn.input ? turn.input : textInput(CONTINUATION_PROMPT);
+              await submitTurn(turn, nextServer, thread, retryInput);
+            } catch (recoveryError) {
+              if (active !== turn || turn.cancelled || turn.signal.aborted || closed) return;
+              finish(turn, 'error', codexFailure(recoveryError));
+              await retire(app, isModelNotFoundError(recoveryError) ? { clearCursor: true } : undefined);
+            }
+          })();
+          return;
+        }
         // During setup, the pending RPC owns the terminal error.
-        if (active?.submitted) {
-          const cancelled = active.cancelled || active.signal.aborted;
-          finish(active, cancelled ? 'cancelled' : 'error', cancelled ? undefined : codexFailure(error));
+        if (turn?.submitted) {
+          const cancelled = turn.cancelled || turn.signal.aborted;
+          finish(turn, cancelled ? 'cancelled' : 'error', cancelled ? undefined : codexFailure(error));
         }
         void retire(server);
         report(error);
       },
     });
-    const check = () => { checkTurn(); if (app !== server) throw new Error('Codex app-server unavailable'); };
+    const check = () => { assertTurn(); if (app !== server) throw new Error('Codex app-server unavailable'); };
     await server.start();
     check();
     await syncManagedAuth(server, check);
-    const common = { cwd, model: contract.model, approvalsReviewer: 'user',
+    const common = { cwd, model: requestedModel, approvalsReviewer: 'user',
       ...(codex.dangerouslySkipPermissions && { sandbox: 'danger-full-access', approvalPolicy: 'never' }),
       developerInstructions: contract.systemPrompt };
     const saved = await savedThread();
@@ -496,7 +638,7 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
     }
     check();
     threadId = returned;
-    model = typeof result.model === 'string' && result.model.length > 0 && result.model.length <= 200 ? result.model : contract.model || 'external';
+    model = typeof result.model === 'string' && result.model.length > 0 && result.model.length <= 200 ? result.model : requestedModel || 'external';
     return { server, thread: returned };
   }
 
@@ -511,6 +653,25 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
       const seen = new Set(received.get(command.turnId));
       const deliveries = command.deliveries.filter(d => !seen.has(d.id) && seen.add(d.id));
       if (!deliveries.length) return;
+      const dispatchCommand = command as CodexDispatch;
+      const hasModel = typeof dispatchCommand.model === 'string' && dispatchCommand.model.trim().length > 0;
+      const hasEffort = typeof dispatchCommand.effort === 'string' && dispatchCommand.effort.trim().length > 0;
+      if (hasModel || hasEffort) {
+        const nextSpec = parseModelSpec(hasModel ? dispatchCommand.model : undefined, hasEffort ? dispatchCommand.effort : undefined);
+        const nextModel = nextSpec.model ?? requestedModel;
+        const nextEffort = nextSpec.effort !== undefined
+          ? nextSpec.effort
+          : (nextSpec.model !== undefined ? (nextModel === initialSpec.model ? initialSpec.effort : undefined) : effectiveEffort);
+        if (nextModel !== requestedModel || nextEffort !== effectiveEffort) {
+          requestedModel = nextModel;
+          effectiveEffort = nextEffort;
+          if (requestedModel) model = requestedModel;
+        }
+      }
+      if (active && !(app && threadId && active.nativeId)) {
+        await active.ended;
+        check();
+      }
       if (active && app && threadId && active.nativeId) {
         const turn = active;
         const server = app;

@@ -302,10 +302,11 @@ test('local pairing signs registration and refresh, stays stopped until start, a
 test('hosted environment token, classified auth/rate errors and process failure without prompt replay', timeout, async t => {
   const f = await fixture(t);
   f.env.NIA_MCP_TOKEN_FILE = f.tokenFile;
+  f.env.MOCK_EXIT_ON_CONTINUE = '1';
   const h = await host(t);
   const daemon = f.start('--session', session, '--server', h.url);
   const down = await h.nextStream(0);
-  for (const [turnId, expected] of [['auth', 'auth_invalid'], ['rate', 'quota_exhausted'], ['exit', undefined]]) {
+  for (const [turnId, expected] of [['auth', 'auth_invalid'], ['rate', 'quota_exhausted']]) {
     dispatch(down, turnId, turnId, turnId);
     await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === turnId));
     const problem = h.events.find(e => e.type === 'error' && e.turnId === turnId);
@@ -313,13 +314,21 @@ test('hosted environment token, classified auth/rate errors and process failure 
     assert.ok(!problem.message.includes('fixture-sensitive'));
     assert.ok(h.events.some(e => e.type === 'turn_end' && e.stopReason === 'error' && e.turnId === turnId));
   }
-  dispatch(down, 'exit', 'exit', 'exit');
   assert.equal((await f.log()).filter(e => e.process).length, 1, 'normal Codex errors do not restart the app-server');
+  dispatch(down, 'exit', 'exit', 'exit');
+  await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'exit'));
+  const exitProblem = h.events.find(e => e.type === 'error' && e.turnId === 'exit');
+  assert.equal(exitProblem.errorCode, undefined);
+  assert.ok(h.events.some(e => e.type === 'turn_end' && e.stopReason === 'error' && e.turnId === 'exit'));
+  dispatch(down, 'exit', 'exit', 'exit');
   dispatch(down, 'next', 'new-delivery', 'finish');
   await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'next'));
   const logs = await f.log();
-  assert.equal(logs.filter(e => e.process).length, 2);
-  assert.deepEqual(logs.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['auth', 'rate', 'exit', 'finish']);
+  assert.equal(logs.filter(e => e.process).length, 3);
+  const turnStarts = logs.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text);
+  assert.equal(turnStarts.length, 5);
+  assert.deepEqual([turnStarts[0], turnStarts[1], turnStarts[2], turnStarts[4]], ['auth', 'rate', 'exit', 'finish']);
+  assert.match(turnStarts[3], /^\[System\] Codex restarted/);
   assert.equal(h.events.filter(e => e.type === 'ack' && e.deliveryId === 'exit').length, 1);
   down.write(sse('supersede', { sessionId: session }));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
@@ -451,13 +460,14 @@ async function stopped(pid) {
 test('crash reports failure, terminates descendants and resumes only on the next delivery', timeout, async t => {
   const f = await fixture(t);
   f.env.MOCK_RESUME_USAGE = '1';
+  f.env.MOCK_EXIT_ON_CONTINUE = '1';
   const h = await host(t);
   const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
   const down = await h.nextStream(0);
   dispatch(down, 'crashed', 'initial', 'crash with usage');
   await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'crashed'), 6000);
   const crashed = await f.log();
-  assert.equal(crashed.filter(e => e.method === 'turn/start').length, 1);
+  assert.equal(crashed.filter(e => e.method === 'turn/start').length, 2);
   if (process.platform !== 'win32') await waitFor(() => stopped(crashed.find(e => e.descendant).descendant));
   assert.equal(h.events.filter(e => e.type === 'ack' && e.deliveryId === 'initial').length, 1);
   assert.equal(h.events.find(e => e.type === 'turn_end' && e.turnId === 'crashed').stopReason, 'error');
@@ -466,7 +476,10 @@ test('crash reports failure, terminates descendants and resumes only on the next
   await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'next'));
   const logs = await f.log();
   assert.ok(logs.some(e => e.method === 'thread/resume' && e.params.threadId === `codex-${session}`));
-  assert.deepEqual(logs.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['crash with usage', 'resume usage']);
+  const starts = logs.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text);
+  assert.equal(starts.length, 3);
+  assert.deepEqual([starts[0], starts[2]], ['crash with usage', 'resume usage']);
+  assert.match(starts[1], /^\[System\] Codex restarted/);
   assert.equal(h.events.find(e => e.type === 'turn_end' && e.turnId === 'next').stopReason, 'end_turn');
   assert.equal(h.events.find(e => e.type === 'turn_end' && e.turnId === 'next').inputTokens, 24);
   const bills = h.events.filter(e => e.type === 'usage');

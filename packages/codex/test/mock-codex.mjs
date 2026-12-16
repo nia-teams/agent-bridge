@@ -109,9 +109,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (text === 'auth') { write({ id, error: { code: 401, message: 'Unauthorized: token=fixture-sensitive' } }); continue; }
     if (text === 'model-not-found-rpc') { write({ id, error: { code: -32600, message: 'HTTP 403 Forbidden: modelNotFound', data: { codexErrorInfo: 'modelNotFound' } } }); continue; }
     if (text === 'exit') process.exit(3);
+    if (text.startsWith('[System] Codex restarted') && process.env.MOCK_EXIT_ON_CONTINUE === '1') process.exit(3);
     notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
     reply(id, { turn: { id: turnId, status: 'inProgress', items: [] } });
-    if (text === 'resume usage') {
+    if (text.startsWith('[System] Codex restarted')) complete('completed');
+    else if (text === 'resume usage') {
       reportUsage(historical);
       reportUsage(latest, cumulative);
       reportUsage(latest, cumulative);
