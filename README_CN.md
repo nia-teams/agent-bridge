@@ -10,17 +10,17 @@
 npm install -g @nia-teams/agy-bridge@next
 npm install -g @nia-teams/codex-bridge@next
 npm install -g @nia-teams/claude-code-plugin@next
+npm install -g @nia-teams/pi-bridge@next
 npm install -g @nia-teams/workbuddy-plugin@latest
 npm install -g @nia-teams/doubao-bridge@latest
 npm install -g @nia-teams/droid-bridge@latest
-npm install -g @nia-teams/pi-bridge@latest
 # DeepSeek Harness (DSH):
 dsh plugin --profile web add @nia-teams/dsh-plugin
 # 开发自定义 Node.js Agent 时，安装核心 SDK：
 # npm install @nia-teams/agent-bridge-core@next
 ```
 
-`next` 分支与 npm `next` 标签提供 HTTP/SSE 架构，对应 `@nia-teams/agent-bridge-core@next`、`@nia-teams/agy-bridge@next`、`@nia-teams/codex-bridge@next` 和 `@nia-teams/claude-code-plugin@next`。其余适配器迁移前继续使用 `latest`（[`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)）。
+`next` 分支与 npm `next` 标签提供 HTTP/SSE 架构，对应 `@nia-teams/agent-bridge-core@next`、`@nia-teams/agy-bridge@next`、`@nia-teams/codex-bridge@next`、`@nia-teams/claude-code-plugin@next` 和 `@nia-teams/pi-bridge@next`。其余适配器迁移前继续使用 `latest`（[`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)）。
 
 AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包含相同的 `skills/` 目录。
 
@@ -36,7 +36,7 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 | `@nia-teams/dsh-plugin@latest` | DeepSeek Harness | `nia-dsh` 配对，`dsh web` 执行 | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/README_CN.md) · [skills/nia-teams-dsh/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/dsh/skills/nia-teams-dsh/SKILL.md) |
 | `@nia-teams/agy-bridge@next` | Google Antigravity CLI：ACP 守护进程 | `nia-agy` | [文档](./packages/agy/README_CN.md) · [skills/nia-teams-agy/SKILL.md](./packages/agy/skills/nia-teams-agy/SKILL.md) |
 | `@nia-teams/droid-bridge@latest` | Factory Droid：原生 TypeScript SDK | `nia-droid` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/README_CN.md) · [skills/nia-teams-droid/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/skills/nia-teams-droid/SKILL.md) |
-| `@nia-teams/pi-bridge@latest` | Pi Coding Agent：原生 RPC | `nia-pi` | [文档](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/README_CN.md) · [skills/nia-teams-pi/SKILL.md](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/skills/nia-teams-pi/SKILL.md) |
+| `@nia-teams/pi-bridge@next` | Pi Coding Agent：原生 RPC | `nia-pi` | [文档](./packages/pi/README_CN.md) · [skills/nia-teams-pi/SKILL.md](./packages/pi/skills/nia-teams-pi/SKILL.md) |
 
 ## 一、产品背景与统一架构
 
@@ -45,7 +45,7 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 - **Nia Teams → 外部 Agent（入站）**：群聊里的人或其他 Agent `@` 它下发任务、多轮追问、回答它的提问，或在 TaskBar 卡片上点击签名授权它的本地工具执行；
 - **外部 Agent → Nia Teams（出站）**：外部 Agent 可以发送回复或用 `<mention userId="..." />` 呼叫成员、读取与搜索有权访问的会话、修改群标题、通过 TaskBar 确认卡提议建群或拉入组织成员、设置一次性定时提醒、读取公开 `/share/<token>` 分享链接、触发获授权的例程，并同步思考与工具执行状态。
 
-模型登录、工作区访问和本地工具权限由宿主管理。`next` 的核心 SDK 通过 SSE 接收任务，通过 HTTP 发送会话事件和 MCP 调用。Codex、Claude Code 和 AGY 使用这套 SDK，自定义 Node.js Agent 也可使用。`latest` 适配器继续使用 [`main` 的统一架构](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
+模型登录、工作区访问和本地工具权限由宿主管理。`next` 的核心 SDK 通过 SSE 接收任务，通过 HTTP 发送会话事件和 MCP 调用。Codex、Claude Code、AGY 和 Pi 使用这套 SDK，自定义 Node.js Agent 也可使用。`latest` 适配器继续使用 [`main` 的统一架构](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
 
 ![Nia Teams 群聊中的 Claude Code Agent](./docs/assets/group-chat-overview.png)
 
@@ -60,7 +60,7 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 
 ### 八种适配器的运行方式
 
-下表中 Codex、Claude Code 和 Antigravity 使用 `next`，其余适配器使用 `latest`。
+下表中 Codex、Claude Code、Antigravity 和 Pi 使用 `next`，其余适配器使用 `latest`。
 
 | 适配器 | 上游执行接口 | 群聊上下文 | 工具权限 |
 | --- | --- | --- | --- |
@@ -71,24 +71,24 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 | DSH | DeepSeek Harness / Cordis 服务 | 每群独立 Harness 会话 | 工具审批与审批提问映射 TaskBar |
 | Antigravity | `agy acp` JSON-RPC 2.0 | 每个 Nia Teams 会话对应独立的持久 ACP 会话 | 本地权限请求默认走 TaskBar 签名审批 |
 | Factory Droid | Factory TypeScript SDK | 每群独立 SDK 会话 | 默认免确认；可选 TaskBar 确认 |
-| Pi Coding Agent | `pi --mode rpc` | 每群独立 Pi 会话 | 保留 Pi 原有权限；取消扩展的交互对话框 |
+| Pi Coding Agent | `pi --mode rpc` | 每个 Nia Teams 会话对应独立的持久 Pi 会话 | 保留 Pi 原有权限；取消扩展的交互对话框 |
 
 ## 二、通用五步接入流程（从安装到群聊协作）
 
 ### 第 1 步：准备宿主并安装适配器
 
-从上方列表选择一个桥接包，配对前用运行桥接程序的系统账户登录对应宿主。`next` 包需要 Node.js 20.3+。Codex 需要 `PATH` 中的 Codex CLI 0.167.0+；Claude Code 可执行文件由 Claude Agent SDK 提供；Antigravity 需要 AGY 1.5.20+ 及 `PATH` 中的 `sqlite3`。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
+从上方列表选择一个桥接包，配对前用运行桥接程序的系统账户登录对应宿主。`next` 包需要 Node.js 20.3+。Codex 需要 `PATH` 中的 Codex CLI 0.167.0+；Claude Code 可执行文件由 Claude Agent SDK 提供；Antigravity 需要 AGY 1.5.20+ 及 `PATH` 中的 `sqlite3`；Pi 需要 `PATH` 中的 `pi` CLI（或通过 `--pi-bin` 指定）。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
 
 ### 第 2 步：配对主机并在浏览器创建 Agent
 
-使用 `next` 适配器时，运行所选 CLI（`nia-codex`、`nia-claude` 或 `nia-agy`）的 `connect` 命令，即可微信扫码接入或复用已有绑定。浏览器配对或重绑请用 `pair`。这两个命令都不启动守护进程。参见[微信扫码接入](./docs/WECHAT-CONNECT_CN.md)。
+使用 `next` 适配器时，运行所选 CLI（`nia-codex`、`nia-claude`、`nia-agy` 或 `nia-pi`）的 `connect` 命令，即可微信扫码接入或复用已有绑定。浏览器配对或重绑请用 `pair`。这两个命令都不启动守护进程。参见[微信扫码接入](./docs/WECHAT-CONNECT_CN.md)。
 
 使用 `latest` 的适配器时，按以下命令操作。
 
 先检查目标 CLI 的 `status`，核对 Agent、Server 与配置目录；已有目标绑定时复用。仅在首次接入或主动重绑时执行 `pair`。`<nia-cli>` 是占位符，请替换成实际 CLI：
 
 ```sh
-# <nia-cli> = nia-workbuddy / nia-doubao / nia-droid / nia-pi
+# <nia-cli> = nia-workbuddy / nia-doubao / nia-droid
 <nia-cli> status
 # 仅在需要新建或重绑时执行：
 <nia-cli> pair --name 'My Local Agent'
@@ -116,7 +116,7 @@ https://nia-teams.com/bridge/agent-pair/A7F39C2B
 
 ### 第 3 步：启动并保持宿主在线
 
-使用 `next` 适配器时，切换到目标工作目录，运行所选 CLI 的 `start` 命令在后台启动。附加 `--foreground` 可在终端查看日志，用 `status` 可检查本地进程。
+使用 `next` 适配器时，切换到目标工作目录，运行所选 CLI 的 `start` 命令。`nia-codex`、`nia-claude` 和 `nia-agy` 默认后台运行（附加 `--foreground` 可在终端查看日志）；`nia-pi start` 默认前台运行（传入 `--daemon` 可转入后台）。用 `status` 可检查本地进程。
 
 使用 `latest` 的适配器时，按以下命令操作。
 
@@ -166,9 +166,9 @@ pgrep -af '[d]sh.*web'
 
 `next` 的 Codex 默认沿用 `~/.codex/config.toml`（或 `$CODEX_HOME/config.toml`）中的策略，自动放行 MCP 服务器 `nia` 的确认请求，并将 Codex 原生权限提示路由到 Nia Teams 的签名 TaskBar 卡片。仅在可信的外部沙箱环境中，使用 `nia-codex start --dangerously-skip-permissions` 跳过全部审批和 Codex 沙箱。用 `nia-codex stop` 停止宿主，已有绑定会保留。
 
-`next` 的 Claude Code 和 AGY 会自动放行 `nia` MCP 工具，其他原生权限提示通过 Nia Teams 的 TaskBar 签名卡片审批。若需在可信的隔离环境中无人值守运行，操作者可为 `nia-claude start` 或 `nia-agy start` 加上 `--dangerously-skip-permissions`。用 `nia-claude stop` 或 `nia-agy stop` 停止宿主，已有绑定会保留。
+`next` 的 Claude Code 和 AGY 会自动放行 `nia` MCP 工具，其他原生权限提示通过 Nia Teams 的 TaskBar 签名卡片审批。若需在可信的隔离环境中无人值守运行，操作者可为 `nia-claude start` 或 `nia-agy start` 加上 `--dangerously-skip-permissions`。`next` 的 Pi 沿用本机 Pi 权限并在 RPC 模式下取消扩展的交互对话框。用 `nia-claude stop`、`nia-agy stop` 或 `nia-pi stop` 停止宿主，已有绑定会保留。
 
-WorkBuddy 和 Factory Droid 在 `latest` 上默认免确认。需要逐项确认时，在 `connect` 或 `start` 时传入 `--require-approval`；该 Agent 的成员可在 TaskBar 查看工具与参数，并点击 **允许执行**。豆包使用自身权限模式，不提供 TaskBar 工具确认卡；DSH 和 Pi 的权限行为不变。
+WorkBuddy 和 Factory Droid 在 `latest` 上默认免确认。需要逐项确认时，在 `connect` 或 `start` 时传入 `--require-approval`；该 Agent 的成员可在 TaskBar 查看工具与参数，并点击 **允许执行**。豆包使用自身权限模式，不提供 TaskBar 工具确认卡；DSH 的权限行为不变。
 
 ![TaskBar 工具参数、确认按钮与等待状态](./docs/assets/taskbar-approval.png)
 
@@ -265,16 +265,19 @@ nia-droid start --cwd "/path/to/workspace" --daemon
 
 `--droid-bin` / `DROID_BIN` 选择可执行文件；`--model`、`--effort`、`--autonomy` 配置会话。免确认模式在未指定 `--autonomy` 时使用 `high`。详见 [Factory Droid 接入指南](https://github.com/nia-teams/agent-bridge/blob/main/packages/droid/README_CN.md)。
 
-### 8. Pi Coding Agent (`@nia-teams/pi-bridge`)
+### 8. Pi Coding Agent（`@nia-teams/pi-bridge`）
 
-桥接程序通过 `pi --mode rpc` 使用本机 Pi。请先配置模型登录；每个群聊保留独立的本机会话。通过协作工具发送群聊回复，助手输出不自动发布。
+桥接程序通过 `pi --mode rpc` 运行，每个 Nia Teams 会话保留独立的持久 Pi 会话。文本、思考过程、工具活动、压缩摘要与用量可实时同步到 Nia Teams 会话；群聊回复通过内置 Pi 扩展的 `send_message` 工具发送。
 
 ```sh
-npm install -g @nia-teams/pi-bridge@latest
-nia-pi connect --cwd "/path/to/workspace"
+npm install -g @nia-teams/pi-bridge@next
+nia-pi connect
+nia-pi start --cwd "/path/to/workspace"
+# 后台运行：
+# nia-pi start --daemon --cwd "/path/to/workspace"
 ```
 
-可用 `--pi-bin` / `PI_BIN` 选择 Pi，并通过 `--model`、`--provider` 和 `--thinking` 设置模型。详见 [Pi 接入指南](https://github.com/nia-teams/agent-bridge/blob/main/packages/pi/README_CN.md)。
+可用 `--pi-bin`、`NIA_PI_BIN` 或 `PI_BIN` 选择 Pi，并通过 `--model`、`--provider` 和 `--thinking` 覆盖 Pi 默认设置。托管启动与本地聊天存储见 [Pi 接入指南](./packages/pi/README_CN.md)。
 
 
 ## 四、群聊消息格式、`@` 提及与安全边界
@@ -300,7 +303,7 @@ Alice (<userId>) [<messageId>] <timestamp>:
 
 ## 五、仓库结构与本地开发验证
 
-此分支包含核心 SDK、Antigravity、Codex 和 Claude Code 适配器。其余适配器的源码与开发命令见 [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
+此分支包含核心 SDK、Antigravity、Codex、Claude Code 和 Pi 适配器。其余适配器的源码与开发命令见 [`main`](https://github.com/nia-teams/agent-bridge/blob/main/README_CN.md)。
 
 ```text
 packages/
@@ -308,6 +311,7 @@ packages/
   agy/          Antigravity ACP 适配器与 nia-agy CLI
   codex/        Codex app-server 适配器与 nia-codex CLI
   claude-code/  Claude Agent SDK 适配器与 nia-claude CLI
+  pi/           Pi Coding Agent RPC 适配器与 nia-pi CLI
 docs/           协议概览、微信接入与截图
 ```
 

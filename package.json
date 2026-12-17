@@ -5,11 +5,12 @@
     "packages/core",
     "packages/agy",
     "packages/codex",
-    "packages/claude-code"
+    "packages/claude-code",
+    "packages/pi"
   ],
   "scripts": {
     "build": "npm run build --workspaces",
-    "test": "node --test packages/core/test/*.test.mjs packages/agy/test/*.test.mjs packages/codex/test/*.test.mjs packages/claude-code/test/*.test.mjs"
+    "test": "node --test packages/core/test/*.test.mjs packages/agy/test/*.test.mjs packages/codex/test/*.test.mjs packages/claude-code/test/*.test.mjs packages/pi/test/*.test.mjs"
   },
   "engines": {
     "node": ">=20.3"
