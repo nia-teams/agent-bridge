@@ -6,6 +6,7 @@ import { diagnosticText } from '@nia-teams/agent-bridge-core';
 import { permissionOption } from './approval.mjs';
 import { isCascadeId, parseGenMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
+const MAX_SETTLED_CHILDREN = 256;
 function remember(ids, id) {
   ids.add(id);
   if (ids.size > MAX_RECENT_IDS) ids.delete(ids.values().next().value);
@@ -15,6 +16,8 @@ const toolUpdates = new Set(['tool_call', 'tool_call_update']);
 const updates = new Set(['agent_thought_chunk', 'agent_message_chunk', ...toolUpdates]);
 const newStream = () => ({ thinking: false, calls: new Map() });
 const invoke = /^(?:Run )?invoke_subagent$/i;
+const sendMessageTool = /^(?:Run )?send_message$/i;
+const CHILD_RESUME_ACTIVATION_TIMEOUT_MS = 5_000;
 const clean = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) || undefined : undefined;
 function firstText(max, ...values) {
   for (const value of values) {
@@ -23,7 +26,7 @@ function firstText(max, ...values) {
   }
 }
 const invocationPrompt = entry => firstText(32_000, entry?.prompt, entry?.Prompt, entry?.task, entry?.Task,
-  entry?.description, entry?.Description);
+  entry?.description, entry?.Description, entry?.message, entry?.Message);
 const invocationTitle = entry => firstText(200, entry?.title, entry?.Title, entry?.subagentName, entry?.SubagentName,
   entry?.subagent_name, entry?.agentName, entry?.AgentName, entry?.agent_name, entry?.name, entry?.Name, entry?.role, entry?.Role);
 const nativeToolNames = new Map(Object.entries({
@@ -39,6 +42,23 @@ const nativeToolNames = new Map(Object.entries({
 const nativeToolKinds = new Map([['read', 'read'], ['edit', 'edit'], ['search', 'grep'], ['fetch', 'web_fetch']]);
 const isToolIdentifier = value => typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9_.-]/.test(value);
 const isMcpWrapperName = value => typeof value === 'string' && /^(?:(?:MCP Tool|Run)\s+)?call_mcp_tool$/i.test(value.trim());
+function isExplicitMcpUpdate(update) {
+  if (update.serverName) return true;
+  const names = [update.toolName, update.tool, update.name].map(v => clean(v, 512)).filter(Boolean);
+  if (names.some(v => isMcpWrapperName(v) || Boolean(qualifiedMcpName(v)))) return true;
+  const title = clean(update.title, 512);
+  return Boolean(title && (/^MCP Tool\s/i.test(title) || Boolean(qualifiedMcpName(title))));
+}
+function isNativeSendMessageUpdate(update) {
+  if (isExplicitMcpUpdate(update)) return false;
+  const names = [update.toolName, update.tool, update.name].map(v => clean(v, 512)).filter(Boolean);
+  const title = clean(update.title, 512);
+  return names.some(v => sendMessageTool.test(v)) || (names.length === 0 && Boolean(title && sendMessageTool.test(title)));
+}
+function sendMessageRecipient(input) {
+  const id = firstText(64, input?.Recipient, input?.recipient);
+  return isCascadeId(id) ? id : undefined;
+}
 function parseToolInput(input) {
   if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* opaque ACP argument */ } }
   if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) return { value: input };
@@ -330,7 +350,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   const conversationDir = join(agyHome, 'conversations');
   const cursor = join(stateDir, 'sessions', sessionId);
-  const rpcs = new Map(), children = new Map(), seen = new Set(), deliveries = new Set(), recoveredExitTurns = new Set();
+  const rpcs = new Map(), children = new Map(), settledChildren = new Map(), seen = new Set(), preExisting = new Set(), deliveries = new Set(), recoveredExitTurns = new Set();
+  const pendingSendMessageChecks = new Map();
+  function rememberSettled(id, entry) {
+    settledChildren.delete(id);
+    settledChildren.set(id, entry);
+    if (settledChildren.size > MAX_SETTLED_CHILDREN) settledChildren.delete(settledChildren.keys().next().value);
+  }
   let child, runningToken, mainId, mainTurn, owningTurn, ready, model, watcher, scanTimer, scanWork;
   let discoverAfter = 0, lastStartSeq = 0, lastMainId, rootStream = newStream();
   const invocations = new Map(), permissionTasks = new Map();
@@ -441,6 +467,12 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     // AGY invocation results can return one or more conversation IDs. Prefer
     // explicit identifiers; use the real ACP call ID for a one-to-one link.
     for (const sub of pending) {
+      if (sub.parentToolCallId && invocations.has(sub.parentToolCallId)) {
+        const info = invocations.get(sub.parentToolCallId);
+        if (info.childId === undefined) info.childId = sub.id;
+        attach(sub, info.childId === sub.id ? sub.parentToolCallId : sub.syntheticToolCallId, info);
+        continue;
+      }
       const explicit = [...invocations].filter(([id, info]) => sub.parentToolCallId === id || info.refs.has(sub.id));
       if (explicit.length !== 1) continue;
       const [id, info] = explicit[0];
@@ -452,7 +484,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const specificity = sub => (clean(sub.role, 200) ? 2 : 0) + (clean(sub.typeName, 200) ? 1 : 0);
     const prioritized = unmatched.toSorted((a, b) => specificity(b) - specificity(a));
     for (const sub of prioritized) {
-      if (sub.parentToolCallId) continue;
+      if (sub.parentToolCallId || sub.resumed) continue;
       const prompt = clean(sub.prompt, 32_000);
       if (!prompt) continue;
       const role = clean(sub.role, 200);
@@ -485,7 +517,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     }
     const [only, ...other] = unmatched.filter(sub => !sub.link);
     const remaining = candidates.filter(([, info]) => !info.childId);
-    if (only && other.length === 0 && remaining.length === 1 && !only.parentToolCallId && compatible(only, remaining[0][1])) {
+    if (only && other.length === 0 && remaining.length === 1 && !only.parentToolCallId && !only.resumed && compatible(only, remaining[0][1])) {
       const [id, info] = remaining[0];
       info.childId = only.id;
       attach(only, id, info);
@@ -506,7 +538,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       return ['subagents', 'arguments', 'results', 'result', 'content', 'text'].includes(key.toLowerCase()) ? cascadeRefs(id) : [];
     });
   }
-  function applyUpdate(state, sid, turnId, update, sub) {
+  function applyUpdate(state, sid, turnId, update, sub, checkedRecipient) {
     // Keep huge binary ACP blocks out of HTTP and Mongo.
     if (Buffer.byteLength(JSON.stringify(update)) > 256 * 1024) {
       const { sessionUpdate, toolCallId, name, title, kind, status, content, rawOutput } = update;
@@ -539,19 +571,87 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       return;
     }
     if (typeof toolCallId !== 'string' || !toolCallId) return;
+    if (!sub) {
+      const pendingCheck = pendingSendMessageChecks.get(toolCallId);
+      if (pendingCheck) {
+        pendingCheck.updates.push(update);
+        return;
+      }
+    }
+    const prior = state.calls.get(toolCallId);
+    const parsedRawInput = parseToolInput(rawInput);
+    const unwrappedRawInput = parsedRawInput ? parseToolInput(parsedRawInput.Arguments ?? parsedRawInput.arguments ?? parsedRawInput) : undefined;
+    const explicitMcp = !sub && isExplicitMcpUpdate(update);
+    const isSendMessage = !sub && !invocations.has(toolCallId)
+      && !invoke.test(title ?? '') && !invoke.test(update.name ?? '')
+      && !explicitMcp && !prior?.mcpName && !isMcpWrapperName(prior?.name)
+      && (isNativeSendMessageUpdate(update) || Boolean(prior?.nativeSendMessage));
+    let sendMessageInput, observedRecipient = checkedRecipient;
+    if (isSendMessage) {
+      sendMessageInput = mergeToolInput(prior?.sendMessageInput, unwrappedRawInput);
+      const recipient = sendMessageRecipient(sendMessageInput);
+      if (recipient && children.has(recipient)) {
+        observedRecipient = recipient;
+      } else if (recipient && recipient !== sid && prior?.checkedRecipient !== recipient && !seen.has(recipient)) {
+        const settled = settledChildren.get(recipient);
+        if (settled) {
+          const info = {
+            refs: new Set([recipient]),
+            input: mergeToolInput(settled.role ? { role: settled.role } : undefined, sendMessageInput),
+          };
+          if (terminal(status)) info.status = status;
+          invocations.set(toolCallId, info);
+          resumeSettledChild(recipient, settled, { parentToolCallId: toolCallId, awaitingActivation: true });
+        } else if (checkedRecipient !== recipient) {
+          const checkChild = child;
+          const entry = { updates: [update], promise: undefined };
+          entry.promise = (async () => {
+            let meta;
+            try {
+              meta = sqlite.readTrajectoryMetadata
+                ? await sqlite.readTrajectoryMetadata(db(recipient))
+                : { rootId: await sqlite.readRootConversation(db(recipient)) };
+            } catch { /* unreadable or missing db */ }
+            if (meta?.rootId === sid) {
+              let tailIdx = -1;
+              try {
+                if (typeof sqlite.readUsageTail === 'function') tailIdx = await sqlite.readUsageTail(db(recipient));
+              } catch { /* fallback to -1 */ }
+              if (!settledChildren.has(recipient) && !children.has(recipient)) {
+                rememberSettled(recipient, {
+                  idx: Number.isSafeInteger(tailIdx) && tailIdx >= -1 ? tailIdx : -1,
+                  role: clean(meta.role, 200),
+                  typeName: clean(meta.typeName, 200),
+                  prompt: clean(meta.prompt, 32_000),
+                });
+              }
+              preExisting.delete(recipient);
+            } else if (meta?.rootId && meta.rootId !== sid) {
+              remember(seen, recipient);
+              preExisting.delete(recipient);
+            }
+          })().finally(() => {
+            if (pendingSendMessageChecks.get(toolCallId) !== entry) return;
+            pendingSendMessageChecks.delete(toolCallId);
+            if (closed || !busy || state !== rootStream || child !== checkChild || sid !== mainId || turnId !== owningTurn) return;
+            for (const queued of entry.updates) applyUpdate(state, sid, turnId, queued, sub, recipient);
+          });
+          pendingSendMessageChecks.set(toolCallId, entry);
+          return;
+        }
+      }
+    }
     if (!sub && (invoke.test(title ?? '') || invoke.test(update.name ?? '') || invocations.has(toolCallId))) {
       const info = invocations.get(toolCallId) ?? { refs: new Set() };
-      const input = parseToolInput(rawInput);
-      if (input) {
-        info.input = mergeToolInput(info.input, parseToolInput(input.Arguments ?? input.arguments ?? input));
+      if (parsedRawInput) {
+        info.input = mergeToolInput(info.input, unwrappedRawInput);
         const entries = info.input.subagents ?? info.input.Subagents ?? info.input.SubAgents;
         info.entries = Array.isArray(entries) ? entries : undefined;
       }
-      for (const id of [...cascadeRefs(input), ...cascadeRefs(rawOutput), ...cascadeRefs(content)]) if (id !== sid) info.refs.add(id);
+      for (const id of [...cascadeRefs(parsedRawInput), ...cascadeRefs(rawOutput), ...cascadeRefs(content)]) if (id !== sid) info.refs.add(id);
       if (terminal(status)) info.status = status;
       invocations.set(toolCallId, info);
     }
-    const prior = state.calls.get(toolCallId);
     if (!sub && mainTurn?.id === turnId && (sessionUpdate === 'tool_call' || (sessionUpdate === 'tool_call_update' && !terminal(status) && !prior?.ended))) {
       exitMainDisplayWaiting(mainTurn);
     }
@@ -559,7 +659,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const entry = info?.entries?.[0] ?? info?.input;
     const { name, input, label, mcpName, nativeName } = info
       ? { name: 'subagent', input: entry && { task: invocationPrompt(entry), title: invocationTitle(entry) } }
-      : normalizeToolCall(update, parseToolInput(rawInput), prior);
+      : normalizeToolCall(update, parsedRawInput, prior);
     const output = name === 'subagent' ? '' : rawOutput !== undefined ? printable(rawOutput) : Array.isArray(content)
       ? content.map(item => item?.content?.text ?? item?.text ?? printable(item)).filter(Boolean).join('\n') : printable(content);
     if (!prior) {
@@ -574,6 +674,12 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     }
     const call = prior ?? { output: '' };
     Object.assign(call, { name, mcpName, nativeName });
+    if (explicitMcp) call.nativeSendMessage = false;
+    if (isSendMessage) {
+      call.nativeSendMessage = true;
+      if (sendMessageInput !== undefined) call.sendMessageInput = sendMessageInput;
+      if (observedRecipient) call.checkedRecipient = observedRecipient;
+    }
     if (input !== undefined) call.input = input;
     if (output) call.output = output;
     if (terminal(status) && !call.ended) {
@@ -650,11 +756,12 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   function startChild(token = readLocalAgyToken(agyHome)) {
     runningToken = token;
     const acp = spawnAgy(['acp', ...(dangerouslySkipPermissions ? ['--dangerously-skip-permissions'] : [])]);
-    const running = child = { process: acp, retiring: false, permissions: new Map() };
+    const running = child = { process: acp, retiring: false, permissions: new Map(), subscribedChildren: new Set() };
     function fail() {
       if (child !== running) return;
       child = ready = model = runningToken = undefined;
       resetMainDisplayWaiting();
+      pendingSendMessageChecks.clear();
       abortPermissions(running);
       lastMainId = mainId ?? lastMainId;
       mainId = undefined;
@@ -702,6 +809,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         const turnId = sid === mainId ? mainTurn?.id ?? (lateRootReceipt ? owningTurn : undefined) : childTurn?.turnId;
         if (!turnId || (!updates.has(update?.sessionUpdate) && !(childTurn && update?.sessionUpdate === 'user_message_chunk'))) return;
         if (childTurn && childTurn.status === 'running') {
+          if (updates.has(update.sessionUpdate)) childTurn.awaitingActivation = false;
           childTurn.parentToolCallId ??= clean(update._meta?.parentToolCallId ?? frame.params?._meta?.parentToolCallId, 256);
           if (childTurn.parentToolCallId && !childTurn.link) attachChildren();
           if (!mainTurn) {
@@ -749,12 +857,45 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   function subscribeChild(sub) {
     const running = child;
+    if (!isActiveChild(running)) return;
+    if (running.subscribedChildren.has(sub.id)) {
+      sub.loaded = true;
+      return;
+    }
+    const method = sub.resumed ? 'session/resume' : 'session/load';
     sub.loading = true;
-    void request('session/load', { sessionId: sub.id, ...baseParams() }).then(() => { sub.loaded = true; }, error => {
+    void request(method, { sessionId: sub.id, ...baseParams() }).then(() => {
+      if (child === running) running.subscribedChildren.add(sub.id);
+      sub.loaded = true;
+    }, error => {
       if (isActiveChild(running) && sub.status === 'running' && !failChildAuth(sub, error)) {
-        warning('AGY session/load failed; will retry child subscription');
+        warning(`AGY ${method} failed; will retry child subscription`);
       }
     }).finally(() => { sub.loading = false; });
+  }
+  function resumeSettledChild(sid, settled, { parentToolCallId, awaitingActivation = false } = {}) {
+    if (children.has(sid)) return children.get(sid);
+    settledChildren.delete(sid);
+    const rootId = mainId || lastMainId;
+    const idx = Number.isSafeInteger(settled?.idx) && settled.idx >= -1 ? settled.idx : -1;
+    const prompt = clean(settled?.prompt, 32_000);
+    const role = clean(settled?.role, 200);
+    const typeName = clean(settled?.typeName, 200);
+    const sub = {
+      id: sid, rootId, turnId: owningTurn, groupChatId, idx, resumeBaseIdx: idx,
+      status: 'running', resumed: true, awaitingActivation,
+      stream: newStream(), pending: [], syntheticToolCallId: `agy-child-${randomUUID()}`,
+      ...(parentToolCallId && { parentToolCallId }),
+      ...(prompt && { prompt, promptFromMeta: true }),
+      ...(role && { role }),
+      ...(typeName && { typeName }),
+    };
+    children.set(sid, sub);
+    if (mainTurn && mainTurn.id === owningTurn) mainTurn.progressed = true;
+    if (!mainId || !isActiveChild(child)) sub.detached = true;
+    else subscribeChild(sub);
+    wakeScan();
+    return sub;
   }
   const hasWork = () => busy || children.size > 0;
   function scan() {
@@ -773,7 +914,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       for (const name of names) {
         if (!name.endsWith('.db')) continue;
         const sid = name.slice(0, -3);
-        if (!isCascadeId(sid) || sid === rootId || seen.has(sid) || children.has(sid)) continue;
+        if (!isCascadeId(sid) || sid === rootId || seen.has(sid) || children.has(sid) || settledChildren.has(sid) || preExisting.has(sid)) continue;
         let meta;
         try {
           // A previous turn's children remain on disk after they age out of seen.
@@ -813,11 +954,13 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         mainIdx = current.idx;
       }
       const summariesDb = join(agyHome, 'conversation_summaries.db');
-      const queryIds = [...children.keys()];
+      const settledIds = [...settledChildren.keys()];
+      const queryIds = [...children.keys(), ...settledIds];
       const canQueryMain = Boolean(current && mainTurn === current && mainId);
       if (canQueryMain && !queryIds.includes(mainId)) queryIds.push(mainId);
       const displayEpoch = mainDisplayEpoch;
       let inactive, mainSummary;
+      const reactivated = [];
       if (typeof sqlite.readConversationSummaries === 'function') {
         const skipMissingDb = children.size === 0 && sqlite.readConversationSummaries === readConversationSummaries && !existsSync(summariesDb);
         const summaries = skipMissingDb
@@ -828,12 +971,32 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         for (const [id, summary] of summaries) {
           if (children.has(id)) {
             inactive.set(id, summary.killed === '1' ? 'cancelled' : (summary.status === 'CASCADE_RUN_STATUS_IDLE' && summary.notFullyIdle === '0'));
+          } else if (settledChildren.has(id) && summary.killed !== '1' && (summary.status !== 'CASCADE_RUN_STATUS_IDLE' || summary.notFullyIdle === '1')) {
+            reactivated.push(id);
           }
         }
         mainSummary = canQueryMain ? summaries.get(mainId) : undefined;
       } else {
-        inactive = await sqlite.readConversationStates(summariesDb, [...children.keys()])
+        const states = await sqlite.readConversationStates(summariesDb, [...children.keys(), ...settledIds])
           .catch(() => { warning('AGY conversation states unreadable; retrying'); return new Map(); });
+        inactive = new Map();
+        for (const [id, state] of states) {
+          if (children.has(id)) inactive.set(id, state);
+          else if (settledChildren.has(id) && state === false) reactivated.push(id);
+        }
+      }
+      if (reactivated.length && child === scanningChild && !closed) {
+        for (const id of reactivated) {
+          const settled = settledChildren.get(id);
+          if (settled && !children.has(id)) resumeSettledChild(id, settled, { awaitingActivation: false });
+        }
+        attachChildren();
+        for (const id of reactivated) {
+          const sub = children.get(id);
+          if (!sub) continue;
+          reconcileAbortedChild(sub);
+          if (!busy || sub.turnId !== owningTurn) ensureChildLink(sub);
+        }
       }
       if (mainSummary && child === scanningChild && current && mainTurn === current && !closed) {
         const turnCancelled = turnAbort?.turnId === current.id && turnAbort.status === 'cancelled';
@@ -853,17 +1016,30 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       for (const [id, sub] of children) {
         try { await scanUsage(id, sub, sub.turnId); }
         catch { warning('AGY child gen_metadata read/schema error'); }
+        if (sub.awaitingActivation && sub.resumeBaseIdx !== undefined && sub.idx > sub.resumeBaseIdx) {
+          sub.awaitingActivation = false;
+        }
         const state = inactive.get(id);
+        if (sub.awaitingActivation && state === false) {
+          sub.awaitingActivation = false;
+        }
         const invocation = sub.invocation?.status;
-        // A completed invoke_subagent only dispatched the child; SQLite tracks its lifecycle.
+        // A completed invoke_subagent / send_message only dispatched the child; SQLite tracks its lifecycle.
         const dispatchFailed = invocation === 'failed' || invocation === 'cancelled';
-        const done = sub.detached || dispatchFailed || Boolean(state);
+        if (sub.awaitingActivation && (!sub.invocation || invocation === 'completed' || !mainTurn || sub.turnId !== owningTurn)) {
+          sub.activationDeadline ??= Date.now() + CHILD_RESUME_ACTIVATION_TIMEOUT_MS;
+        }
+        const activationTimedOut = sub.awaitingActivation && sub.activationDeadline !== undefined && Date.now() >= sub.activationDeadline;
+        const idleState = state === true && (!sub.awaitingActivation || activationTimedOut);
+        const done = sub.detached || dispatchFailed || state === 'cancelled' || idleState;
         if (!done) {
           if (mainId && isActiveChild(child) && sub.status === 'running' && !sub.loaded && !sub.loading) subscribeChild(sub);
           continue;
         }
         settleChild(sub, childStatus(sub, state));
-        children.delete(id); remember(seen, id);
+        sub.invocation?.refs.delete(id);
+        children.delete(id);
+        rememberSettled(id, { idx: sub.idx, role: sub.role, typeName: sub.typeName, prompt: sub.prompt });
       }
     })().catch(() => warning('AGY conversation scan failed; retrying')).finally(() => { scanWork = undefined; });
   }
@@ -937,6 +1113,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     resetMainDisplayWaiting();
     closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
     rootStream = newStream();
+    pendingSendMessageChecks.clear();
     idleSeq = emit('idle', { turnId: owningTurn });
     // Keep discovery attribution until a new root turn takes ownership.
     turnSignal = undefined;
@@ -1054,10 +1231,11 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         idx = cascadeId === lastMainId ? mainIdx : await sqlite.readUsageTail(db(cascadeId));
         checkCurrent();
         // History from an old runner/conversation is already accounted for by
-        // that run; do not subscribe/rebill completed pre-existing children.
+        // that run; do not auto-discover completed pre-existing children on disk.
+        // They can still be resumed later via send_message.
         for (const name of readdirSync(conversationDir)) {
           const id = name.slice(0, -3);
-          if (!mainTurn && name.endsWith('.db') && isCascadeId(id)) remember(seen, id);
+          if (!mainTurn && name.endsWith('.db') && isCascadeId(id) && id !== cascadeId) remember(preExisting, id);
         }
       } else {
         cascadeId = (await request('session/new', baseParams(cmd.systemPrompt))).sessionId;
@@ -1112,6 +1290,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     const ownsPrompt = () => !closed && mainTurn === turn && turn.prompts === pending && !pending.size;
     if (!ownsPrompt()) return;
     resetMainDisplayWaiting();
+    while (pendingSendMessageChecks.size) {
+      await Promise.all([...pendingSendMessageChecks.values()].map(item => item.promise));
+      if (!ownsPrompt()) return;
+    }
     await scan();
     if (!ownsPrompt()) return;
     // Force one post-response scan: another scan might have read before ACP's
@@ -1272,6 +1454,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           resetMainDisplayWaiting();
           closeOutput(rootStream, (type, data) => emit(type, { ...data, turnId: owningTurn }));
           rootStream = newStream();
+          pendingSendMessageChecks.clear();
           invocations.clear();
           turnSignal = undefined;
           turnAbort = undefined;
@@ -1303,6 +1486,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         attachChildren();
         for (const sub of children.values()) ensureChildLink(sub);
         rootStream = newStream();
+        pendingSendMessageChecks.clear();
         invocations.clear();
         mainTurn = undefined;
         owningTurn = cmd.turnId;
@@ -1510,6 +1694,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   return { accept, getTurnId, scan, isActive: () => hasWork() || dispatchGeneration.queued > 0 || permissionTasks.size > 0 || Boolean(stoppingChild && turnAbort?.status !== 'cancelled'), async close() {
     abortPermissions();
     closed = true;
+    pendingSendMessageChecks.clear();
     resetMainDisplayWaiting();
     dispatchGeneration.controller.abort();
     recoveringPrompt?.cancel();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -3375,3 +3375,860 @@ for (const nonAuthMessage of [
     }
   });
 }
+
+function pbVarint(n) {
+  const out = [];
+  let v = BigInt(n);
+  do {
+    let byte = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v) byte |= 0x80;
+    out.push(byte);
+  } while (v);
+  return Buffer.from(out);
+}
+const pbFieldBytes = (field, value) => {
+  const buf = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
+  return Buffer.concat([pbVarint((field << 3) | 2), pbVarint(buf.length), buf]);
+};
+const pbFieldInt = (field, value) => Buffer.concat([pbVarint(field << 3), pbVarint(value)]);
+function encodeGenMetadata({ executionId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', requestId, cascadeId, rootCascadeId, model = 'gemini-4-neon', uncachedInput = 100, cachedRead = 0, output = 50, thought = 0 }) {
+  const kv = (k, v) => pbFieldBytes(20, Buffer.concat([pbFieldBytes(1, k), pbFieldBytes(2, v)]));
+  const usage = Buffer.concat([
+    pbFieldInt(2, uncachedInput),
+    pbFieldInt(3, output),
+    pbFieldInt(5, cachedRead),
+    pbFieldInt(9, thought),
+  ]);
+  const chat = Buffer.concat([
+    pbFieldBytes(4, usage),
+    pbFieldBytes(19, model),
+    kv('cascade_id', cascadeId),
+    kv('root_cascade_id', rootCascadeId),
+    kv('request_id', requestId),
+  ]);
+  return Buffer.concat([pbFieldBytes(1, chat), pbFieldBytes(4, executionId)]);
+}
+
+test('resumes settled subagent via native send_message with split frames, incremental usage only, and no duplicate session/load', async () => {
+  const sessionId = 'a'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-send-message-resume-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'req-r1', cascadeId: sub, rootCascadeId: root, uncachedInput: 100, output: 40 }) },
+  ];
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db`
+        ? { rootId: root, role: 'Code Reviewer', typeName: 'research', prompt: 'Review round 1' }
+        : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    // Round 1: invoke_subagent
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', name: 'invoke_subagent', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Role: 'Code Reviewer', Prompt: 'Review round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Round 1 done' } });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    const r1Events = events.filter(e => e.data.subagentToolCallId === 'invoke-1');
+    assert.deepEqual(r1Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['req-r1']);
+    assert.equal(r1Events.findLast(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    // Round 2: native send_message arrives split across tool_call + tool_call_update
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-2', title: 'Run send_message', status: 'pending' });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-2', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Fix edge cases' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-2', status: 'completed' });
+
+    const smStarts = events.filter(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-2');
+    assert.deepEqual(smStarts.at(-1).data, {
+      turnId: 'turn1', toolCallId: 'sm-2', name: 'subagent',
+      input: { task: 'Fix edge cases', title: 'Code Reviewer' },
+    });
+    // Same ACP process: already subscribed, must NOT call session/load again or session/resume.
+    assert.equal(methods.filter(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub).length, 1);
+    assert.equal(methods.filter(rpc => rpc.method === 'session/resume' && rpc.params.sessionId === sub).length, 0);
+
+    // Round 2 activity & incremental usage only
+    usageRows.push({ idx: 1, data: encodeGenMetadata({ requestId: 'req-r2', cascadeId: sub, rootCascadeId: root, uncachedInput: 220, output: 90 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' });
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Round 2 done' } });
+    await runner.scan();
+
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    const r2Events = events.filter(e => e.data.subagentToolCallId === 'sm-2');
+    assert.equal(r2Events.find(e => e.type === 'turn_start')?.data.meta.task, 'Fix edge cases');
+    assert.equal(r2Events.find(e => e.type === 'turn_start')?.data.meta.title, 'Code Reviewer');
+    assert.deepEqual(r2Events.filter(e => e.type === 'text_delta').map(e => e.data.delta), ['Round 2 done']);
+    assert.deepEqual(r2Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['req-r2']);
+    assert.equal(r2Events.findLast(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('protects resumed subagent from premature settle while conversation_summaries.db is still IDLE', async () => {
+  const sessionId = 'b'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-send-message-race-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // Issue send_message while conversation_summaries.db is STILL reporting stale IDLE.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-race', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Task 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-race', status: 'completed' });
+
+    // Multiple scans during the IDLE race window must NOT settle sm-race prematurely.
+    await runner.scan();
+    await runner.scan();
+    assert.ok(events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-race'));
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-race'));
+
+    // Now AGY transitions the child to RUNNING, then later back to IDLE.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-race'));
+
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-race')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cold-resumes disk subagent via send_message after bridge restart using readUsageTail and session/resume', async () => {
+  const sessionId = 'c'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cold-resume-subagent-'));
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  writeFileSync(join(dir, 'sessions', sessionId), root);
+  writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+
+  const events = [], methods = [], tailReads = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'old-0', cascadeId: sub, rootCascadeId: root, uncachedInput: 50, output: 10 }) },
+    { idx: 1, data: encodeGenMetadata({ requestId: 'old-1', cascadeId: sub, rootCascadeId: root, uncachedInput: 60, output: 20 }) },
+    { idx: 2, data: encodeGenMetadata({ requestId: 'new-2', cascadeId: sub, rootCascadeId: root, uncachedInput: 300, output: 120 }) },
+  ];
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async path => {
+        tailReads.push(basename(path));
+        return basename(path) === `${sub}.db` ? 1 : -1;
+      },
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db`
+        ? { rootId: root, role: 'DB Debugger', typeName: 'research', prompt: 'Initial check' }
+        : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn2', deliveries: [{ id: 'd2', text: 'Follow up' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking' } });
+    await admitted;
+
+    // Pre-existing sub.db must NOT be auto-discovered before send_message.
+    await runner.scan();
+    assert.equal(methods.filter(rpc => rpc.params?.sessionId === sub).length, 0);
+
+    // send_message with lowercase keys wakes the historical subagent.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-cold', title: 'send_message', status: 'in_progress', rawInput: { recipient: sub, message: 'Check lock wait' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-cold', status: 'completed' });
+
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/resume' && rpc.params.sessionId === sub));
+    assert.equal(methods.filter(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub).length, 0);
+    assert.ok(tailReads.includes(`${sub}.db`));
+    assert.deepEqual(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-cold')?.data, {
+      turnId: 'turn2', toolCallId: 'sm-cold', name: 'subagent',
+      input: { task: 'Check lock wait', title: 'DB Debugger' },
+    });
+
+    // Live round-2 output clears awaitingActivation and bills only idx 2.
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Lock found' } });
+    await runner.scan();
+
+    const subEvents = events.filter(e => e.data.subagentToolCallId === 'sm-cold');
+    assert.deepEqual(subEvents.filter(e => e.type === 'text_delta').map(e => e.data.delta), ['Lock found']);
+    assert.deepEqual(subEvents.filter(e => e.type === 'usage').map(e => e.data.requestId), ['new-2']);
+    assert.equal(subEvents.findLast(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('keeps send_message as a normal tool call when steering an already-running subagent', async () => {
+  const sessionId = 'd'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-send-message-steer-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Runner', prompt: 'Long task' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Runner', Prompt: 'Long task' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Steer the running child: must stay a normal send_message tool call.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-steer', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Also check logs' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-steer', status: 'completed', rawOutput: 'Delivered' });
+
+    const steerStart = events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-steer');
+    assert.equal(steerStart?.data.name, 'send_message');
+    assert.ok(!events.some(e => e.data.subagentToolCallId === 'sm-steer'));
+    assert.equal(methods.filter(rpc => rpc.method === 'session/load').length, 1);
+
+    // Original running subagent continues streaming and settles normally.
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checked logs too' } });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.deepEqual(events.filter(e => e.type === 'text_delta' && e.data.subagentToolCallId === 'invoke-1').map(e => e.data.delta), ['Checked logs too']);
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not misclassify mcp_nia_send_message or non-child Recipients as subagent', async () => {
+  const sessionId = 'e'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const foreignRoot = '99999999-9999-4999-8999-999999999999';
+  const foreignSub = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-send-message-nonchild-'));
+  const events = [], methods = [];
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${foreignSub}.db` ? { rootId: foreignRoot, role: 'Other' } : undefined,
+      readConversationSummaries: async () => new Map(),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+
+    // 1. GroupChat MCP send_message
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'mcp-sm', name: 'mcp_nia_send_message', title: 'MCP Tool send_message', status: 'in_progress', rawInput: { content: 'Hello group', Recipient: foreignSub } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'mcp-sm', status: 'completed', rawOutput: 'ok' });
+    await admitted;
+
+    // 2. Native send_message with non-UUID Recipient
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'bad-id', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: 'not-a-uuid', Message: 'Hi' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'bad-id', status: 'completed', rawOutput: 'err' });
+
+    // 3. Native send_message with foreign rootId Recipient
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'foreign-id', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: foreignSub, Message: 'Hi foreign' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'foreign-id', status: 'completed', rawOutput: 'sent' });
+
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'foreign-id'));
+
+    for (const id of ['mcp-sm', 'bad-id', 'foreign-id']) {
+      const start = events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === id);
+      assert.equal(start?.data.name, 'send_message');
+      assert.ok(!events.some(e => e.data.subagentToolCallId === id));
+    }
+    assert.equal(methods.filter(rpc => rpc.method === 'session/load' || rpc.method === 'session/resume').length, 0);
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('re-attaches a settled subagent via conversation_summaries.db reactivation fallback with synthetic link', async () => {
+  const sessionId = 'f'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-summary-reactivate-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'fb-r1', cascadeId: sub, rootCascadeId: root, uncachedInput: 80, output: 20 }) },
+  ];
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Monitor', prompt: 'Watch logs' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Monitor', Prompt: 'Watch logs' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // Without any send_message frame, conversation_summaries.db flips back to active.
+    usageRows.push({ idx: 1, data: encodeGenMetadata({ requestId: 'fb-r2', cascadeId: sub, rootCascadeId: root, uncachedInput: 90, output: 30 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' });
+    await runner.scan();
+    assert.equal(methods.filter(rpc => rpc.method === 'session/load').length, 1);
+
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reactivated output' } });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    const syntheticTurnStart = events.find(e => e.type === 'turn_start' && e.data.subagentToolCallId?.startsWith('agy-child-'));
+    assert.ok(syntheticTurnStart, 'expected synthetic link for reactivated subagent');
+    const synId = syntheticTurnStart.data.subagentToolCallId;
+    const synEvents = events.filter(e => e.data.subagentToolCallId === synId);
+    assert.deepEqual(synEvents.filter(e => e.type === 'text_delta').map(e => e.data.delta), ['Reactivated output']);
+    assert.deepEqual(synEvents.filter(e => e.type === 'usage').map(e => e.data.requestId), ['fb-r2']);
+    assert.equal(synEvents.findLast(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not clear awaitingActivation on user_message_chunk during IDLE race window', async () => {
+  const sessionId = '1'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-race-user-chunk-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-uc', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Task 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-uc', status: 'completed' });
+
+    // A user_message_chunk echo arriving while summaries DB is still IDLE must NOT clear awaitingActivation.
+    update(sub, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Task 2' } });
+    await runner.scan();
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-uc'));
+
+    // Once real model output arrives, subsequent IDLE settles normally.
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done 2' } });
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-uc')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settles unactivated resumed subagent after timeout even when send_message never reports completed', async () => {
+  const sessionId = '2'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-race-timeout-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  let clockOffset = 0;
+  const realNow = Date.now;
+  Date.now = () => realNow() + clockOffset;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    // send_message stays in_progress (never receives status: 'completed'), then root prompt finishes.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-no-end', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Stuck wake' } });
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+
+    // Main turn ended -> first scan arms activationDeadline, still within window so not settled yet.
+    await runner.scan();
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-no-end'));
+
+    // Advance past activation timeout -> settles cleanly instead of hanging forever.
+    clockOffset += 6_000;
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-no-end')?.data.stopReason, 'end_turn');
+  } finally {
+    Date.now = realNow;
+    await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checks missing-db split send_message Recipient in SQLite only once', async () => {
+  const sessionId = '3'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const missingSub = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-missing-db-sm-'));
+  const events = [], methods = [];
+  let metaReads = 0;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async () => { metaReads++; throw new Error('ENOENT'); },
+      readConversationSummaries: async () => new Map(),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } });
+    await admitted;
+
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-miss', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: missingSub } });
+    await waitFor(() => events.some(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-miss'));
+
+    // Subsequent split updates on the same toolCallId must NOT re-query SQLite.
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-miss', status: 'in_progress', rawInput: { Message: 'hello' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-miss', status: 'completed', rawOutput: 'not found' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-miss'));
+
+    assert.equal(metaReads, 1);
+    assert.equal(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-miss')?.data.name, 'send_message');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('finish waits for in-flight pendingSendMessageChecks before emitting root turn_end', async () => {
+  const sessionId = '4'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-finish-pending-sm-'));
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  writeFileSync(join(dir, 'sessions', sessionId), root);
+  writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+
+  const events = [], methods = [];
+  let releaseMeta;
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => {
+        if (basename(path) !== `${sub}.db`) return undefined;
+        await new Promise(resolve => { releaseMeta = resolve; });
+        return { rootId: root, role: 'Async Worker', prompt: 'Init' };
+      },
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn2', deliveries: [{ id: 'd2', text: 'Resume child' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waking child' } });
+    await admitted;
+
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-slow', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Continue' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-slow', status: 'completed' });
+    await waitFor(() => Boolean(releaseMeta));
+
+    // Root prompt ends while readTrajectoryMetadata is still in-flight.
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await sleep(30);
+    assert.ok(!events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+
+    // Release metadata check -> subagent tool_call_start and child turn_start must appear before root turn_end.
+    releaseMeta();
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+
+    const toolStartIdx = events.findIndex(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-slow' && e.data.name === 'subagent');
+    const childStartIdx = events.findIndex(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-slow');
+    const rootEndIdx = events.findIndex(e => e.type === 'turn_end' && !e.data.subagentToolCallId);
+    assert.ok(toolStartIdx >= 0 && childStartIdx >= 0 && rootEndIdx > childStartIdx);
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not promote a steer send_message into a phantom subagent if the child settles before completed arrives', async () => {
+  const sessionId = '5'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-steer-settle-race-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Runner', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Runner', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // 1. Steer send_message starts while subagent is still running.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-steer-race', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Hurry up' } });
+
+    // 2. Before send_message completes, the subagent finishes and moves into settledChildren.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // 3. The steer send_message completed frame arrives: must stay a normal send_message, NOT spawn a phantom subagent.
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-steer-race', status: 'completed', rawOutput: 'ok' });
+    await runner.scan();
+
+    const steerStarts = events.filter(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-steer-race');
+    assert.deepEqual(steerStarts.map(e => e.data.name), ['send_message']);
+    assert.ok(!events.some(e => e.data.subagentToolCallId === 'sm-steer-race'));
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not misbind a summary-reactivated subagent to an unrelated invoke_subagent in the same turn', async () => {
+  const sessionId = '6'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-reactivate-no-misbind-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Monitor', prompt: 'Watch logs' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Monitor', Prompt: 'Watch logs' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    // New unrelated invoke_subagent is pending in the same turn (no child .db yet).
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-new', title: 'Run invoke_subagent', rawInput: { Role: 'Monitor', Prompt: 'Watch logs' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-new', status: 'completed' });
+
+    // Old settled sub reactivates via conversation_summaries.db -> must NOT steal invoke-new.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(!events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-new'));
+
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.ok(!events.some(e => e.data.subagentToolCallId === 'invoke-new'));
+    assert.ok(events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
