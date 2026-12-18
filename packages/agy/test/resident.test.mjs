@@ -1503,9 +1503,17 @@ test('isModelNotFoundError detects unknown model key errors across all ACP error
   assert.equal(isModelNotFoundError(undefined, { stopReason: 'error', error: detail }), true);
   assert.equal(isModelNotFoundError(new Error('Internal error'), undefined, new Error(`⚠️ agent executor error: ${detail}`)), true);
 
+  assert.equal(isModelNotFoundError(new Error('Unknown model ID: gemini-4-neon-medium')), true);
+  assert.equal(isModelNotFoundError(new Error('Invalid params: unknown model id: gemini-4-neon-medium')), true);
+  assert.equal(isModelNotFoundError(Object.assign(new Error('Invalid params'), { data: { details: 'Unknown model ID: gemini-4-neon-medium' } })), true);
+  assert.equal(isModelNotFoundError(undefined, { stopReason: 'error', error: { message: 'Unknown model ID: gemini-4-neon-medium' } }), true);
+  assert.equal(isModelNotFoundError(new Error('Internal error'), undefined, new Error('⚠️ agent executor error: Unknown model ID: gemini-4-neon-medium')), true);
+
   assert.equal(isModelNotFoundError(new Error('Model unavailable')), false);
   assert.equal(isModelNotFoundError(new Error('Internal error')), false);
   assert.equal(isModelNotFoundError(new Error('HTTP 429')), false);
+  assert.equal(isModelNotFoundError(new Error('Unknown model ID:   ')), false);
+  assert.equal(isModelNotFoundError(new Error('Unknown model ID:\nnext line')), false);
   assert.equal(isModelNotFoundError(new Error('unknown model key foo\nbar: model not found')), false);
 });
 
@@ -1700,6 +1708,7 @@ for (const scenario of [
       const turn1Errors = events.filter(e => e.type === 'error' && e.data.turnId === 'turn-1');
       assert.equal(turn1Errors.length, 1);
       assert.match(turn1Errors[0].data.message, /^AGY prompt failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i);
+      assert.equal(turn1Errors[0].data.errorCode, 'auth_invalid');
       assert.deepEqual(turn1Errors[0].data.deliveryIds, scenario.kind === 'after-progress' ? undefined : ['d1']);
       assert.ok(warnings.some(msg => msg === turn1Errors[0].data.message));
 
@@ -1814,7 +1823,7 @@ test('stops poisoned ACP child when session/set_model fails with model-not-found
       'AGY session setup failed: Internal error: unknown model key MODEL_PLACEHOLDER_TEST: model not found (api-key=[redacted])',
     );
     assert.deepEqual(turn1Events[0].data.deliveryIds, ['d1']);
-    assert.equal(turn1Events[0].data.errorCode, undefined);
+    assert.equal(turn1Events[0].data.errorCode, 'auth_invalid');
     assert.equal(turn1Events[1].data.stopReason, 'error');
     assert.equal(runner.isActive(), false);
 
@@ -2014,7 +2023,7 @@ test('settles same-turnId follow-up hitting session/set_model model-not-found du
       'AGY session setup failed: Internal error: unknown model key MODEL_PLACEHOLDER_TEST: model not found (Bearer [redacted])',
     );
     assert.deepEqual(followUpEvents[0].data.deliveryIds, ['d2']);
-    assert.equal(followUpEvents[0].data.errorCode, undefined);
+    assert.equal(followUpEvents[0].data.errorCode, 'auth_invalid');
     assert.equal(followUpEvents[1].data.stopReason, 'error');
     assert.ok(warnings.includes(followUpEvents[0].data.message));
 
@@ -2268,7 +2277,7 @@ test('preserves higher-priority promptWarning across separate session/update chu
       firstWarning: '⚠️ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_TEST: model not found',
       trailingWarning: '⚠️ request failed: generic trailing wrapper error',
       expectedPattern: /^AGY prompt failed: .*MODEL_PLACEHOLDER_TEST.*model not found/i,
-      expectedCode: undefined,
+      expectedCode: 'auth_invalid',
       expectKill: true,
     },
     {
@@ -3156,3 +3165,213 @@ test('ignores stale readConversationSummaries snapshot when ACP wake frame arriv
     await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.turnId === 'turn1'));
   } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('stops ACP child and settles Unknown model ID from session/set_model as auth_invalid without throwing', { timeout: 8_000 }, async () => {
+  const sessionId = '9'.repeat(24), cascadeId = '99999999-9999-4999-8999-999999999999';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-unknown-model-id-'));
+  const events = [], warnings = [], processes = [], calls = [];
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  let seq = 0;
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
+    uplink: { emit: (type, data) => { events.push({ type, data }); return ++seq; } },
+    sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+        kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp });
+        if (rpc.method === 'session/set_model') {
+          send(acp, {
+            id: rpc.id,
+            error: {
+              code: -32602,
+              message: 'Invalid params',
+              data: { details: 'Unknown model ID: gemini-4-neon-medium' },
+            },
+          });
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+        }
+      });
+      return acp;
+    },
+    logger: { warn: msg => warnings.push(msg), info() {} },
+  });
+  try {
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-sandbox/gemini-4-neon-medium',
+      deliveries: [{ id: 'd1', text: 'hello' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(processes[0].killed, 1);
+    assert.equal(calls.filter(rpc => rpc.method === 'session/prompt').length, 0);
+    assert.equal(runner.isActive(), false);
+    const turn1Events = events.filter(e => e.data.turnId === 'turn-1');
+    assert.deepEqual(turn1Events.map(e => e.type), ['error', 'turn_end', 'idle']);
+    assert.equal(turn1Events[0].data.errorCode, 'auth_invalid');
+    assert.deepEqual(turn1Events[0].data.deliveryIds, ['d1']);
+    assert.match(turn1Events[0].data.message, /Unknown model ID: gemini-4-neon-medium/);
+    assert.equal(turn1Events[1].data.stopReason, 'error');
+
+    // Replaying the same deliveryId must be ignored without respawning.
+    await runner.accept({
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-sandbox/gemini-4-neon-medium',
+      deliveries: [{ id: 'd1', text: 'hello' }],
+    });
+    assert.equal(processes.length, 1);
+    assert.equal(events.filter(e => e.data.turnId === 'turn-1').length, 3);
+  } finally {
+    for (const acp of processes) acp.emit('exit', 0);
+    await runner.close();
+    for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const authCase of [
+  {
+    name: '403 PERMISSION_DENIED license error during setup',
+    phase: 'setup',
+    rpcError: { code: -32603, message: '403 PERMISSION_DENIED (#3501): You do not have a valid license of this product' },
+  },
+  {
+    name: 'RESTRICTED_AGE during setup',
+    phase: 'setup',
+    rpcError: { code: -32603, message: 'Internal error', data: { details: 'RESTRICTED_AGE: account blocked by age verification' } },
+  },
+  {
+    name: 'HTTP 403 status field during prompt',
+    phase: 'prompt',
+    rpcError: { code: -32603, message: 'Internal error', data: { status: 403, message: 'Forbidden' } },
+  },
+  {
+    name: 'PERMISSION_DENIED status field during prompt',
+    phase: 'prompt',
+    rpcError: { code: -32603, message: 'Internal error', data: { status: 'PERMISSION_DENIED', details: 'You do not have a valid license of this product' } },
+  },
+  {
+    name: '403 PERMISSION_DENIED during prompt',
+    phase: 'prompt',
+    rpcError: { code: -32603, message: 'Internal error', data: { details: '403 PERMISSION_DENIED (#3501): You do not have a valid license of this product' } },
+  },
+  {
+    name: 'RESTRICTED_AGE during prompt',
+    phase: 'prompt',
+    rpcError: { code: -32603, message: 'RESTRICTED_AGE' },
+  },
+]) {
+  test(`classifies ${authCase.name} as auth_invalid without replay`, { timeout: 8_000 }, async () => {
+    const sessionId = '8'.repeat(24), cascadeId = '88888888-8888-4888-8888-888888888888';
+    const dir = mkdtempSync(join(tmpdir(), 'agy-403-auth-invalid-'));
+    const events = [], processes = [], prompts = [];
+    const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const runner = createResidentRunner({
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
+      uplink: { emit: (type, data) => events.push({ type, data }) },
+      sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+      spawnAgy() {
+        const acp = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+          kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+        });
+        processes.push(acp);
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          if (rpc.method === 'session/set_model' && authCase.phase === 'setup') {
+            send(acp, { id: rpc.id, error: authCase.rpcError });
+            return;
+          }
+          if (rpc.method === 'session/prompt') {
+            prompts.push({ rpc, acp });
+            send(acp, { id: rpc.id, error: authCase.rpcError });
+            return;
+          }
+          if (rpc.id !== undefined) {
+            send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+          }
+        });
+        return acp;
+      },
+      logger: { warn() {}, info() {} },
+    });
+    try {
+      await runner.accept({
+        type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-model',
+        deliveries: [{ id: 'd1', text: 'hello' }],
+      });
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+      const turn1Events = events.filter(e => e.data.turnId === 'turn-1');
+      assert.deepEqual(turn1Events.map(e => e.type), ['error', 'turn_end', 'idle']);
+      assert.equal(turn1Events[0].data.errorCode, 'auth_invalid');
+      assert.deepEqual(turn1Events[0].data.deliveryIds, ['d1']);
+      assert.equal(turn1Events[1].data.stopReason, 'error');
+    } finally {
+      for (const acp of processes) acp.emit('exit', 0);
+      await runner.close();
+      for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const nonAuthMessage of [
+  "EACCES: permission denied, open '/tmp/x'",
+  'Permission denied (publickey)',
+  'Response returned 403 bytes with code 4030',
+]) {
+  test(`does not misclassify non-auth error as auth_invalid: ${nonAuthMessage}`, { timeout: 8_000 }, async () => {
+    const sessionId = '7'.repeat(24), cascadeId = '77777777-7777-4777-8777-777777777777';
+    const dir = mkdtempSync(join(tmpdir(), 'agy-non-auth-error-'));
+    const events = [], processes = [];
+    const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const runner = createResidentRunner({
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 10,
+      uplink: { emit: (type, data) => events.push({ type, data }) },
+      sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
+      spawnAgy() {
+        const acp = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), killed: 0,
+          kill() { this.killed++; queueMicrotask(() => this.emit('exit', 0, 'SIGTERM')); },
+        });
+        processes.push(acp);
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          if (rpc.method === 'session/prompt') {
+            send(acp, { id: rpc.id, error: { code: -32603, message: nonAuthMessage } });
+            return;
+          }
+          if (rpc.id !== undefined) {
+            send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: cascadeId } : {} });
+          }
+        });
+        return acp;
+      },
+      logger: { warn() {}, info() {} },
+    });
+    try {
+      await assert.rejects(
+        runner.accept({
+          type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-model',
+          deliveries: [{ id: 'd1', text: 'hello' }],
+        }),
+        /./,
+      );
+      await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn-1'));
+      const err = events.find(e => e.type === 'error' && e.data.turnId === 'turn-1');
+      assert.ok(err);
+      assert.equal(err.data.errorCode, undefined);
+    } finally {
+      for (const acp of processes) acp.emit('exit', 0);
+      await runner.close();
+      for (const acp of processes) { acp.stdin.end(); acp.stdout.end(); }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

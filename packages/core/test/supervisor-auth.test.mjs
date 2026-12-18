@@ -249,3 +249,147 @@ test('non-auth stream error (503) continues backoff retry without refreshing and
   assert.equal(errors.length, 2);
   assert.ok(errors.every(message => /HTTP 503/.test(message)));
 });
+
+test('exponentially backs off when replayed dispatch frames fail and resets backoff after a frame succeeds', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'tok-0\n');
+  const connectTimes = [];
+  const errors = [];
+  let dispatchCalls = 0;
+  let successStream;
+  let successEndedAt = 0;
+
+  const baseUrl = await server(t, (_req, res, url) => {
+    if (url.pathname === '/api/bridge/contract') return json(res, { tools: [], systemPrompt: '', eventSeq: 0 });
+    if (url.pathname === '/api/bridge/events') return json(res, { ok: true, ackSeq: 1 });
+    assert.equal(url.pathname, '/api/bridge/stream');
+    connectTimes.push(Date.now());
+    const attempt = connectTimes.length;
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+    if (attempt <= 4) {
+      if (attempt === 4) successStream = res;
+      res.write(sse('dispatch', {
+        sessionId: session, eventSeq: 0, turnId: 'turn-1', deliveries: [{ id: 'd1', text: 'hello' }],
+      }));
+      return;
+    }
+    res.end(sse('supersede'));
+  });
+
+  const supervisor = new BridgeSupervisor({
+    baseUrl,
+    tokenFile,
+    reconnectMs: 40,
+    onError: error => errors.push(error.message),
+    createAdapter: () => ({
+      async dispatch() {
+        dispatchCalls++;
+        if (dispatchCalls <= 3) throw new Error(`transient failure #${dispatchCalls}`);
+        // 4th attempt succeeds; end the stream after settlement (onSettled) to verify delay was reset.
+        setImmediate(() => {
+          successEndedAt = Date.now();
+          successStream?.end();
+        });
+      },
+      cancel() {},
+      isActive: () => false,
+      close() {},
+    }),
+  });
+
+  await supervisor.start();
+  assert.equal(connectTimes.length, 5);
+  assert.equal(dispatchCalls, 4);
+  assert.equal(errors.length, 3);
+
+  const gap1 = connectTimes[1] - connectTimes[0]; // ~40ms
+  const gap2 = connectTimes[2] - connectTimes[1]; // ~80ms
+  const gap3 = connectTimes[3] - connectTimes[2]; // ~160ms
+  const gapAfterSuccess = connectTimes[4] - successEndedAt; // reset to ~40ms (would be ~320ms without reset)
+
+  assert.ok(gap1 >= 30, `expected first backoff >= 30ms, got ${gap1}ms`);
+  assert.ok(gap2 >= 65, `expected second backoff >= 65ms, got ${gap2}ms`);
+  assert.ok(gap3 >= 130, `expected third backoff >= 130ms, got ${gap3}ms`);
+  assert.ok(gap3 > gap1 * 2, `expected exponential growth: gap1=${gap1}ms, gap2=${gap2}ms, gap3=${gap3}ms`);
+  assert.ok(gapAfterSuccess < 140, `expected backoff reset after success (< 140ms), got ${gapAfterSuccess}ms`);
+});
+
+for (const kind of ['cancel', 'card_action']) {
+  test(`resets reconnect backoff after ${kind} frame succeeds`, async t => {
+    const tokenFile = join(await temp(t), 'token');
+    await writeFile(tokenFile, 'tok-0\n');
+    const connectTimes = [];
+    let ackCount = 0;
+    let resetStream;
+    let resetEndedAt = 0;
+    let dispatchCalls = 0;
+
+    const baseUrl = await server(t, (req, res, url) => {
+      if (url.pathname === '/api/bridge/contract') return json(res, { tools: [], systemPrompt: '', eventSeq: 0 });
+      if (url.pathname === '/api/bridge/events') {
+        let body = '';
+        req.on('data', chunk => { body += chunk; });
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          const seq = parsed.events?.at(-1)?.seq ?? ++ackCount;
+          ackCount = Math.max(ackCount, seq);
+          json(res, { ok: true, ackSeq: ackCount });
+        });
+        return;
+      }
+      assert.equal(url.pathname, '/api/bridge/stream');
+      connectTimes.push(Date.now());
+      const attempt = connectTimes.length;
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+      if (attempt <= 2) {
+        res.write(sse('dispatch', {
+          sessionId: session, eventSeq: 0, turnId: 'turn-1', deliveries: [{ id: 'd1', text: 'hello' }],
+        }));
+        return;
+      }
+      if (attempt === 3) {
+        resetStream = res;
+        if (kind === 'cancel') {
+          res.write(sse('cancel', { sessionId: session, eventSeq: 0, deliveryId: 'cancel-1' }));
+        } else {
+          res.write(sse('card_action', {
+            sessionId: session, eventSeq: 0, deliveryId: 'card-1', cardId: 'c1', decision: 'approved',
+          }));
+        }
+        return;
+      }
+      res.end(sse('supersede'));
+    });
+
+    const supervisor = new BridgeSupervisor({
+      baseUrl,
+      tokenFile,
+      reconnectMs: 40,
+      onError: () => {},
+      createAdapter: () => ({
+        async dispatch() {
+          dispatchCalls++;
+          throw new Error('fail dispatch to grow backoff');
+        },
+        cancel() {},
+        cardAction() {},
+        isActive: () => false,
+        close() {},
+      }),
+    });
+
+    const running = supervisor.start();
+    await waitFor(() => ackCount >= 1 && resetStream);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    resetEndedAt = Date.now();
+    resetStream.end();
+
+    await running;
+    assert.equal(dispatchCalls, 2);
+    assert.equal(connectTimes.length, 4);
+    const gapBeforeReset = connectTimes[2] - connectTimes[1]; // ~80ms (next delay would be ~160ms without reset)
+    const gapAfterReset = connectTimes[3] - resetEndedAt; // reset to ~40ms
+    assert.ok(gapBeforeReset >= 65, `expected backoff to have grown before ${kind} (>= 65ms), got ${gapBeforeReset}ms`);
+    assert.ok(gapAfterReset < 120, `expected backoff reset after ${kind} (< 120ms), got ${gapAfterReset}ms`);
+  });
+}

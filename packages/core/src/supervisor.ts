@@ -138,12 +138,16 @@ export class BridgeSupervisor {
       for (const [id, worker] of this.workers) if (worker.failed || worker.idleFor(now) >= idleMs) this.retire(id, worker);
     }, Math.max(10, Math.min(1_000, idleMs / 2)));
     sweep.unref();
-    let delay = this.options.reconnectMs ?? 1_000;
+    const initialDelay = this.options.reconnectMs ?? 1_000;
+    let delay = initialDelay;
     let authRetried = false;
     try {
       while (!signal.aborted) {
         const attempt = new AbortController();
         const streamSignal = AbortSignal.any([signal, attempt.signal]);
+        const resetDelay = () => {
+          if (!streamSignal.aborted) delay = initialDelay;
+        };
         try {
           for await (const frame of readBridgeStream(this.http, streamSignal, scope, cursor => {
             authRetried = false;
@@ -163,9 +167,8 @@ export class BridgeSupervisor {
             }
             if (frame.type === 'origin_request') {
               if (scope) continue;
-              delay = this.options.reconnectMs ?? 1_000;
               const task = this.handleOriginRequest(frame.command, streamSignal)
-                .catch(error => {
+                .then(resetDelay, error => {
                   if (!streamSignal.aborted) {
                     try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge origin request failed')); }
                     catch { /* Diagnostics must not reject background origin tasks. */ }
@@ -177,14 +180,13 @@ export class BridgeSupervisor {
             }
             if (!isBridgeSessionId(frame.sessionId) || (scope && frame.sessionId !== scope)) continue;
             if (frame.eventSeq !== undefined && !isEventSeq(frame.eventSeq)) throw new Error('Invalid Bridge event cursor');
-            delay = this.options.reconnectMs ?? 1_000;
             const cursor = this.scopedCursor === undefined ? frame.eventSeq : Math.max(this.scopedCursor, frame.eventSeq ?? 0);
             this.getWorker(frame.sessionId).receive(frame, cursor, error => {
               if (!streamSignal.aborted) {
                 this.options.onError?.(new Error(`Bridge session delivery failed; reconnecting for replay: ${formatError(error)}`));
                 attempt.abort();
               }
-            });
+            }, resetDelay);
           }
         } catch (error) {
           if (!streamSignal.aborted) {

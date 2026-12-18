@@ -220,11 +220,11 @@ function authErrorCode(error) {
   }
   const message = parts.filter(Boolean).join('\n') || String(error ?? '');
   if (/^(?:429|RESOURCE_EXHAUSTED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)429\b|\b(?:too many requests|resource[_ ]exhausted|quota[_ ]exhausted|quota\s+(?:exceeded|reached)|rate\s+limit\s+exceeded)\b/i.test(message)) return 'quota_exhausted';
-  if (/^(?:401|UNAUTHENTICATED)$/i.test(status) || /(?:^|\b(?:HTTP|status(?: code)?)[: ]+)401\b|\b(?:unauthenticated|unauthorized|authentication required|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
+  if (/^(?:401|403|UNAUTHENTICATED|PERMISSION_DENIED|RESTRICTED_AGE)$/i.test(status) || /(?:^|\n|\b(?:HTTP|status(?: code)?)[: ]+)(?:401|403)\b|\b(?:unauthenticated|unauthorized|authentication required|permission_denied|restricted[_ ]age|invalid[_ ](?:grant|token)|oauth[^\n]*expired|token[^\n]*expired|expired[^\n]*token)\b/i.test(message)) return 'auth_invalid';
 }
 
 const MAX_ERROR_DETAIL = 500;
-const modelNotFoundPattern = /\bunknown model key\b[^\n]*:\s*model not found\b/i;
+const modelNotFoundPattern = /(?:\bunknown model key\b[^\n]*:\s*model not found\b|\bunknown model id[ \t]*:[ \t]*\S+)/i;
 
 function rawErrorParts(value) {
   if (!value) return [];
@@ -1240,7 +1240,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
                   const failedIds = interrupted.id === cmd.turnId ? deliveryIds : undefined;
                   for (const id of failedIds ?? []) remember(deliveries, key(id));
                   const previous = interrupted.outcome?.deliveryIds;
-                  await finish(interrupted, pending, { error, errorCode: authErrorCode(error),
+                  await finish(interrupted, pending, { error, errorCode: authErrorCode(error) ?? (isModelNotFoundError(error) ? 'auth_invalid' : undefined),
                     deliveryIds: previous && failedIds ? [...previous, ...failedIds] : previous ?? failedIds });
                 }
               });
@@ -1261,7 +1261,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           checkCurrent();
         }
         const canSettleSetup = !busy || !mainTurn;
-        const errorCode = canSettleSetup ? authErrorCode(error) : undefined;
+        const errorCode = canSettleSetup ? (authErrorCode(error) ?? (modelNotFound ? 'auth_invalid' : undefined)) : undefined;
         const terminalSetup = canSettleSetup && Boolean(errorCode || modelNotFound);
         if (!terminalSetup) throw error;
         if (busy) {
@@ -1382,6 +1382,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           if (modelNotFound) {
             turn.modelNotFound = true;
             turn.poisonedChild ??= extra?.promptChild;
+            if (!aborted) errorCode ??= 'auth_invalid';
           }
           const failed = error || errorCode || stopReason === 'error';
           const cancelled = stopReason === 'cancelled';
@@ -1456,7 +1457,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
               // No replacement RPC was sent, but the transferred admission
               // still belongs to this recovery batch for terminal settlement.
               pending = owner.promptSet = recoveryPending;
-              return settle(owner, undefined, err, classify(err) ?? (!runningToken ? renewalErrorCode : undefined), true);
+              const recoveryModelNotFound = isModelNotFoundError(err);
+              return settle(owner, undefined, err, classify(err) ?? (recoveryModelNotFound ? 'auth_invalid' : !runningToken ? renewalErrorCode : undefined), true,
+                { modelNotFound: recoveryModelNotFound });
             }, () => {
               // Preserve a new steer whose delivery was not yet admitted,
               // while relying on resumed history for work already started.

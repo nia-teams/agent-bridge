@@ -94,8 +94,11 @@ export class SessionWorker {
     if (this.tasks.size || this.adapter?.isActive() || this.uplink.hasPending()) this.lastActivity = now;
     return now - this.lastActivity;
   }
-  private enqueue(task: Promise<void>, signal: AbortSignal, onReplay: (error: unknown) => void): Promise<void> {
-    const handled = task.catch(error => { if (!signal.aborted && !this.failed) onReplay(error); });
+  private enqueue(task: Promise<void>, signal: AbortSignal, onReplay: (error: unknown) => void, onSettled?: () => void): Promise<void> {
+    const handled = task.then(
+      () => { if (!signal.aborted && !this.failed) onSettled?.(); },
+      error => { if (!signal.aborted && !this.failed) onReplay(error); },
+    );
     this.tasks.add(handled);
     void handled.then(() => { this.lastActivity = Date.now(); this.tasks.delete(handled); });
     return handled;
@@ -171,7 +174,7 @@ export class SessionWorker {
       this.seedCursor(contract.eventSeq);
     }
   }
-  receive(frame: BridgeDeliveryFrame, cursor: number | undefined, onReplay: (error: unknown) => void): void {
+  receive(frame: BridgeDeliveryFrame, cursor: number | undefined, onReplay: (error: unknown) => void, onSettled?: () => void): void {
     const lifetime = this.lifetime.signal;
     if (lifetime.aborted || this.failed || frame.sessionId !== this.options.sessionId) return;
     this.lastActivity = Date.now();
@@ -185,7 +188,7 @@ export class SessionWorker {
         await this.prepare(lifetime);
         this.adapter?.cancel();
         await this.uplink.waitForAck(this.uplink.emit('ack', { deliveryId: frame.deliveryId }));
-      }), lifetime, onReplay);
+      }), lifetime, onReplay, onSettled);
       return;
     }
     if (frame.type === 'card_action') {
@@ -196,7 +199,7 @@ export class SessionWorker {
       this.adapter?.cardAction?.(frame);
       this.enqueue(this.prepare(lifetime).then(async () => {
         await this.uplink.waitForAck(this.uplink.emit('ack', { deliveryId: frame.deliveryId }));
-      }), lifetime, onReplay);
+      }), lifetime, onReplay, onSettled);
       return;
     }
     if (typeof frame.turnId !== 'string' || !frame.turnId || !Array.isArray(frame.deliveries) || !frame.deliveries.length ||
@@ -215,7 +218,7 @@ export class SessionWorker {
       }
       await this.adapter.dispatch({ ...frame, type: 'dispatch', deliveries }, signal);
     });
-    this.dispatchTail = this.enqueue(scheduled, signal, onReplay);
+    this.dispatchTail = this.enqueue(scheduled, signal, onReplay, onSettled);
   }
   close(): Promise<void> {
     return this.cleanup ??= (async () => {
