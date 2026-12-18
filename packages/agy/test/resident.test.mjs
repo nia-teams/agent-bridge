@@ -3700,10 +3700,12 @@ test('keeps send_message as a normal tool call when steering an already-running 
     // Steer the running child: must stay a normal send_message tool call.
     update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-steer', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Also check logs' } });
     update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-steer', status: 'completed', rawOutput: 'Delivered' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-steer'));
 
     const steerStart = events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-steer');
     assert.equal(steerStart?.data.name, 'send_message');
     assert.ok(!events.some(e => e.data.subagentToolCallId === 'sm-steer'));
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1'));
     assert.equal(methods.filter(rpc => rpc.method === 'session/load').length, 1);
 
     // Original running subagent continues streaming and settles normally.
@@ -4150,6 +4152,7 @@ test('does not promote a steer send_message into a phantom subagent if the child
 
     // 1. Steer send_message starts while subagent is still running.
     update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-steer-race', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Hurry up' } });
+    await waitFor(() => events.some(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-steer-race'));
 
     // 2. Before send_message completes, the subagent finishes and moves into settledChildren.
     summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
@@ -4227,6 +4230,576 @@ test('does not misbind a summary-reactivated subagent to an unrelated invoke_sub
     await runner.scan();
     assert.ok(!events.some(e => e.data.subagentToolCallId === 'invoke-new'));
     assert.ok(events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId?.startsWith('agy-child-')));
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settles an IDLE-in-DB child on the fly when send_message arrives before scan() and bills incremental usage once', async () => {
+  const sessionId = '7'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-send-message-idle-race-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'race-r1-a', cascadeId: sub, rootCascadeId: root, uncachedInput: 100, output: 20 }) },
+  ];
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Analyst', prompt: 'Round 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Analyst', Prompt: 'Round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Subagent finishes round 1 (final usage idx=1 + DB flips to IDLE), BEFORE periodic scan() runs.
+    usageRows.push({ idx: 1, data: encodeGenMetadata({ requestId: 'race-r1-b', cascadeId: sub, rootCascadeId: root, uncachedInput: 120, output: 30 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+
+    // Main immediately wakes the subagent via send_message while sub is still in `children`.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-wake', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Round 2 task' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-wake', status: 'completed', rawOutput: 'Delivered' });
+
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-wake'));
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-wake'));
+
+    // Round 1 must have settled cleanly with both r1 usage rows billed to invoke-1.
+    const r1Events = events.filter(e => e.data.subagentToolCallId === 'invoke-1');
+    assert.deepEqual(r1Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['race-r1-a', 'race-r1-b']);
+    assert.equal(r1Events.filter(e => e.type === 'turn_end').length, 1);
+    assert.equal(r1Events.find(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    // sm-wake must be mapped to a subagent card, and round 2 only bills idx=2.
+    const wakeStart = events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-wake');
+    assert.equal(wakeStart?.data.name, 'subagent');
+    assert.deepEqual(wakeStart?.data.input, { task: 'Round 2 task', title: 'Analyst' });
+
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' });
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Round 2 answer' } });
+    usageRows.push({ idx: 2, data: encodeGenMetadata({ requestId: 'race-r2', cascadeId: sub, rootCascadeId: root, uncachedInput: 200, output: 40 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    const r2Events = events.filter(e => e.data.subagentToolCallId === 'sm-wake');
+    assert.deepEqual(r2Events.filter(e => e.type === 'text_delta').map(e => e.data.delta), ['Round 2 answer']);
+    assert.deepEqual(r2Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['race-r2']);
+    assert.equal(r2Events.filter(e => e.type === 'turn_end').length, 1);
+    assert.equal(r2Events.find(e => e.type === 'turn_end')?.data.stopReason, 'end_turn');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not prematurely settle an awaitingActivation child when another send_message arrives while DB is still IDLE', async () => {
+  const sessionId = '8'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-awaiting-activation-sm-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let summaryChecks = 0;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => {
+        summaryChecks++;
+        return new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)]));
+      },
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    // First send_message wakes the settled child -> sub enters awaitingActivation while DB is still stale IDLE.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-wake-1', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Task 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-wake-1', status: 'completed' });
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-wake-1'));
+
+    const checksBeforeSecondSm = summaryChecks;
+    // Second send_message while sub is still awaitingActivation and DB is still stale IDLE:
+    // must NOT settle sm-wake-1 and must stay a normal send_message tool call.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-followup', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Extra hint' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-followup', status: 'completed', rawOutput: 'Delivered' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-followup'));
+
+    assert.equal(summaryChecks, checksBeforeSecondSm);
+    assert.equal(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-followup')?.data.name, 'send_message');
+    assert.ok(!events.some(e => e.data.subagentToolCallId === 'sm-followup'));
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-wake-1'));
+
+    // Once real child output arrives and DB stays IDLE, sm-wake-1 settles cleanly.
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done 2' } });
+    await runner.scan();
+    assert.equal(events.filter(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-wake-1').length, 1);
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not double-settle when scan() concurrently settles the child during async send_message state check', async () => {
+  const sessionId = '9'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-concurrent-scan-sm-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let holdLiveCheck = false, releaseLiveCheck;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Task 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => {
+        if (holdLiveCheck && ids.length === 1 && ids[0] === sub) {
+          holdLiveCheck = false;
+          await new Promise(resolve => { releaseLiveCheck = resolve; });
+        }
+        return new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)]));
+      },
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Task 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Flip DB to IDLE and hold the live send_message check while scan() concurrently settles invoke-1.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    holdLiveCheck = true;
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-concurrent', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Round 2' } });
+    await waitFor(() => Boolean(releaseLiveCheck));
+
+    await runner.scan();
+    assert.equal(events.filter(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1').length, 1);
+
+    // Release live check -> must NOT double-settle invoke-1 and must map sm-concurrent to subagent.
+    releaseLiveCheck();
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-concurrent'));
+
+    assert.equal(events.filter(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1').length, 1);
+    assert.equal(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-concurrent')?.data.name, 'subagent');
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('queues and replays split tool_call_update frames in order during async send_message state check', async () => {
+  const sessionId = '0'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-split-live-check-sm-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let holdLiveCheck = false, releaseLiveCheck;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Reviewer', prompt: 'Round 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => {
+        if (holdLiveCheck && ids.length === 1 && ids[0] === sub) {
+          holdLiveCheck = false;
+          await new Promise(resolve => { releaseLiveCheck = resolve; });
+        }
+        return new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)]));
+      },
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Reviewer', Prompt: 'Round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    holdLiveCheck = true;
+
+    // Frame 1 carries Recipient (triggers live DB check); frames 2 & 3 arrive while check is in-flight.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-split', name: 'send_message', title: 'Run send_message', status: 'pending', rawInput: { Recipient: sub } });
+    await waitFor(() => Boolean(releaseLiveCheck));
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-split', status: 'in_progress', rawInput: { Message: 'Check diff carefully' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-split', status: 'completed', rawOutput: 'Sent' });
+
+    // Nothing emitted for sm-split until the live check resolves.
+    assert.ok(!events.some(e => e.data.toolCallId === 'sm-split'));
+
+    releaseLiveCheck();
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-split'));
+
+    const splitEvents = events.filter(e => e.data.toolCallId === 'sm-split');
+    const starts = splitEvents.filter(e => e.type === 'tool_call_start');
+    assert.ok(starts.length >= 1);
+    assert.ok(starts.every(e => e.data.name === 'subagent'));
+    assert.deepEqual(starts.at(-1)?.data.input, { task: 'Check diff carefully', title: 'Reviewer' });
+    const lastStartIdx = events.findLastIndex(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-split');
+    const endIdx = events.findIndex(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-split');
+    assert.ok(lastStartIdx >= 0 && endIdx > lastStartIdx);
+    assert.ok(events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-split'));
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('handles reverse concurrency when scan() is suspended in readUsagePage while send_message wakes round 2', async () => {
+  const sessionId = 'a'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-reverse-scan-usage-race-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'rev-r1-a', cascadeId: sub, rootCascadeId: root, uncachedInput: 50, output: 10 }) },
+  ];
+  let holdSubUsage = false, releaseSubUsage, subUsageReadsDuringRace = 0;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => {
+        if (basename(path) !== `${sub}.db`) return [];
+        if (holdSubUsage) {
+          subUsageReadsDuringRace++;
+          if (!releaseSubUsage) await new Promise(resolve => { releaseSubUsage = resolve; });
+        }
+        return usageRows.filter(row => row.idx > after);
+      },
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Analyst', prompt: 'Round 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Analyst', Prompt: 'Round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Round 1 finishes with unsettled idx=1; start scan() and pause it inside sub's readUsagePage.
+    usageRows.push({ idx: 1, data: encodeGenMetadata({ requestId: 'rev-r1-b', cascadeId: sub, rootCascadeId: root, uncachedInput: 80, output: 15 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    holdSubUsage = true;
+    const scanPromise = runner.scan();
+    await waitFor(() => Boolean(releaseSubUsage));
+
+    // While scan() is suspended in readUsagePage, send_message arrives and shares the in-flight usage scan.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-rev', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Round 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-rev', status: 'completed', rawOutput: 'Delivered' });
+    await sleep(20);
+
+    // Release readUsagePage and wait for both scan() and sm-rev wake to finish.
+    holdSubUsage = false;
+    releaseSubUsage();
+    await scanPromise;
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-rev'));
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-rev'));
+
+    // Round 1 usage must be read and billed once, with a single turn_end.
+    assert.equal(subUsageReadsDuringRace, 1);
+    const r1Events = events.filter(e => e.data.subagentToolCallId === 'invoke-1');
+    assert.deepEqual(r1Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['rev-r1-a', 'rev-r1-b']);
+    assert.equal(r1Events.filter(e => e.type === 'turn_end').length, 1);
+
+    // Round 2 must remain active in children and complete cleanly on subsequent activity + scan.
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-rev'));
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' });
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Round 2 done' } });
+    usageRows.push({ idx: 2, data: encodeGenMetadata({ requestId: 'rev-r2', cascadeId: sub, rootCascadeId: root, uncachedInput: 90, output: 20 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+
+    const r2Events = events.filter(e => e.data.subagentToolCallId === 'sm-rev');
+    assert.deepEqual(r2Events.filter(e => e.type === 'text_delta').map(e => e.data.delta), ['Round 2 done']);
+    assert.deepEqual(r2Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['rev-r2']);
+    assert.equal(r2Events.filter(e => e.type === 'turn_end').length, 1);
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('deduplicates usage and maps only the first of two concurrent send_message calls to the same IDLE child', async () => {
+  const sessionId = 'b'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-double-sm-race-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'dup-r1-a', cascadeId: sub, rootCascadeId: root, uncachedInput: 60, output: 10 }) },
+  ];
+  const liveResolvers = [];
+  let holdLiveChecks = false;
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Round 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => {
+        if (holdLiveChecks && ids.length === 1 && ids[0] === sub) {
+          await new Promise(resolve => { liveResolvers.push(resolve); });
+        }
+        return new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)]));
+      },
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Round 1 finishes with unsettled idx=1; two consecutive send_message calls arrive while live check is in-flight.
+    usageRows.push({ idx: 1, data: encodeGenMetadata({ requestId: 'dup-r1-b', cascadeId: sub, rootCascadeId: root, uncachedInput: 70, output: 15 }) });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    holdLiveChecks = true;
+
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-first', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Round 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-first', status: 'completed' });
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-second', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Follow-up note' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-second', status: 'completed', rawOutput: 'Delivered' });
+    await waitFor(() => liveResolvers.length === 2);
+
+    // Release both checks together.
+    holdLiveChecks = false;
+    liveResolvers.shift()();
+    liveResolvers.shift()();
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-second'));
+
+    // Round 1 usage billed exactly once and settled once.
+    const r1Events = events.filter(e => e.data.subagentToolCallId === 'invoke-1');
+    assert.deepEqual(r1Events.filter(e => e.type === 'usage').map(e => e.data.requestId), ['dup-r1-a', 'dup-r1-b']);
+    assert.equal(r1Events.filter(e => e.type === 'turn_end').length, 1);
+
+    // First send_message maps to subagent; second stays a normal send_message tool call.
+    assert.equal(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-first')?.data.name, 'subagent');
+    assert.ok(events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-first'));
+    assert.equal(events.find(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-second')?.data.name, 'send_message');
+    assert.ok(!events.some(e => e.data.subagentToolCallId === 'sm-second'));
+
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('upgrades split send_message whose first tool_call has no rawInput and protects resumed child from stale killed=1', async () => {
+  const sessionId = 'c'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-split-empty-first-sm-'));
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Coder', prompt: 'Round 1' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Coder', Prompt: 'Round 1' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === sub));
+
+    // Round 1 ends with killed='1' in DB before scan() runs.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '1' });
+
+    // Frame 1 has no rawInput (emits initial non-subagent start); Frame 2 brings Recipient and upgrades to subagent.
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'sm-late-rec', title: 'Run send_message', status: 'pending' });
+    await waitFor(() => events.some(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-late-rec' && e.data.name !== 'subagent'));
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-late-rec', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Retry round 2' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'sm-late-rec', status: 'completed' });
+
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-late-rec'));
+    await waitFor(() => events.some(e => e.type === 'tool_call_end' && e.data.toolCallId === 'sm-late-rec'));
+
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1')?.data.stopReason, 'cancelled');
+    const upgraded = events.findLast(e => e.type === 'tool_call_start' && e.data.toolCallId === 'sm-late-rec');
+    assert.equal(upgraded?.data.name, 'subagent');
+    assert.deepEqual(upgraded?.data.input, { task: 'Retry round 2', title: 'Coder' });
+
+    // While DB still reports stale killed='1', scan() must NOT prematurely cancel the awaitingActivation round 2.
+    await runner.scan();
+    assert.ok(!events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-late-rec'));
+
+    // Once round 2 produces output and finishes IDLE, it settles cleanly with end_turn.
+    update(sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered' } });
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-late-rec')?.data.stopReason, 'end_turn');
 
     send({ id: prompt.id, result: { stopReason: 'end_turn' } });
     await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));

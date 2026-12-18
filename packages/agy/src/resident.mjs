@@ -349,7 +349,21 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     throw new Error('Invalid AGY approval timeout');
   }
   const conversationDir = join(agyHome, 'conversations');
+  const summariesDb = join(agyHome, 'conversation_summaries.db');
   const cursor = join(stateDir, 'sessions', sessionId);
+  const summaryInactiveState = summary =>
+    summary.killed === '1' ? 'cancelled' : (summary.status === 'CASCADE_RUN_STATUS_IDLE' && summary.notFullyIdle === '0');
+  async function readChildInactiveState(id) {
+    if (typeof sqlite.readConversationSummaries === 'function') {
+      const summaries = await sqlite.readConversationSummaries(summariesDb, [id]);
+      const summary = summaries.get(id);
+      return summary ? summaryInactiveState(summary) : undefined;
+    }
+    if (typeof sqlite.readConversationStates === 'function') {
+      const states = await sqlite.readConversationStates(summariesDb, [id]);
+      return states.get(id);
+    }
+  }
   const rpcs = new Map(), children = new Map(), settledChildren = new Map(), seen = new Set(), preExisting = new Set(), deliveries = new Set(), recoveredExitTurns = new Set();
   const pendingSendMessageChecks = new Map();
   function rememberSettled(id, entry) {
@@ -590,8 +604,35 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     if (isSendMessage) {
       sendMessageInput = mergeToolInput(prior?.sendMessageInput, unwrappedRawInput);
       const recipient = sendMessageRecipient(sendMessageInput);
-      if (recipient && children.has(recipient)) {
-        observedRecipient = recipient;
+      const deferSendMessageCheck = check => {
+        const checkChild = child;
+        const entry = { updates: [update], promise: undefined };
+        entry.promise = check(checkChild).finally(() => {
+          if (pendingSendMessageChecks.get(toolCallId) !== entry) return;
+          pendingSendMessageChecks.delete(toolCallId);
+          if (closed || !busy || state !== rootStream || child !== checkChild || sid !== mainId || turnId !== owningTurn) return;
+          for (const queued of entry.updates) applyUpdate(state, sid, turnId, queued, sub, recipient);
+        });
+        pendingSendMessageChecks.set(toolCallId, entry);
+      };
+      const activeChild = recipient ? children.get(recipient) : undefined;
+      if (activeChild) {
+        if (prior?.checkedRecipient === recipient || checkedRecipient === recipient || activeChild.awaitingActivation) {
+          observedRecipient = recipient;
+        } else {
+          deferSendMessageCheck(async checkChild => {
+            let childState;
+            try {
+              childState = await readChildInactiveState(recipient);
+            } catch { /* unreadable summaries db */ }
+            if ((childState === true || childState === 'cancelled') && !closed && child === checkChild && children.get(recipient) === activeChild) {
+              try { await scanUsage(recipient, activeChild, activeChild.turnId); }
+              catch { warning('AGY child gen_metadata read/schema error'); }
+              if (!closed && child === checkChild) retireChild(recipient, activeChild, childState);
+            }
+          });
+          return;
+        }
       } else if (recipient && recipient !== sid && prior?.checkedRecipient !== recipient && !seen.has(recipient)) {
         const settled = settledChildren.get(recipient);
         if (settled) {
@@ -603,9 +644,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           invocations.set(toolCallId, info);
           resumeSettledChild(recipient, settled, { parentToolCallId: toolCallId, awaitingActivation: true });
         } else if (checkedRecipient !== recipient) {
-          const checkChild = child;
-          const entry = { updates: [update], promise: undefined };
-          entry.promise = (async () => {
+          deferSendMessageCheck(async () => {
             let meta;
             try {
               meta = sqlite.readTrajectoryMetadata
@@ -630,13 +669,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
               remember(seen, recipient);
               preExisting.delete(recipient);
             }
-          })().finally(() => {
-            if (pendingSendMessageChecks.get(toolCallId) !== entry) return;
-            pendingSendMessageChecks.delete(toolCallId);
-            if (closed || !busy || state !== rootStream || child !== checkChild || sid !== mainId || turnId !== owningTurn) return;
-            for (const queued of entry.updates) applyUpdate(state, sid, turnId, queued, sub, recipient);
           });
-          pendingSendMessageChecks.set(toolCallId, entry);
           return;
         }
       }
@@ -832,28 +865,35 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
     });
     ready = request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.4.0-next.0' } });
   }
-  async function scanUsage(sid, run, turnId) {
-    for (;;) {
-      const page = await sqlite.readUsagePage(db(sid), run.idx);
-      for (const { idx, data } of page) {
-        const record = parseGenMetadata(data, idx);
-        if (record) {
-          if (record.cascadeId !== sid || record.rootCascadeId !== (run.rootId ?? sid)) throw new Error('AGY usage cascade mismatch');
-          const { requestId, model, uncachedInput, cachedRead, output, thought, durationMs } = record;
-          const opaqueId = requestId.startsWith(`${sid}:`) ? createHash('sha256').update(requestId).digest('hex') : requestId;
-          const usage = { requestId: opaqueId, model, uncachedInput, cachedRead, output, thought, durationMs };
-          if (run.stream) emitChild(run, 'usage', usage);
-          else {
-            emit('usage', { ...usage, turnId });
-            run.inputTokens = uncachedInput + cachedRead;
-            if (output > 0 || thought > 0) run.progressed = true;
+  function scanUsage(sid, run, turnId) {
+    if (run.usageScan) return run.usageScan;
+    const work = (async () => {
+      for (;;) {
+        const page = await sqlite.readUsagePage(db(sid), run.idx);
+        for (const { idx, data } of page) {
+          if (idx <= run.idx) continue;
+          const record = parseGenMetadata(data, idx);
+          if (record) {
+            if (record.cascadeId !== sid || record.rootCascadeId !== (run.rootId ?? sid)) throw new Error('AGY usage cascade mismatch');
+            const { requestId, model, uncachedInput, cachedRead, output, thought, durationMs } = record;
+            const opaqueId = requestId.startsWith(`${sid}:`) ? createHash('sha256').update(requestId).digest('hex') : requestId;
+            const usage = { requestId: opaqueId, model, uncachedInput, cachedRead, output, thought, durationMs };
+            if (run.stream) emitChild(run, 'usage', usage);
+            else {
+              emit('usage', { ...usage, turnId });
+              run.inputTokens = uncachedInput + cachedRead;
+              if (output > 0 || thought > 0) run.progressed = true;
+            }
+            if (run.usage) for (const key of Object.keys(run.usage)) run.usage[key] += record[key];
           }
-          if (run.usage) for (const key of Object.keys(run.usage)) run.usage[key] += record[key];
+          run.idx = idx;
         }
-        run.idx = idx;
+        if (page.length < 8) return;
       }
-      if (page.length < 8) return;
-    }
+    })();
+    const tracked = work.finally(() => { if (run.usageScan === tracked) run.usageScan = undefined; });
+    run.usageScan = tracked;
+    return tracked;
   }
   function subscribeChild(sub) {
     const running = child;
@@ -953,7 +993,6 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         catch { current.schemaError = true; warning('AGY main gen_metadata read/schema error; retrying'); }
         mainIdx = current.idx;
       }
-      const summariesDb = join(agyHome, 'conversation_summaries.db');
       const settledIds = [...settledChildren.keys()];
       const queryIds = [...children.keys(), ...settledIds];
       const canQueryMain = Boolean(current && mainTurn === current && mainId);
@@ -970,7 +1009,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         inactive = new Map();
         for (const [id, summary] of summaries) {
           if (children.has(id)) {
-            inactive.set(id, summary.killed === '1' ? 'cancelled' : (summary.status === 'CASCADE_RUN_STATUS_IDLE' && summary.notFullyIdle === '0'));
+            inactive.set(id, summaryInactiveState(summary));
           } else if (settledChildren.has(id) && summary.killed !== '1' && (summary.status !== 'CASCADE_RUN_STATUS_IDLE' || summary.notFullyIdle === '1')) {
             reactivated.push(id);
           }
@@ -1016,6 +1055,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       for (const [id, sub] of children) {
         try { await scanUsage(id, sub, sub.turnId); }
         catch { warning('AGY child gen_metadata read/schema error'); }
+        if (children.get(id) !== sub) continue;
         if (sub.awaitingActivation && sub.resumeBaseIdx !== undefined && sub.idx > sub.resumeBaseIdx) {
           sub.awaitingActivation = false;
         }
@@ -1030,18 +1070,22 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           sub.activationDeadline ??= Date.now() + CHILD_RESUME_ACTIVATION_TIMEOUT_MS;
         }
         const activationTimedOut = sub.awaitingActivation && sub.activationDeadline !== undefined && Date.now() >= sub.activationDeadline;
-        const idleState = state === true && (!sub.awaitingActivation || activationTimedOut);
-        const done = sub.detached || dispatchFailed || state === 'cancelled' || idleState;
+        const idleState = (state === true || state === 'cancelled') && (!sub.awaitingActivation || activationTimedOut);
+        const done = sub.detached || dispatchFailed || idleState;
         if (!done) {
           if (mainId && isActiveChild(child) && sub.status === 'running' && !sub.loaded && !sub.loading) subscribeChild(sub);
           continue;
         }
-        settleChild(sub, childStatus(sub, state));
-        sub.invocation?.refs.delete(id);
-        children.delete(id);
-        rememberSettled(id, { idx: sub.idx, role: sub.role, typeName: sub.typeName, prompt: sub.prompt });
+        retireChild(id, sub, state);
       }
     })().catch(() => warning('AGY conversation scan failed; retrying')).finally(() => { scanWork = undefined; });
+  }
+  function retireChild(id, sub, state) {
+    if (children.get(id) !== sub) return;
+    settleChild(sub, childStatus(sub, state));
+    sub.invocation?.refs.delete(id);
+    children.delete(id);
+    rememberSettled(id, { idx: sub.idx, role: sub.role, typeName: sub.typeName, prompt: sub.prompt });
   }
   function childStatus(sub, state) {
     const invocation = sub.invocation?.status;
