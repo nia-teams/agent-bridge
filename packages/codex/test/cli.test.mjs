@@ -518,6 +518,21 @@ test('connect, pair, and start reject an older or unparseable Codex CLI before c
   await assert.rejects(f.run('connect'), /unparseable codex --version output/);
   f.env.MOCK_CODEX_VERSION = 'codex-cli 0.167.0-rc.1';
   await assert.rejects(f.run('start'), /detected: 0\.167\.0-rc\.1/);
+
+  const { findSupportedCodex } = await import('../dist/version.js');
+  const slow = join(f.dir, 'slow-codex.mjs');
+  await writeFile(slow, 'setTimeout(() => console.log("codex-cli 0.167.0"), 5000);');
+  await assert.rejects(
+    findSupportedCodex(slow, 50),
+    /Codex CLI >= 0\.167\.0 is required \(detected: codex --version failed \(timed out after 50ms\)\)/,
+  );
+
+  const failing = join(f.dir, 'failing-codex.mjs');
+  await writeFile(failing, 'process.stderr.write("exec error\\n"); process.exit(3);');
+  await assert.rejects(
+    findSupportedCodex(failing),
+    /Codex CLI >= 0\.167\.0 is required \(detected: codex --version failed \(code=3, stderr="exec error"\)\)/,
+  );
 });
 
 test('start documents --chat-store-dir, enforces --session exclusion, and advertises external-chat-storage', timeout, async t => {

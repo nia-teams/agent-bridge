@@ -46,6 +46,20 @@ test('requires AGY 1.5.20 using SemVer precedence and reports upgrade steps', as
     });
   }));
   await assert.rejects(findSupportedAgy(join(dir, 'missing-agy')), /agy >= 1\.5\.20 is required \(detected: not found/);
+
+  const slow = join(dir, 'slow-agy.mjs');
+  await writeFile(slow, 'setTimeout(() => console.log("1.5.23"), 5000);');
+  await assert.rejects(
+    findSupportedAgy(slow, 50),
+    /agy >= 1\.5\.20 is required \(detected: unknown; agy --version failed \(timed out after 50ms\)\)/,
+  );
+
+  const failing = join(dir, 'failing-agy.mjs');
+  await writeFile(failing, 'process.stderr.write("loader error\\n"); process.exit(2);');
+  await assert.rejects(
+    findSupportedAgy(failing),
+    /agy >= 1\.5\.20 is required \(detected: unknown; agy --version failed \(code=2, stderr="loader error"\)\)/,
+  );
 });
 
 test('connect, pair, and start check AGY before pairing or touching bridge state', async t => {
