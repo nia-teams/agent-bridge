@@ -41,7 +41,7 @@ The first request is `initialize` with `protocolVersion: 1`, `clientCapabilities
 }
 ```
 
-The actual MCP `command` is the running Node executable (`process.execPath`). `session/resume` adds the saved AGY `sessionId`, which is a UUID-shaped conversation ID. The adapter stores it in `<stateDir>/sessions/<Nia session ID>`; a resume response may omit the ID, in which case the saved one is reused. A `Session not found` error permits `session/new`; other resume errors fail setup. When the contract selects a model, the adapter applies `session/set_model` with `{ sessionId, modelId }` after removing the `agy-sandbox/` prefix if present.
+The actual MCP `command` is the running Node executable (`process.execPath`). `session/resume` adds the saved AGY `sessionId`, which is a UUID-shaped conversation ID. The adapter stores it in `<stateDir>/sessions/<Nia session ID>`; a resume response may omit the ID, in which case the saved one is reused. A `Session not found` error permits `session/new`; other resume errors fail setup. When the contract selects a model, or falls back to `AgyAdapterOptions.model` (`--model` / `NIA_AGY_DEFAULT_MODEL`) when the contract omits one, the adapter applies `session/set_model` with `{ sessionId, modelId }` after removing the `agy-sandbox/` prefix if present.
 
 ## Prompts and event uplink
 

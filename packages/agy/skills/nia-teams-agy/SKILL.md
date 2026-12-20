@@ -5,7 +5,7 @@ description: Load when connecting, starting, or troubleshooting Google Antigravi
 
 # Nia Teams Antigravity integration
 
-Nia Teams delivers work; AGY owns model login, local execution and permissions. Use Node.js 20.3+, AGY 1.5.20+ and `sqlite3`. Select an AGY executable with `NIA_AGY_BIN` if needed.
+Nia Teams delivers work; AGY owns model login, local execution and permissions. Use Node.js 20.3+, AGY 1.5.20+ and `sqlite3`. Select an AGY executable with `NIA_AGY_BIN` if needed, and optionally set a fallback model with `--model <model>` or `NIA_AGY_DEFAULT_MODEL` when the session contract does not specify one.
 
 A root turn can become idle while its subagents are still running. Their TaskBar approvals, Nia tool calls, activity, and cancellation continue independently.
 

@@ -14,12 +14,13 @@ import { findSupportedAgy } from './version.js';
 const usage = `Usage:
   nia-agy connect [--server <url>] [--invite <url>] [--agent-name <name>]
   nia-agy pair [--server <url>]
-  nia-agy start [--foreground] [--dangerously-skip-permissions] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-agy start [--foreground] [--dangerously-skip-permissions] [--model <model>] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
   nia-agy status
   nia-agy stop
 
 By default, Nia MCP tools are auto-approved and local permission requests require signed TaskBar approval in Nia Teams.
---dangerously-skip-permissions bypasses local approvals for unattended execution; use only in a trusted environment.`;
+--dangerously-skip-permissions bypasses local approvals for unattended execution; use only in a trusted environment.
+Fallback model override: --model or NIA_AGY_DEFAULT_MODEL (used when the session contract does not specify a model).`;
 
 export async function main(argv: string[]): Promise<void> {
   const [command, ...args] = argv;
@@ -54,11 +55,13 @@ export async function main(argv: string[]): Promise<void> {
     }
     case 'start': {
       const { values } = parseArgs({ args, options: { server, foreground: { type: 'boolean' }, session: { type: 'string' },
-        'token-file': { type: 'string' }, 'dangerously-skip-permissions': { type: 'boolean' }, ...chatStoreCliOptions,
+        'token-file': { type: 'string' }, 'dangerously-skip-permissions': { type: 'boolean' }, model: { type: 'string' }, ...chatStoreCliOptions,
       } });
       const scoped = values.session !== undefined;
       if (scoped && !isBridgeSessionId(values.session)) throw new Error('--session must be a 24-character hex session ID');
       if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) throw new Error('--token-file requires a nonempty path and --session');
+      if (values.model !== undefined && !values.model.trim()) throw new Error('--model requires a nonempty value');
+      const model = values.model?.trim() || process.env.NIA_AGY_DEFAULT_MODEL?.trim() || undefined;
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
       const binary = await findSupportedAgy(process.env.NIA_AGY_BIN);
       let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
@@ -81,7 +84,7 @@ export async function main(argv: string[]): Promise<void> {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
-          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
+          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, model, dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
         });
         const stop = () => { void supervisor.close().catch(onError); void refresher?.close().catch(onError); };
         signal.addEventListener('abort', stop, { once: true });

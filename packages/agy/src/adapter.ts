@@ -13,6 +13,7 @@ export interface AgyAdapterOptions {
   cwd?: string;
   agyHome?: string;
   scanMs?: number;
+  model?: string;
   dangerouslySkipPermissions?: boolean;
   approvalTimeoutMs?: number;
   credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
@@ -44,8 +45,9 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
         return spawn(command.file, command.args, { ...command.options, cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
       },
     });
+    const resolvedModel = contract.model?.trim() || agy.model?.trim() || undefined;
     return {
-      async dispatch(command, signal) { await resident.accept({ ...command, model: contract.model, systemPrompt: contract.systemPrompt }, signal); },
+      async dispatch(command, signal) { await resident.accept({ ...command, model: resolvedModel, systemPrompt: contract.systemPrompt }, signal); },
       cancel() { void resident.accept({ type: 'cancel', sessionId }); },
       cardAction: approval.cardAction,
       isActive: resident.isActive,

@@ -195,3 +195,118 @@ test('start refreshes token on 401 in paired mode and exits cleanly on persisten
   assert.deepEqual(scopedAuths, ['Bearer stale-token', 'Bearer stale-token']);
   assert.match(stderr, /HTTP 401/);
 });
+
+test('start supports --model and NIA_AGY_DEFAULT_MODEL fallback, validates empty --model, and ignores blank env', { timeout: 15_000 }, async t => {
+  const dir = await temp(t);
+  const configDir = join(dir, 'config');
+  const baseEnv = { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: configDir };
+  delete baseEnv.NIA_AGY_DEFAULT_MODEL;
+
+  const help = (await exec(process.execPath, [cli, '--help'], { env: baseEnv, timeout: 5000 })).stdout;
+  assert.match(help, /--model <model>/);
+  assert.match(help, /NIA_AGY_DEFAULT_MODEL/);
+
+  await assert.rejects(
+    exec(process.execPath, [cli, 'start', '--model', ''], { env: baseEnv, timeout: 5000 }),
+    { code: 1, stderr: /--model requires a nonempty value/ },
+  );
+  await assert.rejects(
+    exec(process.execPath, [cli, 'start', '--model', '   '], { env: baseEnv, timeout: 5000 }),
+    { code: 1, stderr: /--model requires a nonempty value/ },
+  );
+
+  // Verify --model, NIA_AGY_DEFAULT_MODEL fallback, --model override, and blank env ignore end-to-end
+  const acpBinary = join(dir, 'model-acp.mjs');
+  await writeFile(acpBinary, `
+import { appendFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+
+if (process.argv[2] === '--version') { console.log('agy 1.5.20'); process.exit(0); }
+const conversationId = randomUUID();
+const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  const reply = result => send({ id: frame.id, result });
+  if (frame.method === 'session/new') reply({ sessionId: conversationId });
+  else if (frame.method === 'session/set_model') {
+    appendFileSync(process.env.MODEL_LOG_FILE, JSON.stringify(frame.params.modelId) + '\\n');
+    reply({});
+  } else if (frame.method === 'session/prompt') {
+    send({ method: 'session/update', params: { sessionId: conversationId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+    reply({ stopReason: 'end_turn' });
+  } else if (frame.id) reply({});
+}
+`);
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bridge-token\n');
+
+  const cases = [
+    { name: 'flag-only', extraArgs: ['--model', 'cli-model'], envModel: undefined, expected: ['cli-model'] },
+    { name: 'env-fallback', extraArgs: [], envModel: 'env-model', expected: ['env-model'] },
+    { name: 'flag-overrides-env', extraArgs: ['--model', 'cli-override'], envModel: 'env-model', expected: ['cli-override'] },
+    { name: 'blank-env-ignored', extraArgs: [], envModel: '   ', expected: [] },
+  ];
+
+  for (const tc of cases) {
+    const caseDir = join(dir, tc.name);
+    const logFile = join(dir, `${tc.name}-models.jsonl`);
+    const events = [];
+    const baseUrl = await server(t, async (req, res, url) => {
+      if (url.pathname === '/api/bridge/stream') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Bridge-Event-Seq': '0' });
+        res.write(sse('message', { sessionId: session, turnId: `turn-${tc.name}`, deliveries: [{ id: `d-${tc.name}`, text: 'hi' }] }));
+        return;
+      }
+      if (url.pathname === '/api/bridge/contract') {
+        return json(res, { systemPrompt: 'Test contract', tools: [] });
+      }
+      if (url.pathname === '/api/bridge/events') {
+        const body = await new Promise((resolve, reject) => {
+          let data = '';
+          req.setEncoding('utf8');
+          req.on('data', chunk => { data += chunk; });
+          req.on('end', () => resolve(JSON.parse(data)));
+          req.on('error', reject);
+        });
+        events.push(...body.events);
+        return json(res, { ok: true, ackSeq: events.at(-1).seq });
+      }
+      res.writeHead(404).end();
+    });
+    const env = {
+      ...process.env,
+      HOME: caseDir,
+      USERPROFILE: caseDir,
+      NIA_AGY_BIN: acpBinary,
+      NIA_AGY_CONFIG_DIR: join(caseDir, 'config'),
+      MODEL_LOG_FILE: logFile,
+    };
+    if (tc.envModel === undefined) delete env.NIA_AGY_DEFAULT_MODEL;
+    else env.NIA_AGY_DEFAULT_MODEL = tc.envModel;
+    const child = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--token-file', tokenFile, '--server', baseUrl, ...tc.extraArgs], {
+      cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const exit = once(child, 'exit');
+    try {
+      await waitFor(() => events.some(e => e.type === 'turn_end'), 5000);
+    } catch (error) {
+      error.message += `\n${tc.name} events=${JSON.stringify(events)} stderr=${stderr}`;
+      throw error;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      assert.deepEqual(await exit, [0, null], `${tc.name}: ${stderr}`);
+    }
+    let recorded = [];
+    try {
+      const text = (await readFile(logFile, 'utf8')).trim();
+      if (text) recorded = text.split('\n').map(line => JSON.parse(line));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    assert.deepEqual(recorded, tc.expected, tc.name);
+  }
+});
