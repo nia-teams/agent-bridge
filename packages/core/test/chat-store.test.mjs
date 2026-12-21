@@ -97,11 +97,11 @@ const storedMsg = (id, content, fields = {}) => ({
 
 test('chat storage is opt-in; environment and CLI helpers enable and normalize it', async t => {
   const disabled = await setup(t, { enabled: false });
-  assert.deepEqual(disabled.streamQueries, [liveOriginSupported ? 'live-origin' : null]);
+  assert.deepEqual(disabled.streamQueries, [liveOriginSupported ? 'live-origin,live-origin-range' : null]);
   await assert.rejects(stat(disabled.dir), { code: 'ENOENT' });
 
   const enabled = await setup(t, { env: true });
-  assert.deepEqual(enabled.streamQueries, [liveOriginSupported ? 'live-origin,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store']);
+  assert.deepEqual(enabled.streamQueries, [liveOriginSupported ? 'live-origin,live-origin-range,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store']);
   assert.deepEqual(await enabled.req('list_messages'), { ok: true, messages: [], hasMoreMessages: false, latestSeq: 0 });
   if (process.getuid) {
     assert.equal((await stat(enabled.dir)).mode & 0o777, 0o700);

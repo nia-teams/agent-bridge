@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BridgeSupervisor, assertAllowedTransferUrl } from '../dist/index.js';
-import { liveOriginSupported, openWorkspaceFlags, workspaceHandler } from '../dist/workspace.js';
+import { liveOriginSupported, openWorkspaceFlags, streamOriginFile, workspaceHandler } from '../dist/workspace.js';
 import { json, readJson, server, session, sse, temp, waitFor } from './helpers.mjs';
 
 const posix = ['linux', 'darwin'].includes(process.platform);
@@ -379,4 +379,161 @@ for (const cause of ['deadline', 'consumer cancellation']) {
 
 test('liveOriginSupported matches platform', () => {
   assert.equal(liveOriginSupported, supported);
+});
+
+test('workspace.read advertises live-origin-range and supports ranged reads including files larger than maxBytes', { skip: !supported }, async t => {
+  const { baseUrl, cwd, streams, send, request, result, expectError, setHandleHttp } = await setup(t);
+  assert.deepEqual(streams, ['live-origin,live-origin-range']);
+
+  const file = join(cwd, 'large.bin');
+  // 200 KiB + 17 bytes with distinct byte pattern per position (spans multiple 64 KiB chunks)
+  const content = Buffer.alloc(200 * 1024 + 17);
+  for (let i = 0; i < content.length; i++) content[i] = (i * 31 + 7) & 0xff;
+  await writeFile(file, content);
+  const expectedMtime = String(Math.trunc((await fs.stat(file)).mtimeMs));
+
+  const posts = [];
+  setHandleHttp(async (req, res, url) => {
+    if (url.pathname !== '/upload') return false;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    posts.push({
+      method: req.method,
+      headers: req.headers,
+      ticket: url.searchParams.get('ticket'),
+      body: Buffer.concat(chunks),
+    });
+    res.writeHead(204).end();
+    return true;
+  });
+
+  // Whole-file read still rejects when file size exceeds maxBytes
+  await expectError('workspace.read', 'large.bin', 'limit_exceeded', { uploadUrl: '/upload?ticket=too-big', maxBytes: 100 * 1024 });
+
+  // Ranged reads on a file larger than maxBytes: start, multi-chunk middle, tail, clamped EOF, offset===size, offset>size, length===0
+  const cases = [
+    { ticket: 'head', offset: 0, length: 2, maxBytes: 1024, expected: content.subarray(0, 2) },
+    { ticket: 'middle-multi-chunk', offset: 13_579, length: 100 * 1024, maxBytes: 100 * 1024, expected: content.subarray(13_579, 13_579 + 100 * 1024) },
+    { ticket: 'tail-exact', offset: content.length - 17, length: 17, maxBytes: 64, expected: content.subarray(content.length - 17) },
+    { ticket: 'clamped-eof', offset: content.length - 10, length: 100, maxBytes: 100, expected: content.subarray(content.length - 10) },
+    { ticket: 'offset-at-eof', offset: content.length, length: 64, maxBytes: 64, expected: Buffer.alloc(0) },
+    { ticket: 'offset-past-eof', offset: content.length + 500, length: 64, maxBytes: 64, expected: Buffer.alloc(0) },
+    { ticket: 'zero-length', offset: 123, length: 0, maxBytes: 0, expected: Buffer.alloc(0) },
+  ];
+
+  const ids = cases.map(c =>
+    send('workspace.read', 'large.bin', {
+      uploadUrl: `${baseUrl}/upload?ticket=${c.ticket}`,
+      maxBytes: c.maxBytes,
+      offset: c.offset,
+      length: c.length,
+    }),
+  );
+  await waitFor(() => posts.length === cases.length, 5000);
+
+  for (const c of cases) {
+    const post = posts.find(p => p.ticket === c.ticket);
+    assert.ok(post, `missing upload for ${c.ticket}`);
+    assert.equal(post.method, 'POST');
+    assert.equal(post.headers['content-type'], 'application/octet-stream');
+    assert.equal(post.headers['content-length'], String(c.expected.length));
+    assert.equal(post.headers['x-nia-file-size'], String(c.expected.length));
+    assert.equal(post.headers['x-nia-file-mtime'], expectedMtime);
+    assert.equal(post.headers.authorization, undefined);
+    assert.deepEqual(post.body, c.expected, `body mismatch for ${c.ticket}`);
+  }
+  await request('workspace.stat', 'large.bin');
+  assert.ok(ids.every(id => !result(id)), 'successful ranged reads must not post origin-result');
+});
+
+test('workspace.read rejects invalid offset/length combinations without uploading', { skip: !supported }, async t => {
+  const { cwd, expectError, requests, setHandleHttp } = await setup(t);
+  await writeFile(join(cwd, 'sample.txt'), '0123456789');
+  setHandleHttp(async (_req, res, url) => {
+    if (url.pathname === '/upload') {
+      res.writeHead(204).end();
+      return true;
+    }
+    return false;
+  });
+
+  const invalidCases = [
+    { offset: 0 },
+    { length: 4 },
+    { offset: -1, length: 4 },
+    { offset: 0, length: -1 },
+    { offset: 1.5, length: 4 },
+    { offset: 0, length: 2.5 },
+    { offset: Number.MAX_SAFE_INTEGER + 1, length: 4 },
+    { offset: 0, length: Number.MAX_SAFE_INTEGER + 1 },
+    { offset: '0', length: 4 },
+    { offset: 0, length: '4' },
+    { offset: null, length: 4 },
+    { offset: 0, length: null },
+    { offset: 0, length: 5, maxBytes: 4 },
+  ];
+
+  for (const fields of invalidCases) {
+    await expectError('workspace.read', 'sample.txt', 'unavailable', {
+      uploadUrl: '/upload',
+      maxBytes: 10,
+      ...fields,
+    });
+  }
+  assert.equal(requests.some(r => r.path === '/upload'), false);
+});
+
+test('streamOriginFile validates range bounds, rejects mid-read truncation, and skips file.read for zero-length slices', { skip: !supported }, async t => {
+  const dir = await realpath(await temp(t));
+  const path = join(dir, 'slice.bin');
+  await writeFile(path, 'abcdefghij');
+  const url = new URL('http://127.0.0.1/upload');
+
+  const handle = await fs.open(path, openWorkspaceFlags());
+  try {
+    // Invalid ranges throw limit_exceeded
+    for (const badRange of [
+      { offset: -1, length: 2 },
+      { offset: 0, length: -1 },
+      { offset: 1.5, length: 2 },
+      { offset: 0, length: 2.5 },
+      { offset: 0, length: 6 }, // length > maxBytes(5)
+    ]) {
+      await assert.rejects(
+        streamOriginFile(handle, url, 5, new AbortController().signal, () => {}, async () => assert.fail('must not fetch'), badRange),
+        err => err?.code === 'limit_exceeded',
+      );
+    }
+
+    // Zero-length slice (offset >= size and length === 0) must not call file.read
+    let readCalls = 0;
+    const origRead = handle.read.bind(handle);
+    handle.read = async (...args) => { readCalls++; return origRead(...args); };
+    const uploadedHeaders = [];
+    const okFetch = async (_u, init) => {
+      uploadedHeaders.push(init.headers);
+      return new Response(null, { status: 204 });
+    };
+    await streamOriginFile(handle, url, 5, new AbortController().signal, () => {}, okFetch, { offset: 10, length: 5 });
+    await streamOriginFile(handle, url, 5, new AbortController().signal, () => {}, okFetch, { offset: 0, length: 0 });
+    assert.equal(readCalls, 0);
+    assert.equal(uploadedHeaders.length, 2);
+    for (const headers of uploadedHeaders) {
+      assert.equal(headers['Content-Length'], '0');
+      assert.equal(headers['X-Nia-File-Size'], '0');
+    }
+
+    // Mid-read truncation (bytesRead === 0 before sliceLength satisfied) rejects
+    handle.read = async () => ({ bytesRead: 0, buffer: Buffer.alloc(0) });
+    const drainFetch = async (_u, init) => {
+      for await (const _chunk of init.body) { /* drain */ }
+      return new Response(null, { status: 204 });
+    };
+    await assert.rejects(
+      streamOriginFile(handle, url, 5, new AbortController().signal, () => {}, drainFetch, { offset: 2, length: 4 }),
+      /File changed size/,
+    );
+  } finally {
+    await handle.close();
+  }
 });

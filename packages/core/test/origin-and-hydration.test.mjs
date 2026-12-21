@@ -114,10 +114,10 @@ test('BridgeSupervisor capability negotiation: unscoped, scoped, and invalid cha
   };
 
   assert.equal(await runOnce({ sessionId: session }), `?sessionId=${session}`);
-  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin,external-chat-storage,external-doc-store' : '?capabilities=external-chat-storage,external-doc-store');
+  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin,live-origin-range,external-chat-storage,external-doc-store' : '?capabilities=external-chat-storage,external-doc-store');
 
   delete process.env.NIA_CHAT_STORE_DIR;
-  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin' : '');
+  assert.equal(await runOnce({}), liveOriginSupported ? '?capabilities=live-origin,live-origin-range' : '');
 });
 
 test('BridgeSupervisor + SessionWorker hydrates localPull with history, extraContext, questions, and local attachment paths', async t => {
@@ -418,7 +418,7 @@ test('BridgeSupervisor hydrates pre-existing 0.3.22 disk store end-to-end withou
   const dispatched = [];
   const baseUrl = await server(t, async (req, res, url) => {
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.searchParams.get('capabilities'), liveOriginSupported ? 'live-origin,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store');
+      assert.equal(url.searchParams.get('capabilities'), liveOriginSupported ? 'live-origin,live-origin-range,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store');
       stream = res;
       res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
       return;

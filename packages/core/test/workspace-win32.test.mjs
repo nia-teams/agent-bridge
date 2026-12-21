@@ -281,3 +281,47 @@ test('Windows ChatStore.excludesWorkspaceTarget blocks extended paths and does n
     assert.deepEqual(mock.opens, []);
   }
 });
+
+test('Windows workspaceHandler supports ranged workspace.read on files larger than maxBytes', async t => {
+  const payload = Buffer.from('0123456789abcdef');
+  const bigFile = {
+    ...stats('file', 42n),
+    size: payload.length,
+  };
+  const mock = mockFs(t);
+  const target = w`C:\Work\big.bin`;
+  mock.set(target, bigFile);
+  const open = fs.open;
+  const openHook = t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    return {
+      ...handle,
+      async read(buf, offset, length, position) {
+        const slice = payload.subarray(position, position + length);
+        slice.copy(buf, offset);
+        return { bytesRead: slice.length, buffer: buf };
+      },
+    };
+  });
+  const uploads = [];
+  const fetchImpl = async (_url, init) => {
+    const chunks = [];
+    if (init.body instanceof Uint8Array) chunks.push(init.body);
+    else for await (const chunk of init.body) chunks.push(chunk);
+    uploads.push({ headers: init.headers, body: Buffer.concat(chunks) });
+    return new Response(null, { status: 204 });
+  };
+  syncBuiltinESMExports();
+  try {
+    const handler = workspaceHandler(root, serverUrl, undefined, fetchImpl);
+    const res = await handler({
+      type: 'workspace.read', protocolVersion: 3, requestId: 'win-range',
+      path: 'big.bin', uploadUrl: '/upload', maxBytes: 4, offset: 10, length: 4,
+    }, new AbortController().signal);
+    assert.equal(res, undefined);
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].headers['Content-Length'], '4');
+    assert.equal(uploads[0].headers['X-Nia-File-Size'], '4');
+    assert.deepEqual(uploads[0].body, Buffer.from('abcd'));
+  } finally { openHook.mock.restore(); syncBuiltinESMExports(); }
+});

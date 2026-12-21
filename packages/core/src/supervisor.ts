@@ -52,7 +52,7 @@ export class BridgeSupervisor {
         this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
       }
       const capabilities = [
-        ...(this.workspace ? ['live-origin'] : []),
+        ...(this.workspace ? ['live-origin', 'live-origin-range'] : []),
         ...(this.chatStore ? ['external-chat-storage', 'external-doc-store'] : []),
       ];
       if (capabilities.length) this.capabilities = capabilities;
@@ -74,10 +74,17 @@ export class BridgeSupervisor {
     let result: OriginResult | Record<string, unknown> | undefined;
     if (raw.type === 'workspace.stat' || raw.type === 'workspace.read') {
       const resultType = raw.type === 'workspace.stat' ? 'workspace.stat.result' : 'workspace.read.result';
+      const hasRange = raw.offset !== undefined || raw.length !== undefined;
+      const validRange = !hasRange || (
+        typeof raw.offset === 'number' && Number.isSafeInteger(raw.offset) && raw.offset >= 0
+        && typeof raw.length === 'number' && Number.isSafeInteger(raw.length) && raw.length >= 0
+        && typeof raw.maxBytes === 'number' && raw.length <= raw.maxBytes
+      );
       if (typeof raw.path !== 'string') {
         result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'invalid_path' };
       } else if (raw.type === 'workspace.read' && (typeof raw.uploadUrl !== 'string' || !raw.uploadUrl.trim()
-        || typeof raw.maxBytes !== 'number' || !Number.isSafeInteger(raw.maxBytes) || raw.maxBytes < 0)) {
+        || typeof raw.maxBytes !== 'number' || !Number.isSafeInteger(raw.maxBytes) || raw.maxBytes < 0
+        || !validRange)) {
         result = { type: 'workspace.read.result', protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
       } else if (!this.workspace) {
         result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };

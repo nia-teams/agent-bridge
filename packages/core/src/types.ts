@@ -73,7 +73,7 @@ export interface ThreadMessageFormatInput {
 interface WorkspaceBase { protocolVersion: 3; requestId: string }
 export type WorkspaceRequest = WorkspaceBase & (
   | { type: 'workspace.stat'; path: string }
-  | { type: 'workspace.read'; path: string; uploadUrl: string; maxBytes: number }
+  | { type: 'workspace.read'; path: string; uploadUrl: string; maxBytes: number; offset?: number; length?: number }
 );
 export type WorkspaceErrorCode = 'not_found' | 'invalid_path' | 'forbidden' | 'unavailable';
 export type WorkspaceResult = WorkspaceBase & (
