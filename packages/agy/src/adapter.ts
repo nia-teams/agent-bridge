@@ -39,7 +39,7 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
       toolNames: mcp.toolNames, warn: (message: string) => console.warn(message) });
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
-      hosted: agy.hosted, approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, logger: console, sqlite: undefined,
+      hosted: agy.hosted, hostedModel: Boolean(contract.model?.trim()), approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, logger: console, sqlite: undefined,
       mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,

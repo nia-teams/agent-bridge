@@ -341,8 +341,27 @@ function terminateChild(child, signal = 'SIGTERM') {
   child.kill(signal);
 }
 
+const HOSTED_AGY_MODEL_PREFIXES = [
+  ['gemini-4-hydrogen', 'agy-sandbox/gemini-4-hydrogen'],
+  ['gemini-3.5-flash-lite', 'agy-sandbox/gemini-3.5-flash-lite'],
+  ['gemini-4-neon', 'agy-sandbox/gemini-4-neon'],
+  ['gemini-4-carbon', 'agy-sandbox/gemini-4-carbon'],
+  ['gemini-4-helium', 'agy-sandbox/gemini-helium'],
+  ['gemini-helium', 'agy-sandbox/gemini-helium'],
+];
+
+export function resolveHostedAgyModelKey(rawModel) {
+  if (typeof rawModel !== 'string') return undefined;
+  const normalized = rawModel.trim().toLowerCase();
+  if (!normalized) return undefined;
+  for (const [prefix, modelKey] of HOSTED_AGY_MODEL_PREFIXES) {
+    if (normalized === prefix || normalized.startsWith(`${prefix}-`)) return modelKey;
+  }
+  return undefined;
+}
+
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
-  stateDir, uplink, hosted = false, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
+  stateDir, uplink, hosted = false, hostedModel = false, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
@@ -878,8 +897,11 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
             const { requestId, model, uncachedInput, cachedRead, output, thought, durationMs } = record;
             const opaqueId = requestId.startsWith(`${sid}:`) ? createHash('sha256').update(requestId).digest('hex') : requestId;
             const usage = { requestId: opaqueId, model, uncachedInput, cachedRead, output, thought, durationMs };
-            if (run.stream) emitChild(run, 'usage', usage);
-            else {
+            if (run.stream) {
+              const modelKey = hostedModel ? resolveHostedAgyModelKey(model) : undefined;
+              run.modelKey = modelKey;
+              emitChild(run, 'usage', modelKey ? { ...usage, modelKey } : usage);
+            } else {
               emit('usage', { ...usage, turnId });
               run.inputTokens = uncachedInput + cachedRead;
               if (output > 0 || thought > 0) run.progressed = true;
@@ -1110,7 +1132,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       const detail = formatErrorDetail(error);
       const message = detail ? `AGY subtask failed: ${detail}` : 'AGY subtask failed';
       if (detail) warning(message);
-      emitChild(sub, 'error', { message, ...(errorCode && { errorCode }) });
+      emitChild(sub, 'error', { message, ...(errorCode && { errorCode }), ...(sub.modelKey && { modelKey: sub.modelKey }) });
     }
     emitChild(sub, 'turn_end', { stopReason: status === 'complete' ? 'end_turn' : status });
   }

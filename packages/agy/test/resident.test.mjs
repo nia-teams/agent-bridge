@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { createResidentRunner, formatErrorDetail, isModelNotFoundError } from '../dist/resident.mjs';
+import { createResidentRunner, formatErrorDetail, isModelNotFoundError, resolveHostedAgyModelKey } from '../dist/resident.mjs';
 
 async function waitFor(predicate) {
   for (let i = 0; i < 100; i++) {
@@ -4803,5 +4803,172 @@ test('upgrades split send_message whose first tool_call has no rawInput and prot
 
     send({ id: prompt.id, result: { stopReason: 'end_turn' } });
     await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('resolveHostedAgyModelKey maps whitelisted AGY raw models case-insensitively and ignores unknown models', () => {
+  assert.equal(resolveHostedAgyModelKey('gemini-4-hydrogen'), 'agy-sandbox/gemini-4-hydrogen');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-hydrogen-tiered-high'), 'agy-sandbox/gemini-4-hydrogen');
+  assert.equal(resolveHostedAgyModelKey('  GEMINI-4-HYDROGEN-TIERED-XHIGH  '), 'agy-sandbox/gemini-4-hydrogen');
+  assert.equal(resolveHostedAgyModelKey('gemini-3.5-flash-lite'), 'agy-sandbox/gemini-3.5-flash-lite');
+  assert.equal(resolveHostedAgyModelKey('gemini-3.5-flash-lite-preview'), 'agy-sandbox/gemini-3.5-flash-lite');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-neon'), 'agy-sandbox/gemini-4-neon');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-neon-high'), 'agy-sandbox/gemini-4-neon');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-carbon'), 'agy-sandbox/gemini-4-carbon');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-carbon-low'), 'agy-sandbox/gemini-4-carbon');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-helium'), 'agy-sandbox/gemini-helium');
+  assert.equal(resolveHostedAgyModelKey('gemini-4-helium-high'), 'agy-sandbox/gemini-helium');
+  assert.equal(resolveHostedAgyModelKey('gemini-helium'), 'agy-sandbox/gemini-helium');
+  assert.equal(resolveHostedAgyModelKey('Gemini-Helium-High'), 'agy-sandbox/gemini-helium');
+
+  for (const unknown of [undefined, null, '', '   ', 'claude-opus-4', 'gemini-4-helium2', 'agy-sandbox/gemini-4-neon']) {
+    assert.equal(resolveHostedAgyModelKey(unknown), undefined);
+  }
+});
+
+test('attaches hosted subagent modelKey on usage and error only for whitelisted models in hosted mode', async () => {
+  for (const hostedModel of [true, false]) {
+    const sessionId = 'd'.repeat(24);
+    const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const subMapped = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const subUnknown = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const dir = mkdtempSync(join(tmpdir(), `agy-model-key-${hostedModel ? 'hosted' : 'local'}-`));
+    const events = [], methods = [];
+    const usageByFile = new Map([
+      [`${root}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'main-req', cascadeId: root, rootCascadeId: root, model: 'gemini-4-neon' }) }]],
+      [`${subMapped}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: subMapped, rootCascadeId: root, model: 'gemini-4-hydrogen-tiered-high' }) }]],
+      [`${subUnknown}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: subUnknown, rootCascadeId: root, model: 'gemini-9-unknown' }) }]],
+    ]);
+    const summaries = new Map([
+      [subMapped, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }],
+      [subUnknown, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }],
+    ]);
+    let acp;
+    const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+    const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+    const runner = createResidentRunner({
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, hostedModel,
+      scanMs: 60_000, heartbeatMs: 60_000,
+      uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+      sqlite: {
+        readUsageTail: async () => -1,
+        readUsagePage: async (path, after) => (usageByFile.get(basename(path)) ?? []).filter(row => row.idx > after),
+        readTrajectoryMetadata: async path => {
+          const name = basename(path);
+          if (name === `${subMapped}.db`) return { rootId: root, role: 'Mapped', prompt: 'Mapped task' };
+          if (name === `${subUnknown}.db`) return { rootId: root, role: 'Unknown', prompt: 'Unknown task' };
+        },
+        readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+      },
+      spawnAgy() {
+        acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+        createInterface({ input: acp.stdin }).on('line', line => {
+          const rpc = JSON.parse(line);
+          methods.push(rpc);
+          if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+        });
+        return acp;
+      },
+      logger: { info() {}, warn() {} },
+    });
+    try {
+      const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-sandbox/gemini-4-neon', deliveries: [{ id: 'd1', text: 'Run' }] });
+      await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+      const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+      update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-mapped', title: 'Run invoke_subagent', rawInput: { Role: 'Mapped', Prompt: 'Mapped task' } });
+      update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-mapped', status: 'completed' });
+      update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-unknown', title: 'Run invoke_subagent', rawInput: { Role: 'Unknown', Prompt: 'Unknown task' } });
+      update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-unknown', status: 'completed' });
+      await admitted;
+
+      writeFileSync(join(dir, 'conversations', `${subMapped}.db`), '');
+      writeFileSync(join(dir, 'conversations', `${subUnknown}.db`), '');
+      await runner.scan();
+
+      send({ id: prompt.id, error: { message: 'root prompt failed' } });
+      await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+
+      const mainUsage = events.find(e => e.type === 'usage' && !e.data.subagentToolCallId);
+      const mainError = events.find(e => e.type === 'error' && !e.data.subagentToolCallId);
+      const mappedUsage = events.find(e => e.type === 'usage' && e.data.subagentToolCallId === 'invoke-mapped');
+      const mappedError = events.find(e => e.type === 'error' && e.data.subagentToolCallId === 'invoke-mapped');
+      const unknownUsage = events.find(e => e.type === 'usage' && e.data.subagentToolCallId === 'invoke-unknown');
+      const unknownError = events.find(e => e.type === 'error' && e.data.subagentToolCallId === 'invoke-unknown');
+
+      assert.ok(mainUsage && mainError && mappedUsage && mappedError && unknownUsage && unknownError);
+      assert.equal('modelKey' in mainUsage.data, false);
+      assert.equal('modelKey' in mainError.data, false);
+      assert.equal('modelKey' in unknownUsage.data, false);
+      assert.equal('modelKey' in unknownError.data, false);
+      if (hostedModel) {
+        assert.equal(mappedUsage.data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
+        assert.equal(mappedError.data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
+      } else {
+        assert.equal('modelKey' in mappedUsage.data, false);
+        assert.equal('modelKey' in mappedError.data, false);
+      }
+    } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('clears subagent modelKey when a hosted subagent switches from a whitelisted model to an unknown model before failing', async () => {
+  const sessionId = 'e'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-model-key-switch-'));
+  const events = [], methods = [];
+  const usageRows = [
+    { idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: sub, rootCascadeId: root, model: 'gemini-4-hydrogen-tiered-high' }) },
+    { idx: 1, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: sub, rootCascadeId: root, model: 'gemini-9-unknown' }) },
+  ];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, hostedModel: true,
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async (path, after) => basename(path) === `${sub}.db` ? usageRows.filter(row => row.idx > after) : [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Switcher', prompt: 'Switch task' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-sandbox/gemini-4-neon', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-switch', title: 'Run invoke_subagent', rawInput: { Role: 'Switcher', Prompt: 'Switch task' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-switch', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+
+    send({ id: prompt.id, error: { message: 'root prompt failed' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+
+    const subUsages = events.filter(e => e.type === 'usage' && e.data.subagentToolCallId === 'invoke-switch');
+    const subError = events.find(e => e.type === 'error' && e.data.subagentToolCallId === 'invoke-switch');
+
+    assert.equal(subUsages.length, 2);
+    assert.equal(subUsages[0].data.requestId, 'sub-mapped-req');
+    assert.equal(subUsages[0].data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
+    assert.equal(subUsages[1].data.requestId, 'sub-unknown-req');
+    assert.equal('modelKey' in subUsages[1].data, false);
+    assert.ok(subError);
+    assert.equal('modelKey' in subError.data, false);
   } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
