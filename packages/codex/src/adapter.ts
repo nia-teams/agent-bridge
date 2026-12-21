@@ -113,7 +113,21 @@ export async function createCodexAdapter(options: SessionAdapterOptions, codex: 
   const publish = (turn: Turn, type: string, data: JsonObject = {}) => uplink.emit(type, { ...data, turnId: turn.bridgeId });
   const report = (error: unknown) => codex.onError?.(error instanceof Error ? error : new Error('Codex bridge failed'));
   const approvals = createCodexApprovals(options, codex.credentials, approvalTimeoutMs, message => report(new Error(message)));
-  const heartbeat = setInterval(() => { if (active?.startSeq && !active.cancelled) publish(active, 'heartbeat'); }, 12_000);
+  const heartbeat = setInterval(() => {
+    if (closed) return;
+    if (active?.startSeq && !active.cancelled && !active.signal.aborted) {
+      publish(active, 'heartbeat');
+      for (const subagentToolCallId of active.subagents?.activeToolCallIds() ?? []) {
+        publish(active, 'heartbeat', { subagentToolCallId });
+      }
+    }
+    for (const turn of detached) {
+      if (turn.cancelled) continue;
+      for (const subagentToolCallId of turn.subagents?.activeToolCallIds() ?? []) {
+        publish(turn, 'heartbeat', { subagentToolCallId });
+      }
+    }
+  }, 12_000);
   heartbeat.unref();
 
   function acknowledge(turn: Turn, deliveries: BridgeDelivery[], steered = false) {

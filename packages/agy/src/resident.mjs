@@ -400,11 +400,20 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   let mainIdx = -1, commands = Promise.resolve(), busy = false, closed = false;
   let mainDisplayWaiting = false, mainDisplayBgCount = 0, mainDisplayEpoch = 0;
   const heartbeat = setInterval(() => {
+    if (closed) return;
     if (busy && owningTurn) {
       uplink?.emit('heartbeat', {
         turnId: owningTurn,
         ...(mainDisplayWaiting ? { displayState: 'waiting', backgroundTaskCount: mainDisplayBgCount } : {}),
       });
+    }
+    for (const sub of children.values()) {
+      if (sub.status === 'running' && sub.turnId && sub.link?.toolCallId) {
+        uplink?.emit('heartbeat', {
+          turnId: sub.turnId,
+          subagentToolCallId: sub.link.toolCallId,
+        });
+      }
     }
   }, heartbeatMs);
   heartbeat.unref();

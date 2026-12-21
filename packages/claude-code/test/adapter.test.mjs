@@ -343,3 +343,46 @@ test('unexpected read cleanup rejection fails the turn and releases the queued d
   next.push(...settled(next.prompts[0].uuid));
   await h.idle('queued');
 });
+
+test('emits 12s heartbeat for active subagents and stops after child finishes', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const h = await setup(t), a = await h.begin('sub-hb');
+
+  // Before launching any child: only root heartbeat.
+  let since = h.events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(
+    h.events.slice(since).filter(e => e.type === 'heartbeat').map(e => ({ turnId: e.turnId, subagentToolCallId: e.subagentToolCallId })),
+    [{ turnId: 'sub-hb', subagentToolCallId: undefined }],
+  );
+
+  // While child is active: both root and child receive heartbeat.
+  launch(a);
+  await waitFor(() => h.events.some(e => e.type === 'turn_start' && e.subagentToolCallId === 'child-tool'));
+  since = h.events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(
+    h.events.slice(since).filter(e => e.type === 'heartbeat').map(e => ({ turnId: e.turnId, subagentToolCallId: e.subagentToolCallId })),
+    [
+      { turnId: 'sub-hb', subagentToolCallId: undefined },
+      { turnId: 'sub-hb', subagentToolCallId: 'child-tool' },
+    ],
+  );
+
+  // After child finishes (before root idle): only root heartbeat.
+  done(a);
+  await waitFor(() => h.events.some(e => e.type === 'turn_end' && e.subagentToolCallId === 'child-tool'));
+  since = h.events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(
+    h.events.slice(since).filter(e => e.type === 'heartbeat').map(e => ({ turnId: e.turnId, subagentToolCallId: e.subagentToolCallId })),
+    [{ turnId: 'sub-hb', subagentToolCallId: undefined }],
+  );
+
+  // After root finishes: no heartbeats at all.
+  a.push(result(a.prompts[0].uuid), nativeIdle());
+  await h.idle('sub-hb');
+  since = h.events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(h.events.slice(since).filter(e => e.type === 'heartbeat'), []);
+});

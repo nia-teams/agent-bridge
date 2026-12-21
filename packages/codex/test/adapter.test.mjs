@@ -915,3 +915,95 @@ test('adapter.cancel() during onExit automatic recovery emits one cancelled turn
   assert.equal(events.find(e => e.type === 'turn_end' && e.turnId === 't1')?.stopReason, 'cancelled');
   assert.equal(events.filter(e => e.type === 'idle' && e.turnId === 't1').length, 1);
 });
+
+test('emits 12s heartbeat for active and detached subagents, skipping unstarted or settled children', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const cwd = await temp(t);
+  const codexHome = join(cwd, 'codex');
+  await mkdir(codexHome, { recursive: true });
+
+  const customMock = join(cwd, 'subagent-hb-mock.mjs');
+  const triggerRootDone = join(cwd, 'trigger-root-done');
+  const triggerChildDone = join(cwd, 'trigger-child-done');
+  await writeFile(customMock, `
+    import { existsSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+    let rootDone = false, childDone = false;
+    const poll = setInterval(() => {
+      if (!rootDone && existsSync(${JSON.stringify(triggerRootDone)})) {
+        rootDone = true;
+        write({ method: 'turn/completed', params: { threadId: 'thr-root', turn: { id: 'native-root', status: 'completed', items: [] } } });
+      }
+      if (!childDone && existsSync(${JSON.stringify(triggerChildDone)})) {
+        childDone = true;
+        write({ method: 'turn/completed', params: { threadId: 'thr-child', turn: { id: 'native-child', status: 'completed', items: [] } } });
+        clearInterval(poll);
+      }
+    }, 10);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') write({ id: msg.id, result: {} });
+      else if (msg.method === 'thread/start') write({ id: msg.id, result: { thread: { id: 'thr-root' }, model: 'fixture' } });
+      else if (msg.method === 'turn/start') {
+        write({ method: 'turn/started', params: { threadId: 'thr-root', turn: { id: 'native-root', status: 'inProgress', items: [] } } });
+        write({ id: msg.id, result: { turn: { id: 'native-root', status: 'inProgress', items: [] } } });
+        write({
+          method: 'item/started',
+          params: {
+            threadId: 'thr-root', turnId: 'native-root',
+            item: { type: 'collabAgentToolCall', id: 'sub-call-1', tool: 'spawnAgent', senderThreadId: 'thr-root', receiverThreadIds: ['thr-child'], prompt: 'Long task' },
+          },
+        });
+        write({
+          method: 'item/started',
+          params: {
+            threadId: 'thr-root', turnId: 'native-root',
+            item: { type: 'subAgentActivity', id: 'sub-unstarted', kind: 'started', agentThreadId: 'thr-unstarted' },
+          },
+        });
+        write({ method: 'turn/started', params: { threadId: 'thr-child', turn: { id: 'native-child', status: 'inProgress', items: [] } } });
+      }
+    }
+  `, { mode: 0o755 });
+
+  const events = [];
+  const adapter = await createCodexAdapter({
+    sessionId: session, baseUrl: 'http://localhost:8080', tokenFile: join(cwd, 'token'),
+    contract: { systemPrompt: '', tools: [], eventSeq: 0 },
+    uplink: { emit: (type, fields) => { events.push({ type, ...fields }); return events.length; }, waitForAck: async () => {} },
+  }, { binary: customMock, cwd, stateDir: cwd, codexHome });
+  t.after(() => adapter.close());
+
+  await adapter.dispatch({ type: 'dispatch', sessionId: session, turnId: 't-hb', deliveries: [{ id: 'd1', text: 'go' }] }, new AbortController().signal);
+  await waitFor(() => events.some(e => e.type === 'turn_start' && e.subagentToolCallId === 'sub-call-1'));
+  await waitFor(() => events.some(e => e.type === 'tool_call_start' && e.toolCallId === 'sub-unstarted'));
+
+  // 1) Root active + started child + unstarted child: root and started child get heartbeat; unstarted child does NOT.
+  let since = events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(
+    events.slice(since).filter(e => e.type === 'heartbeat').map(e => ({ turnId: e.turnId, subagentToolCallId: e.subagentToolCallId })),
+    [
+      { turnId: 't-hb', subagentToolCallId: undefined },
+      { turnId: 't-hb', subagentToolCallId: 'sub-call-1' },
+    ],
+  );
+
+  // 2) Root finishes while child continues (detached turn): ONLY detached started child gets heartbeat.
+  await writeFile(triggerRootDone, '1');
+  await waitFor(() => events.some(e => e.type === 'idle' && e.turnId === 't-hb'));
+  since = events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(
+    events.slice(since).filter(e => e.type === 'heartbeat').map(e => ({ turnId: e.turnId, subagentToolCallId: e.subagentToolCallId })),
+    [{ turnId: 't-hb', subagentToolCallId: 'sub-call-1' }],
+  );
+
+  // 3) Child finishes: no heartbeats emitted for settled child.
+  await writeFile(triggerChildDone, '1');
+  await waitFor(() => events.some(e => e.type === 'turn_end' && e.subagentToolCallId === 'sub-call-1'));
+  since = events.length;
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(events.slice(since).filter(e => e.type === 'heartbeat'), []);
+});

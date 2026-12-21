@@ -92,6 +92,10 @@ export class Subagents {
 
   get running() { return [...this.children.values()].some(child => !child.terminal); }
 
+  activeToolCallIds(): string[] {
+    return [...this.children.values()].flatMap(child => !child.terminal && child.startSeq ? [child.toolCallId] : []);
+  }
+
   runningTurns() {
     return [...this.children].flatMap(([threadId, child]) => !child.terminal && child.nativeId ? [{ threadId, turnId: child.nativeId }] : []);
   }

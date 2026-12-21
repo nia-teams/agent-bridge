@@ -732,3 +732,44 @@ test('Round 2 regressions (P1-1, P2-1, P2-2): exact surrogate-pair binary search
   assert.ok(afterCompact);
   assert.equal(afterCompact.message.content, 'Works cleanly');
 });
+
+test('BridgeMessageAssembler and HttpUplink pass through subagent heartbeat without polluting message streams', async t => {
+  const assembler = new BridgeMessageAssembler();
+  assembler.process('turn_start', { turnId: 't-hb', subagentToolCallId: 'sub-hb', deliveryIds: [], model: 'child-m' }, 100);
+  assembler.process('text_delta', { turnId: 't-hb', subagentToolCallId: 'sub-hb', delta: 'Part 1 ' }, 101);
+  const hbOut = assembler.process('heartbeat', { turnId: 't-hb', subagentToolCallId: 'sub-hb' }, 102);
+  assert.deepEqual(hbOut, [{ type: 'heartbeat', data: { turnId: 't-hb', subagentToolCallId: 'sub-hb' } }]);
+  assembler.process('text_delta', { turnId: 't-hb', subagentToolCallId: 'sub-hb', delta: 'Part 2' }, 103);
+  const endOut = assembler.process('turn_end', { turnId: 't-hb', subagentToolCallId: 'sub-hb', stopReason: 'end_turn' }, 104);
+  const assembledMsg = endOut.find(e => e.type === 'message');
+  assert.ok(assembledMsg);
+  assert.equal(assembledMsg.data.subagentToolCallId, 'sub-hb');
+  assert.equal(assembledMsg.data.message.content, 'Part 1 Part 2');
+  assert.equal(assembler.flushAll(105).length, 0);
+
+  // Also verify standalone subagent heartbeat without prior turn_start creates no draft or message.
+  const standaloneOut = assembler.process('heartbeat', { turnId: 't-hb-2', subagentToolCallId: 'sub-unknown' }, 106);
+  assert.deepEqual(standaloneOut, [{ type: 'heartbeat', data: { turnId: 't-hb-2', subagentToolCallId: 'sub-unknown' } }]);
+  assert.equal(assembler.flushAll(107).length, 0);
+
+  // End-to-end through HttpUplink to /api/bridge/events.
+  const { uplink, allEvents } = await createUplinkHarness(t);
+  uplink.emit('turn_start', { turnId: 't-up', deliveryIds: ['d1'], model: 'root-m' });
+  uplink.emit('turn_start', { turnId: 't-up', subagentToolCallId: 'sub-up', deliveryIds: [], model: 'child-m' });
+  uplink.emit('turn_end', { turnId: 't-up', stopReason: 'end_turn' });
+  uplink.emit('idle', { turnId: 't-up' });
+  uplink.emit('text_delta', { turnId: 't-up', subagentToolCallId: 'sub-up', delta: 'Hello ' });
+  uplink.emit('heartbeat', { turnId: 't-up', subagentToolCallId: 'sub-up' });
+  uplink.emit('text_delta', { turnId: 't-up', subagentToolCallId: 'sub-up', delta: 'world' });
+  const endSeq = uplink.emit('turn_end', { turnId: 't-up', subagentToolCallId: 'sub-up', stopReason: 'end_turn' });
+  await uplink.waitForAck(endSeq);
+
+  const hbEvents = allEvents.filter(e => e.type === 'heartbeat');
+  assert.equal(hbEvents.length, 1);
+  assert.equal(hbEvents[0].turnId, 't-up');
+  assert.equal(hbEvents[0].subagentToolCallId, 'sub-up');
+
+  const childMsgs = allEvents.filter(e => e.type === 'message' && e.subagentToolCallId === 'sub-up');
+  assert.equal(childMsgs.length, 1);
+  assert.equal(childMsgs[0].message.content, 'Hello world');
+});

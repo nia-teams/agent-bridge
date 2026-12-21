@@ -288,6 +288,10 @@ export class ClaudeTranscript {
     frames.push(frame);
   }
 
+  activeChildIds(): string[] {
+    return [...this.children.keys()];
+  }
+
   finishChildren(reason: ChildResult) {
     this.early.clear();
     for (const id of [...this.children.keys()].reverse()) this.finishChild(id, reason);

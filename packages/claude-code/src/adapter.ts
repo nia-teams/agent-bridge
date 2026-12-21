@@ -66,7 +66,11 @@ export async function createClaudeAdapter(options: SessionAdapterOptions, claude
     return turn.id;
   } });
   const heartbeat = setInterval(() => {
-    if (active && !active.abort.signal.aborted) publish(active.id, 'heartbeat');
+    if (closed || !active || active.abort.signal.aborted) return;
+    publish(active.id, 'heartbeat');
+    for (const subagentToolCallId of active.transcript.activeChildIds()) {
+      publish(active.id, 'heartbeat', { subagentToolCallId });
+    }
   }, 12_000).unref();
 
   function accept(turn: Turn, seen: Set<string>, deliveries: BridgeDelivery[], steer: boolean) {

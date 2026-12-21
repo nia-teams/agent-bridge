@@ -388,7 +388,8 @@ test('streams steers, late tool receipts and child activity; gates MCP access on
     await waitFor(() => events.some(event => event.data.delta === 'After root idle'));
     subIdle = true;
     await waitFor(() => !runner.isActive());
-    const childEvents = events.filter(event => event.data.subagentToolCallId === 'invoke-1');
+    const childEvents = events.filter(event => event.data.subagentToolCallId === 'invoke-1' && event.type !== 'heartbeat');
+    assert.ok(events.some(event => event.type === 'heartbeat' && event.data.subagentToolCallId === 'invoke-1'));
     assert.deepEqual(childEvents.map(event => event.type), ['turn_start', 'thinking_start', 'thinking_delta', 'thinking_end', 'text_delta', 'text_delta', 'turn_end']);
     assert.equal(childEvents[0].data.meta.task, 'Review imports');
     assert.equal(childEvents[4].data.delta, 'Child reply');
@@ -4970,5 +4971,155 @@ test('clears subagent modelKey when a hosted subagent switches from a whiteliste
     assert.equal('modelKey' in subUsages[1].data, false);
     assert.ok(subError);
     assert.equal('modelKey' in subError.data, false);
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('emits subagent heartbeat while root is idle and stops after child retires', async () => {
+  const sessionId = 'd'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sub-hb-idle-'));
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  const events = [], methods = [];
+  const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 30, heartbeatMs: 25,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Long task' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Long task' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed' });
+    await admitted;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // Finish root turn so busy becomes false while child is still active.
+    send({ id: prompt.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'idle' && e.data.turnId === 'turn1'));
+
+    const afterIdleIdx = events.length;
+    await waitFor(() => events.slice(afterIdleIdx).some(
+      e => e.type === 'heartbeat' && e.data.turnId === 'turn1' && e.data.subagentToolCallId === 'invoke-1',
+    ));
+    // Root is idle, so no root heartbeat (without subagentToolCallId) should be emitted after idle.
+    const postIdleHeartbeats = events.slice(afterIdleIdx).filter(e => e.type === 'heartbeat');
+    assert.ok(postIdleHeartbeats.length >= 1);
+    assert.ok(postIdleHeartbeats.every(e => e.data.turnId === 'turn1' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // Retire the child and verify no further subagent heartbeats are emitted.
+    summaries.set(sub, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1'));
+    const afterRetireIdx = events.length;
+    await sleep(90);
+    assert.deepEqual(
+      events.slice(afterRetireIdx).filter(e => e.type === 'heartbeat'),
+      [],
+    );
+  } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('does not emit subagent heartbeat for unlinked or settled children', async () => {
+  const sessionId = 'e'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const unlinkedSub = '11111111-1111-4111-8111-111111111111';
+  const linkedSub = '22222222-2222-4222-8222-222222222222';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sub-hb-guard-'));
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  const events = [], methods = [];
+  const summaries = new Map([
+    [unlinkedSub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }],
+    [linkedSub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }],
+  ]);
+  let acp;
+  const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 25,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => {
+        if (basename(path) === `${unlinkedSub}.db`) return { rootId: root, role: 'Unlinked', prompt: 'No invocation yet' };
+        if (basename(path) === `${linkedSub}.db`) return { rootId: root, role: 'Linked', prompt: 'Cancel me' };
+      },
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => summaries.has(id)).map(id => [id, summaries.get(id)])),
+    },
+    spawnAgy() {
+      acp = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() { queueMicrotask(() => this.emit('exit')); } });
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        methods.push(rpc);
+        if (rpc.id && rpc.method !== 'session/prompt') send({ id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+  try {
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', deliveries: [{ id: 'd1', text: 'Run' }] });
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
+    const prompt = methods.find(rpc => rpc.method === 'session/prompt');
+    update(root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } });
+    await admitted;
+
+    // 1) Unlinked child: discovered into children while root is busy, without any invoke_subagent link.
+    writeFileSync(join(dir, 'conversations', `${unlinkedSub}.db`), '');
+    await runner.scan();
+    await waitFor(() => methods.some(rpc => rpc.method === 'session/load' && rpc.params.sessionId === unlinkedSub));
+    const rootHbBefore = events.filter(e => e.type === 'heartbeat' && !e.data.subagentToolCallId).length;
+    await waitFor(() => events.filter(e => e.type === 'heartbeat' && !e.data.subagentToolCallId).length >= rootHbBefore + 2);
+    assert.deepEqual(
+      events.filter(e => e.type === 'heartbeat' && e.data.subagentToolCallId),
+      [],
+      'unlinked child must not emit heartbeat',
+    );
+
+    // 2) Linked child that gets settled (cancelled) while DB still reports running (still in children map).
+    update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-2', title: 'Run invoke_subagent', rawInput: { Role: 'Linked', Prompt: 'Cancel me' } });
+    update(root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-2', status: 'completed' });
+    writeFileSync(join(dir, 'conversations', `${linkedSub}.db`), '');
+    await runner.scan();
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-2'));
+    await waitFor(() => events.some(e => e.type === 'heartbeat' && e.data.subagentToolCallId === 'invoke-2'));
+
+    // Cancel turn: settles children immediately (sub.status = 'cancelled', emits turn_end) even while DB is still RUNNING.
+    const cancelled = runner.accept({ type: 'cancel', sessionId, turnId: 'turn1' });
+    send({ id: prompt.id, result: { stopReason: 'cancelled' } });
+    await cancelled;
+    await waitFor(() => events.some(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-2'));
+
+    const afterSettleIdx = events.length;
+    await sleep(90);
+    assert.deepEqual(
+      events.slice(afterSettleIdx).filter(e => e.type === 'heartbeat' && e.data.subagentToolCallId),
+      [],
+      'settled child must not emit heartbeat',
+    );
   } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
