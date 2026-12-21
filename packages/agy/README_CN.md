@@ -60,6 +60,8 @@ nia-agy start --foreground --session "$SESSION_ID" \
 
 `--session` 接受 24 位十六进制的 Nia Teams 会话 ID。指定会话时，Token 文件依次取 `--token-file`、`NIA_MCP_TOKEN_FILE` 和存在的 `/var/run/nia/mcp/token`。选中挂载文件后，不使用本地配对凭证；每次 HTTP 请求读取该文件。若未选中文件，则用已保存的配对凭证刷新 Token。省略 `--session` 时，使用本地配对，接收该 Agent 各会话的投递。宿主仍需具备可用的 AGY 登录。
 
+使用挂载 Token 的单会话沙箱只在新建 AGY 对话时追加 Nia 提示词。恢复时沿用开头的提示词和历史；修改开场提示词后，需新建对话才能生效。服务端提供原生 Skill 清单时，AGY 直接读取工作区 `AGENTS.md`，并从原生入口发现清单中的中央和本地 Skill。已有内嵌索引的对话沿用原索引直到结束。
+
 ## 命令与环境变量
 
 | 命令 | 参数与用途 |

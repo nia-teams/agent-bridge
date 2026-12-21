@@ -38,6 +38,8 @@ The supervisor owns one stream and creates workers on demand. Pass `sessionId` f
 
 `contract.systemPrompt` and optional `contract.model` belong to Nia Teams. Give the runtime the supplied instructions and consult the contract's `BridgeTool` schemas for available collaboration actions. Use `HttpUplink.mcpCall` for callers that own an uplink, or `callBridgeTool` with a `BridgeHttp` client, session ID and `ToolCall`. A `ToolResult` contains a string or an array of content objects and may set `isError`.
 
+A runner that supports native Skill discovery may opt in with `requestNativeSkills(sessionId)`. When the server returns `contract.nativeSkills`, the runner supplies workspace rules and the selected Skill directories to the runtime. Otherwise the server supplies the inline prompt.
+
 ## Pairing and credentials
 
 Use `pairHost` to surface a browser pairing URL in your UI, or `runPairingCli` to print it. Use `connectWithWeChat` for QR registration and GroupChat invitations. `PairOptions` and `ConnectOptions` allow an explicit server and config directory. Both accept optional client branding fields `clientName` and `avatar`; branding is sent at registration, not on bearer token refresh.

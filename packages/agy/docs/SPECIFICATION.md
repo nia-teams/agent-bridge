@@ -16,7 +16,7 @@ Other requests create an `agent_bridge:<teamId>:<uuid>` card with verification t
 
 ## Initialization and session setup
 
-The first request is `initialize` with `protocolVersion: 1`, `clientCapabilities: {}`, and `clientInfo` naming `nia-agy`. `session/new` and `session/resume` use the working directory and the same stdio MCP descriptor. If the contract supplies a nonempty system prompt it is appended using `_meta.antigravity.systemPrompt.append`.
+The first request is `initialize` with `protocolVersion: 1`, `clientCapabilities: {}`, and `clientInfo` naming `nia-agy`. `session/new` and `session/resume` use the working directory and the same stdio MCP descriptor. A nonempty contract prompt is passed to `session/new` using `_meta.antigravity.systemPrompt.append`. With `--session` and a mounted token, `session/resume` omits that append: AGY persists the opening prompt. Paired hosts keep their existing behavior.
 
 ```json
 {
@@ -42,6 +42,12 @@ The first request is `initialize` with `protocolVersion: 1`, `clientCapabilities
 ```
 
 The actual MCP `command` is the running Node executable (`process.execPath`). `session/resume` adds the saved AGY `sessionId`, which is a UUID-shaped conversation ID. The adapter stores it in `<stateDir>/sessions/<Nia session ID>`; a resume response may omit the ID, in which case the saved one is reused. A `Session not found` error permits `session/new`; other resume errors fail setup. When the contract selects a model, or falls back to `AgyAdapterOptions.model` (`--model` / `NIA_AGY_DEFAULT_MODEL`) when the contract omits one, the adapter applies `session/set_model` with `{ sessionId, modelId }` after removing the `agy-sandbox/` prefix if present.
+
+## Hosted skill discovery
+
+For a scoped token-file session the CLI requests `nativeSkills=1` on the full session contract unless a saved conversation already uses an inline index. With a `nativeSkills` response, it atomically writes `~/.gemini/nia-<sessionId>/config/skills.json` before launching ACP. `managed` directory names select `/managed-skills` and `local` names select `<cwd>/skills`. Empty lists omit their roots: an empty `include_only` would expose every entry. AGY reads `AGENTS.md` from the working directory. No files are created in the workspace.
+
+`--gemini-dir .gemini/nia-<sessionId> --app-data-dir ../antigravity-cli` isolates the config for this session and retains the original app data, credentials and conversation IDs. The worker refreshes the manifest when it is recreated. A missing `nativeSkills` field on a new conversation selects the original inline contract. A previously negotiated conversation keeps its last local manifest if an older server omits the field on resume; explicitly empty arrays always clear the selection.
 
 ## Prompts and event uplink
 

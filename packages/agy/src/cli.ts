@@ -8,6 +8,7 @@ import {
   resolveChatStoreDir, runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createAgyAdapter } from './adapter.js';
+import { acceptsNativeSkills } from './native-skills.js';
 import { clientBranding } from './branding.js';
 import { findSupportedAgy } from './version.js';
 
@@ -83,8 +84,9 @@ export async function main(argv: string[]): Promise<void> {
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
+          requestNativeSkills: scopedTokenFile ? id => acceptsNativeSkills(dir, id) : undefined,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
-          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, model, dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
+          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, model, hosted: Boolean(scopedTokenFile), dangerouslySkipPermissions: values['dangerously-skip-permissions'] }),
         });
         const stop = () => { void supervisor.close().catch(onError); void refresher?.close().catch(onError); };
         signal.addEventListener('abort', stop, { once: true });

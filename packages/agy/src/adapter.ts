@@ -5,6 +5,7 @@ import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-
 import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { createAgyApprovals } from './approval.mjs';
 import { createResidentRunner } from './resident.mjs';
+import { prepareNativeSkills } from './native-skills.js';
 import { ensureSearchWebHook } from './search-web-hook.js';
 
 export interface AgyAdapterOptions {
@@ -16,6 +17,7 @@ export interface AgyAdapterOptions {
   model?: string;
   dangerouslySkipPermissions?: boolean;
   approvalTimeoutMs?: number;
+  hosted?: boolean;
   credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
 }
 export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyAdapterOptions): Promise<SessionAdapter> {
@@ -25,7 +27,9 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
   const hooksDir = agy.agyHome
     ? join(basename(dirname(agy.agyHome)) === '.gemini' ? dirname(agy.agyHome) : agy.agyHome, 'config')
     : join(homedir(), '.gemini', 'config');
-  await ensureSearchWebHook(hooksDir);
+  const native = agy.hosted
+    ? await prepareNativeSkills(agy.stateDir, sessionId, contract.nativeSkills, cwd) : undefined;
+  await ensureSearchWebHook(native?.configDir ?? hooksDir);
   let runner: ReturnType<typeof createResidentRunner> | undefined;
   const mcp = await createMcpSession({ tools: contract.tools, getTurnId: async () => {
     if (!runner) throw new Error('AGY runner unavailable');
@@ -35,13 +39,13 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
       toolNames: mcp.toolNames, warn: (message: string) => console.warn(message) });
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
-      approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, logger: console, sqlite: undefined,
+      hosted: agy.hosted, approval, approvalTimeoutMs: agy.approvalTimeoutMs, dangerouslySkipPermissions: agy.dangerouslySkipPermissions, heartbeatMs: 12_000, logger: console, sqlite: undefined,
       mcpServer: { name: 'nia', command: process.execPath, args: [mcpEntry], env: Object.entries({
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,
       }).map(([name, value]) => ({ name, value })) },
       spawnAgy: (args: string[]) => {
-        const command = executableCommand(agy.binary, args);
+        const command = executableCommand(agy.binary, native ? [...args, ...native.args] : args);
         return spawn(command.file, command.args, { ...command.options, cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
       },
     });

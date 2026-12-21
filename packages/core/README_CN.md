@@ -38,6 +38,8 @@ Agent 的标准输入输出 MCP -> 本地目录与轮次查询 -> Nia Teams HTTP
 
 `contract.systemPrompt` 和可选的 `contract.model` 由 Nia Teams 提供。将收到的指令交给运行时，按 `BridgeTool` 的参数定义调用协作工具。持有上行实例的调用方可用 `HttpUplink.mcpCall`；也可将 `BridgeHttp`、会话 ID 和 `ToolCall` 传给 `callBridgeTool`。`ToolResult` 包含字符串或内容对象数组，并可带 `isError`。
 
+支持原生 Skill 发现的运行时可通过 `requestNativeSkills(sessionId)` 申请清单。服务端返回 `contract.nativeSkills` 时，由运行时加载工作区规则和清单内的 Skill 目录；未返回时，使用服务端内嵌的提示词。
+
 ## 配对与凭证
 
 用 `pairHost` 在界面显示浏览器配对链接，或用 `runPairingCli` 打印链接。微信扫码与群聊邀请使用 `connectWithWeChat`。`PairOptions` 和 `ConnectOptions` 可指定服务器和配置目录，也可传入客户端名称 `clientName` 和图标 `avatar`。名称和图标随注册请求发送，不随 Bearer Token 刷新。

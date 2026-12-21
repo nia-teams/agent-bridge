@@ -15,9 +15,9 @@ for (const scenario of ['between turns', 'auth expired', 'multiple rotations', '
   const rotate = token => writeFileSync(tokenFile, JSON.stringify({ token: { access_token: token, expiry: new Date(Date.now() + 3_600_000).toISOString(), ...(mac ? { refresh_token: 'agy-owned' } : {}) } }));
   rotate('first');
   const cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  const events = [], prompts = [], methods = [];
+  const events = [], prompts = [], methods = [], appends = [];
   let children = 0;
-  const runner = createResidentRunner({ sessionId: session, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 15,
+  const runner = createResidentRunner({ hosted: !mac, sessionId: session, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 15,
     uplink: { emit: (type, data) => events.push({ type, ...data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {
@@ -29,6 +29,7 @@ for (const scenario of ['between turns', 'auth expired', 'multiple rotations', '
       createInterface({ input: child.stdin }).on('line', line => {
         const rpc = JSON.parse(line);
         methods.push(rpc.method);
+        if (rpc.method === 'session/new' || rpc.method === 'session/resume') appends.push(rpc.params._meta?.antigravity?.systemPrompt?.append);
         if (rpc.method !== 'session/prompt') { send({ id: rpc.id, result: { sessionId: cascadeId } }); return; }
         prompts.push(rpc);
         if (scenario === 'quota exhausted') { send({ id: rpc.id, error: { message: 'HTTP 429' } }); return; }
@@ -54,7 +55,7 @@ for (const scenario of ['between turns', 'auth expired', 'multiple rotations', '
       return child;
     },
   });
-  const dispatch = (n) => runner.accept({ type: 'dispatch', sessionId: session, turnId: `turn-${n}`, deliveries: [{ id: `d-${n}`, text: 'task' }] });
+  const dispatch = (n) => runner.accept({ type: 'dispatch', sessionId: session, systemPrompt: 'opening instructions', turnId: `turn-${n}`, deliveries: [{ id: `d-${n}`, text: 'task' }] });
   try {
     await dispatch(1);
     await waitFor(() => events.some(event => event.type === 'idle' && event.turnId === 'turn-1'));
@@ -69,6 +70,7 @@ for (const scenario of ['between turns', 'auth expired', 'multiple rotations', '
     const expectedChildren = scenario === 'multiple rotations' ? 3 : (!mac && scenario !== 'quota exhausted' ? 2 : 1);
     assert.equal(children, expectedChildren);
     assert.equal(methods.filter(method => method === 'session/resume').length, expectedChildren - 1);
+    assert.deepEqual(appends, ['opening instructions', ...Array(expectedChildren - 1).fill(undefined)]);
     assert.equal(prompts.length, scenario === 'quota exhausted' ? 1 : scenario === 'multiple rotations' ? 3 : 2);
   } finally { await runner.close(); }
 });

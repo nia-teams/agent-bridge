@@ -342,7 +342,7 @@ function terminateChild(child, signal = 'SIGTERM') {
 }
 
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
-  stateDir, uplink, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
+  stateDir, uplink, hosted = false, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
@@ -1265,7 +1265,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       try { saved = readFileSync(cursor, 'utf8').trim(); } catch (err) { if (err.code !== 'ENOENT') throw err; }
       if (isCascadeId(saved)) {
         try {
-          const result = await request('session/resume', { sessionId: saved, ...baseParams(cmd.systemPrompt) });
+          // Hosted AGY persists the opening append. Re-appending stacks it with the saved prompt.
+          const result = await request('session/resume', { sessionId: saved, ...baseParams(hosted ? undefined : cmd.systemPrompt) });
           cascadeId = result.sessionId ?? saved;
         } catch (error) { if (!isMissingSession(error)) throw error; }
         checkCurrent();

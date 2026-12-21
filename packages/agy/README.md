@@ -60,6 +60,8 @@ nia-agy start --foreground --session "$SESSION_ID" \
 
 `--session` takes a 24-character hexadecimal Nia Teams session ID. With `--session`, token file selection is `--token-file`, then `NIA_MCP_TOKEN_FILE`, then `/var/run/nia/mcp/token` if present. When selected, the mounted token replaces local pairing credentials and is reread for each HTTP request. If none is selected, scoped startup uses the saved pairing and refreshes its own token. Without `--session`, the bridge uses local pairing and receives deliveries across the Agent's sessions. The host still needs a working AGY sign-in.
 
+In a single-session sandbox with a mounted token, the bridge appends the Nia prompt only when creating an AGY conversation. Resume reuses the original prompt and conversation history. Start a new conversation for changes to the opening prompt. When the server supplies a native Skills list, AGY reads workspace `AGENTS.md` and discovers the selected managed and local Skills directly. A conversation created with the old inline index keeps that index until it ends.
+
 ## Commands and environment
 
 | Command | Options and behavior |

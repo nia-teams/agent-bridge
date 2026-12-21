@@ -63,7 +63,9 @@ data: {"sessionId":"0123456789abcdef01234567","turnId":"turn-1","eventSeq":4,"de
 
 ## Session contract
 
-`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, effort?, eventSeq?, issuer?, teamId?, groupChatId? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events. `GET /api/bridge/contract?sessionId=<id>&toolsOnly=1` fetches the current `tools` array for live MCP catalog refresh using a 30-second deadline and a single retry after HTTP `401` rereading the token file.
+`GET /api/bridge/contract?sessionId=<id>` returns `{ systemPrompt, tools, model?, effort?, eventSeq?, issuer?, teamId?, groupChatId?, nativeSkills? }`. Each tool is `{ name, description, inputSchema, namespace, deferLoading }`, with `inputSchema` a JSON object and `deferLoading` a boolean. The worker caches the contract for its lifetime. If neither a delivery nor the scoped stream supplies an event cursor, the worker requires `eventSeq` from the contract before emitting events. `GET /api/bridge/contract?sessionId=<id>&toolsOnly=1` fetches the current `tools` array for live MCP catalog refresh using a 30-second deadline and a single retry after HTTP `401` rereading the token file.
+
+When `requestNativeSkills(sessionId)` returns true, the full request includes `&nativeSkills=1`. Only a supporting runtime should opt in. A response with `nativeSkills: { managed: string[], local: string[] }` delegates workspace `AGENTS.md` and Skill discovery to the adapter rather than including them in `systemPrompt`. Both arrays consist of directory names, not paths. Empty arrays mean no entries. A server that does not negotiate this option sends the ordinary inline contract. The tools-only request is unchanged.
 
 ## TaskBar approval cards
 

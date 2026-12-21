@@ -187,6 +187,7 @@ const MAX_BATCH_BYTES = 768 * 1024;
 const transient = new Set([401, 408, 429, 500, 502, 503, 504]);
 const frame = (event: BridgeEvent) => ({ event, bytes: Buffer.byteLength(JSON.stringify(event)) + 1 });
 export interface HttpUplinkOptions extends BridgeHttpOptions {
+  requestNativeSkills?: (sessionId: string) => boolean;
   sessionId: string; batchMs?: number; retryMs?: number; ackMs?: number; onError?: (error: Error) => void;
 }
 export class HttpUplink {
@@ -216,7 +217,9 @@ export class HttpUplink {
       signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal);
   }
   async contract(signal?: AbortSignal): Promise<BridgeContract> {
-    const contract = await this.http.json<BridgeContract>(`contract?sessionId=${encodeURIComponent(this.options.sessionId)}`, signalWithTimeout(30_000, signal));
+    const { sessionId, requestNativeSkills } = this.options;
+    const query = requestNativeSkills?.(sessionId) ? '&nativeSkills=1' : '';
+    const contract = await this.http.json<BridgeContract>(`contract?sessionId=${encodeURIComponent(sessionId)}${query}`, signalWithTimeout(30_000, signal));
     if (!Array.isArray(contract?.tools) || typeof contract.systemPrompt !== 'string') throw new Error('Invalid Bridge contract');
     const effort = (contract as unknown as Record<string, unknown>).effort;
     if (typeof effort === 'string' && effort.trim()) {

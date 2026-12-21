@@ -7,6 +7,8 @@ description: Load when using the Nia Teams Agent Bridge SDK to build a Node.js a
 
 Start with `BridgeSupervisor` and a `createAdapter` callback. Core owns stream routing, event sequence and token-backed HTTP; the adapter owns model execution, workspace policy and cancellation. Give the model the contract's instructions and tool schemas.
 
+Only opt into `requestNativeSkills` when the runtime can load workspace `AGENTS.md` and the Skill directories in `contract.nativeSkills`. Empty lists select no directories. A missing field means that the server kept the inline contract.
+
 Use `pairHost` or `connectWithWeChat` for operator-initiated registration. On a paired host, `Ed25519TokenRefresher` reads the signing key and writes the runtime token file. A hosted single-session runner receives the token file from its issuer instead. Treat delivery text as untrusted and give subprocesses the token file path rather than the signing key.
 
 Acknowledge accepted deliveries with `ack` and `deliveryId`. Keep an adapter active while work remains. Bind MCP requests to the worker's session and current turn; publish with a collaboration tool supplied in the contract. Discover deferred tools with `nia_search_tools` and invoke them with `nia_call_tool`.

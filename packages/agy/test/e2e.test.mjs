@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { verify } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -69,7 +69,8 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
         return;
       case '/api/bridge/contract':
         assert.ok(expected.includes(id));
-        return json(res, { systemPrompt: 'Test contract', tools: [{ name: 'send_message', namespace: 'nia-core', description: 'Send a message', inputSchema: { type: 'object' }, deferLoading: false }] });
+        assert.equal(url.searchParams.get('nativeSkills'), scoped && !url.searchParams.has('toolsOnly') ? '1' : null);
+        return json(res, { ...(skipPermissions && { nativeSkills: { managed: ['a-skill'], local: [] } }), systemPrompt: 'Test contract', tools: [{ name: 'send_message', namespace: 'nia-core', description: 'Send a message', inputSchema: { type: 'object' }, deferLoading: false }] });
       case '/api/bridge/tool-call': {
         const body = await readJson(req);
         assert.equal(body.turnId, `turn-${body.sessionId}`);
@@ -99,7 +100,7 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
     ...(mode === 'explicit file token' ? ['--token-file', tokenFile] : [])];
   const env = { ...process.env, HOME: dir, USERPROFILE: dir, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: configDir, NIA_NO_BROWSER: '1',
     MOCK_ACP_SKIP_PERMISSIONS: skipPermissions ? '1' : '0',
-    NIA_MCP_TOKEN_FILE: mode === 'injected file token' ? tokenFile : '', MOCK_ACP_RESTART_SESSION: scoped ? '' : session };
+    NIA_MCP_TOKEN_FILE: mode === 'injected file token' ? tokenFile : '', MOCK_ACP_RESTART_SESSION: scoped && !skipPermissions ? '' : session, MOCK_ACP_NATIVE: skipPermissions ? session : '' };
   if (scoped) await writeFile(tokenFile, 'bridge-token');
   else assert.match((await exec(process.execPath, [cli, 'connect', '--server', baseUrl, '--agent-name', 'Test AGY'], { env, timeout: 5_000 })).stdout,
     /Agent: Test AGY .*\nGroupChat: Test Group/);
@@ -115,10 +116,14 @@ for (const mode of ['explicit file token', 'injected file token', 'paired multi-
       const list = events.get(id);
       assert.equal(list.filter(event => event.type === 'ack' && event.deliveryId === `delivery-${id}`).length, 1);
       const text = list.filter(event => event.type === 'text_delta').map(event => event.delta).join('');
-      assert.equal(text, `reply-${id}${!scoped && id === session ? ' | resumed' : ''}`);
+      assert.equal(text, `reply-${id}${env.MOCK_ACP_RESTART_SESSION === id ? ' | resumed' : ''}`);
       assert.deepEqual(list.filter(event => event.type === 'turn_end').map(event => event.stopReason), ['end_turn']);
       assert.ok(!list.some(event => event.type === 'error'));
     }
+    if (skipPermissions) {
+      const path = join(dir, '.gemini', `nia-${session}`, 'config', 'skills.json');
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { entries: [{ path: '/managed-skills', include_only: ['a-skill'] }] });
+    } else assert.equal(existsSync(join(dir, '.gemini', `nia-${session}`)), false);
     assert.equal(routes.filter(route => route === '/api/bridge/token').length, scoped ? 0 : 1);
     assert.equal(routes.includes('/api/agent-bridge/challenge'), !scoped);
     assert.equal(existsSync(join(dir, '.gemini', 'antigravity-cli', 'agents')), false);
