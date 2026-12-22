@@ -5123,3 +5123,325 @@ test('does not emit subagent heartbeat for unlinked or settled children', async 
     );
   } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('does not reactivate detached subagent during ACP rotation window or after restart when summaries stay RUNNING', async () => {
+  const sessionId = '9'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-detached-reactivate-summaries-'));
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  const tokenPath = join(dir, 'antigravity-oauth-token');
+  const writeToken = (accessToken, expiryMs) => writeFileSync(tokenPath, JSON.stringify({
+    auth_method: 'consumer',
+    token: { access_token: accessToken, token_type: 'Bearer', expiry: new Date(expiryMs).toISOString() },
+  }));
+  writeToken('old-token', Date.now() + 60_000);
+
+  const events = [], calls = [], processes = [];
+  let subSummary = { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' };
+  let releaseResume;
+  const resumeHeld = new Promise(resolve => { releaseResume = resolve; });
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (acp, sid, value) => send(acp, { method: 'session/update', params: { sessionId: sid, update: value } });
+
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Inspect logs' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(ids.filter(id => id === sub).map(id => [id, subSummary])),
+    },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill() { queueMicrotask(() => acp.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      const procIndex = processes.length;
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp, procIndex });
+        if (rpc.method === 'session/resume' && procIndex === 2 && rpc.params.sessionId === root) {
+          void resumeHeld.then(() => send(acp, { id: rpc.id, result: { sessionId: root } }));
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: root } : { sessionId: rpc.params.sessionId ?? root } });
+        }
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+
+  try {
+    const first = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 1));
+    const acp1 = processes[0];
+    const prompt1 = calls.find(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 1);
+    update(acp1, root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-1', title: 'Run invoke_subagent', rawInput: { Role: 'Worker', Prompt: 'Inspect logs' } });
+    update(acp1, root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-1', status: 'completed', rawOutput: { conversationId: sub } });
+    await first;
+
+    writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+    await runner.scan();
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-1'));
+
+    // Trigger token rotation mid-turn while subagent is running and SQLite remains RUNNING.
+    writeToken('fresh-token', Date.now() + 3_600_000);
+    send(acp1, { id: prompt1.id, error: { code: -32603, message: 'Internal error', data: { details: expiredMessage } } });
+
+    // Wait until process 2 has started and is paused in session/resume (restart window: !mainId).
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/resume' && rpc.procIndex === 2 && rpc.params.sessionId === root));
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId === 'invoke-1').length, 1);
+    assert.equal(events.filter(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-1').length, 1);
+
+    // Repeated scans during the restart window with stale RUNNING / notFullyIdle=1 must not create phantom agy-child-*.
+    await runner.scan();
+    subSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '0' };
+    await runner.scan();
+    await runner.scan();
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId).length, 1);
+
+    // Release session/resume so process 2 becomes ready, while SQLite still holds stale RUNNING.
+    subSummary = { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' };
+    releaseResume();
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2));
+    const acp2 = processes[1];
+    const prompt2 = calls.find(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2);
+
+    await runner.scan();
+    await runner.scan();
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId).length, 1);
+    assert.equal(calls.filter(rpc => rpc.procIndex === 2 && rpc.params?.sessionId === sub).length, 0);
+
+    // Explicit send_message on the new process can still cold-resume the detached subagent via preExisting.
+    update(acp2, root, { sessionUpdate: 'tool_call', toolCallId: 'sm-resume', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Continue' } });
+    await waitFor(() => calls.some(rpc => rpc.procIndex === 2 && rpc.method === 'session/resume' && rpc.params.sessionId === sub));
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'sm-resume'));
+    update(acp2, sub, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Resumed after rotation' } });
+    subSummary = { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' };
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'sm-resume')?.data.stopReason, 'end_turn');
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+
+    send(acp2, { id: prompt2.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally {
+    releaseResume?.();
+    await runner.close();
+    for (const proc of processes) { proc.stdin.end(); proc.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('does not reactivate detached or pre-crash settled subagents on readConversationStates path across ACP exit', async () => {
+  const sessionId = '8'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const runningSub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const settledSub = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-detached-reactivate-states-'));
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  writeFileSync(join(dir, 'antigravity-oauth-token'), JSON.stringify({
+    auth_method: 'consumer',
+    token: { access_token: 'valid-token', token_type: 'Bearer', expiry: new Date(Date.now() + 3_600_000).toISOString() },
+  }));
+
+  const events = [], calls = [], processes = [];
+  const states = new Map([[runningSub, false], [settledSub, false]]);
+  let releaseResume;
+  const resumeHeld = new Promise(resolve => { releaseResume = resolve; });
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (acp, sid, value) => send(acp, { method: 'session/update', params: { sessionId: sid, update: value } });
+
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async () => -1,
+      readUsagePage: async () => [],
+      readRootConversation: async path => (basename(path) === `${runningSub}.db` || basename(path) === `${settledSub}.db`) ? root : undefined,
+      readConversationStates: async (_db, ids) => new Map(ids.filter(id => states.has(id)).map(id => [id, states.get(id)])),
+    },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill() { queueMicrotask(() => acp.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      const procIndex = processes.length;
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp, procIndex });
+        if (rpc.method === 'session/resume' && procIndex === 2 && rpc.params.sessionId === root) {
+          void resumeHeld.then(() => send(acp, { id: rpc.id, result: { sessionId: root } }));
+          return;
+        }
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: rpc.method === 'session/new' ? { sessionId: root } : { sessionId: rpc.params.sessionId ?? root } });
+        }
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+
+  try {
+    const first = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 1));
+    const acp1 = processes[0];
+
+    // settledSub completes cleanly before the crash.
+    update(acp1, root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-settled', title: 'Run invoke_subagent' });
+    update(acp1, root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-settled', status: 'completed', rawOutput: { conversationId: settledSub } });
+    await first;
+    writeFileSync(join(dir, 'conversations', `${settledSub}.db`), '');
+    await runner.scan();
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-settled'));
+    states.set(settledSub, true);
+    await runner.scan();
+    assert.equal(events.findLast(e => e.type === 'turn_end' && e.data.subagentToolCallId === 'invoke-settled')?.data.stopReason, 'end_turn');
+
+    // runningSub is still running when ACP crashes; settledSub also flips to stale non-idle right before crash.
+    update(acp1, root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-running', title: 'Run invoke_subagent' });
+    update(acp1, root, { sessionUpdate: 'tool_call_update', toolCallId: 'invoke-running', status: 'completed', rawOutput: { conversationId: runningSub } });
+    writeFileSync(join(dir, 'conversations', `${runningSub}.db`), '');
+    await runner.scan();
+    await waitFor(() => events.some(e => e.type === 'turn_start' && e.data.subagentToolCallId === 'invoke-running'));
+
+    states.set(settledSub, false);
+    states.set(runningSub, false);
+    acp1.emit('exit', 1);
+
+    // Wait for process 2 to pause in session/resume (restart window).
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/resume' && rpc.procIndex === 2 && rpc.params.sessionId === root));
+    await runner.scan();
+    await runner.scan();
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId).length, 1);
+
+    // Release process 2 while SQLite still reports false (RUNNING) for both children.
+    releaseResume();
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2));
+    const acp2 = processes[1];
+    const prompt2 = calls.find(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2);
+
+    await runner.scan();
+    await runner.scan();
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId).length, 1);
+    assert.equal(calls.filter(rpc => rpc.procIndex === 2 && (rpc.params?.sessionId === runningSub || rpc.params?.sessionId === settledSub)).length, 0);
+
+    send(acp2, { id: prompt2.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally {
+    releaseResume?.();
+    await runner.close();
+    for (const proc of processes) { proc.stdin.end(); proc.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ignores stale cold-resume send_message check that resolves after ACP process exits and restarts', async () => {
+  const sessionId = '7'.repeat(24);
+  const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const dir = mkdtempSync(join(tmpdir(), 'agy-stale-send-check-restart-'));
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  writeFileSync(join(dir, 'sessions', sessionId), root);
+  writeFileSync(join(dir, 'conversations', `${sub}.db`), '');
+  writeFileSync(join(dir, 'antigravity-oauth-token'), JSON.stringify({
+    auth_method: 'consumer',
+    token: { access_token: 'valid-token', token_type: 'Bearer', expiry: new Date(Date.now() + 3_600_000).toISOString() },
+  }));
+
+  const events = [], calls = [], processes = [];
+  let releaseTailCheck, tailStarted;
+  const tailHeld = new Promise(resolve => { releaseTailCheck = resolve; });
+  const tailStartedPromise = new Promise(resolve => { tailStarted = resolve; });
+  const send = (acp, frame) => acp.stdout.write(JSON.stringify(frame) + '\n');
+  const update = (acp, sid, value) => send(acp, { method: 'session/update', params: { sessionId: sid, update: value } });
+
+  const runner = createResidentRunner({
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    scanMs: 60_000, heartbeatMs: 60_000,
+    uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
+    sqlite: {
+      readUsageTail: async path => {
+        if (basename(path) === `${sub}.db`) {
+          tailStarted();
+          await tailHeld;
+        }
+        return -1;
+      },
+      readUsagePage: async () => [],
+      readTrajectoryMetadata: async path => basename(path) === `${sub}.db` ? { rootId: root, role: 'Worker', prompt: 'Old task' } : undefined,
+      readConversationSummaries: async (_db, ids) => new Map(
+        ids.filter(id => id === sub).map(id => [id, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]),
+      ),
+    },
+    spawnAgy() {
+      const acp = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill() { queueMicrotask(() => acp.emit('exit', 0, 'SIGTERM')); },
+      });
+      processes.push(acp);
+      const procIndex = processes.length;
+      createInterface({ input: acp.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        calls.push({ ...rpc, acp, procIndex });
+        if (rpc.method !== 'session/prompt' && rpc.id !== undefined) {
+          send(acp, { id: rpc.id, result: { sessionId: rpc.params.sessionId ?? root } });
+        }
+      });
+      return acp;
+    },
+    logger: { info() {}, warn() {} },
+  });
+
+  try {
+    const first = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-model', deliveries: [{ id: 'd1', text: 'Start' }] });
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 1));
+    const acp1 = processes[0];
+    update(acp1, root, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } });
+    await first;
+
+    // Trigger preExisting cold-resume check on acp1 and hold it in readUsageTail.
+    update(acp1, root, { sessionUpdate: 'tool_call', toolCallId: 'sm-stale', name: 'send_message', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: sub, Message: 'Wake' } });
+    await tailStartedPromise;
+
+    // acp1 crashes and acp2 starts and resumes the main conversation.
+    acp1.emit('exit', 1);
+    await waitFor(() => calls.some(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2));
+    const acp2 = processes[1];
+    const prompt2 = calls.find(rpc => rpc.method === 'session/prompt' && rpc.procIndex === 2);
+
+    // Now release the stale async check from acp1; it must NOT repopulate settledChildren.
+    releaseTailCheck();
+    await sleep(10);
+    await runner.scan();
+    await runner.scan();
+
+    assert.deepEqual(events.filter(e => e.data.subagentToolCallId?.startsWith('agy-child-')), []);
+    assert.equal(events.filter(e => e.type === 'error' && e.data.subagentToolCallId).length, 0);
+    assert.equal(calls.filter(rpc => rpc.procIndex === 2 && rpc.params?.sessionId === sub).length, 0);
+
+    send(acp2, { id: prompt2.id, result: { stopReason: 'end_turn' } });
+    await waitFor(() => events.some(e => e.type === 'turn_end' && !e.data.subagentToolCallId));
+  } finally {
+    releaseTailCheck?.();
+    await runner.close();
+    for (const proc of processes) { proc.stdin.end(); proc.stdout.end(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
