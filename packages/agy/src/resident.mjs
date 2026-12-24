@@ -832,7 +832,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
         attachChildren();
         for (const sub of children.values()) {
           sub.detached = true;
-          settleChild(sub, childStatus(sub));
+          settleChild(sub, childStatus(sub, running.retiring ? 'cancelled' : undefined));
         }
         for (const id of settledChildren.keys()) remember(preExisting, id);
         settledChildren.clear();
@@ -1114,7 +1114,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
           if (mainId && isActiveChild(child) && sub.status === 'running' && !sub.loaded && !sub.loading) subscribeChild(sub);
           continue;
         }
-        retireChild(id, sub, state);
+        retireChild(id, sub, state || (sub.detached && scanningChild?.retiring ? 'cancelled' : state));
       }
     })().catch(() => warning('AGY conversation scan failed; retrying')).finally(() => { scanWork = undefined; });
   }
@@ -1131,8 +1131,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
   }
   function childStatus(sub, state) {
     const invocation = sub.invocation?.status;
-    if (state === 'cancelled' || invocation === 'cancelled') return 'cancelled';
+    if (invocation === 'cancelled') return 'cancelled';
     if (invocation === 'failed') return 'error';
+    if (state === 'cancelled') return 'cancelled';
     return state ? 'complete' : 'error';
   }
   function failChildAuth(sub, error) {
