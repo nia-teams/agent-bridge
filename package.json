@@ -6,11 +6,16 @@
     "packages/agy",
     "packages/codex",
     "packages/claude-code",
-    "packages/pi"
+    "packages/pi",
+    "packages/dsh",
+    "packages/workbuddy",
+    "packages/doubao",
+    "packages/ollama",
+    "packages/droid"
   ],
   "scripts": {
     "build": "npm run build --workspaces",
-    "test": "node --test packages/core/test/*.test.mjs packages/agy/test/*.test.mjs packages/codex/test/*.test.mjs packages/claude-code/test/*.test.mjs packages/pi/test/*.test.mjs"
+    "test": "npm run build && node --test packages/core/test/*.test.mjs packages/agy/test/*.test.mjs packages/codex/test/*.test.mjs packages/claude-code/test/*.test.mjs packages/pi/test/*.test.mjs packages/dsh/tests/*.test.mjs packages/workbuddy/test/*.test.mjs packages/doubao/test/*.test.mjs packages/ollama/tests/*.test.mjs packages/droid/test/*.test.mjs"
   },
   "engines": {
     "node": ">=20.3"
