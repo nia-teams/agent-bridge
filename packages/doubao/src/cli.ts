@@ -315,6 +315,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
           cwd,
+          capabilities: ['no-session-transcript'],
           onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
           createAdapter: options =>

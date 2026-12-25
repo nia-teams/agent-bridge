@@ -17,6 +17,7 @@ export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'ses
   reconnectMs?: number;
   chatStoreDir?: string;
   cwd?: string;
+  capabilities?: readonly string[];
   refreshToken?: () => Promise<unknown>;
 }
 export class BridgeSupervisor {
@@ -51,10 +52,11 @@ export class BridgeSupervisor {
         const exclude = this.chatStore ? (target: string) => this.chatStore!.excludesWorkspaceTarget(target) : undefined;
         this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
       }
-      const capabilities = [
+      const capabilities = [...new Set([
         ...(this.workspace ? ['live-origin', 'live-origin-range'] : []),
         ...(this.chatStore ? ['external-chat-storage', 'external-doc-store'] : []),
-      ];
+        ...(options.capabilities ?? []).map(cap => cap.trim()).filter(Boolean),
+      ])];
       if (capabilities.length) this.capabilities = capabilities;
     }
   }
