@@ -272,6 +272,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
           tokenFile,
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
+          capabilities: ['no-session-transcript'],
           onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
           createAdapter: adapterOptions =>
