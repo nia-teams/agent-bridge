@@ -301,16 +301,15 @@ export function createOllamaAdapter(
                 if (result.isError) {
                   const message = output || 'send_message failed';
                   ended = true;
-                  publish(turnId, 'tool_call_end', { toolCallId, name: 'send_message', error: message });
+                  publish(turnId, 'tool_call_end', { toolCallId, error: message });
                   throw new Error(message);
                 }
                 ended = true;
-                publish(turnId, 'tool_call_end', { toolCallId, name: 'send_message', output });
+                publish(turnId, 'tool_call_end', { toolCallId, output });
               } catch (error) {
                 if (!ended && !closed) {
                   publish(turnId, 'tool_call_end', {
                     toolCallId,
-                    name: 'send_message',
                     error: formatError(error),
                   });
                 }
