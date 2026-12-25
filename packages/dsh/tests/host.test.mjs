@@ -148,32 +148,34 @@ test('in-process tools expose eager tools plus nia_search_tools / nia_call_tool 
 
   await until(() => mock.agents.has(sessionId1), 'agent created');
   const agent = mock.agents.get(sessionId1);
+  const scopedTools = mock.agentTools.get(sessionId1);
 
-  assert.equal(mock.tools.has('send_message'), true);
-  assert.equal(mock.tools.has('mac_read'), false);
-  assert.equal(mock.tools.has('nia_search_tools'), true);
-  assert.equal(mock.tools.has('nia_call_tool'), true);
+  assert.equal(scopedTools.has('send_message'), true);
+  assert.equal(scopedTools.has('mac_read'), false);
+  assert.equal(scopedTools.has('nia_search_tools'), true);
+  assert.equal(scopedTools.has('nia_call_tool'), true);
+  assert.equal(mock.globalTools.size, 0);
 
   // List all deferred tools (summaries)
-  const listRaw = await mock.tools
-    .get('nia_search_tools')
-    .definition.execute({}, { agent, callId: 'search-1', signal: new AbortController().signal });
+  const listRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({}, { agent, callId: 'search-1', signal: new AbortController().signal });
   const list = JSON.parse(listRaw);
   assert.equal(list.length, 1);
   assert.equal(list[0].name, 'mac_read');
   assert.equal(list[0].description, 'Read a file on the paired Mac');
 
   // Search with query returns full schema
-  const queryRaw = await mock.tools
-    .get('nia_search_tools')
-    .definition.execute({ query: 'mac' }, { agent, callId: 'search-2', signal: new AbortController().signal });
+  const queryRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({ query: 'mac' }, { agent, callId: 'search-2', signal: new AbortController().signal });
   const queryRes = JSON.parse(queryRaw);
   assert.equal(queryRes[0].inputSchema.required[0], 'path');
 
   // Invoke deferred tool via nia_call_tool
-  const callRes = await mock.tools
-    .get('nia_call_tool')
-    .definition.execute(
+  const callRes = await mock
+    .resolveTool(agent, 'nia_call_tool')
+    .execute(
       { name: 'mac_read', arguments: { path: '/tmp/foo' } },
       { agent, callId: 'call-mac-1', signal: new AbortController().signal },
     );
@@ -401,9 +403,9 @@ test('incoming human message cancels pending approval card and steers agent; EMP
   await until(() => agent.steers.length === 1, 'agent steered');
 
   // Agent sends message via send_message then terminates with EMPTY_RESPONSE -> silentPostToolStop
-  await mock.tools
-    .get('send_message')
-    .definition.execute({ content: 'Done!' }, { agent, callId: 'send-1', signal: new AbortController().signal });
+  await mock
+    .resolveTool(agent, 'send_message')
+    .execute({ content: 'Done!' }, { agent, callId: 'send-1', signal: new AbortController().signal });
   mock.emit('session/event', agent.session, {
     type: 'turn/end',
     data: { turn: 1, reason: { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'empty' } } },
@@ -433,9 +435,9 @@ test('steer, cancel, and child agent ownership work end-to-end', async t => {
   // Child agent owned by root can invoke platform tools, but child turn/end stays private
   const child = mock.addChild('child-agent-1', root);
   assert.equal(host.ownsAgent(child), true);
-  await mock.tools
-    .get('chat_history')
-    .definition.execute({ limit: 5 }, { agent: child, callId: 'child-hist', signal: new AbortController().signal });
+  await mock
+    .resolveTool(child, 'chat_history')
+    .execute({ limit: 5 }, { agent: child, callId: 'child-hist', signal: new AbortController().signal });
   assert.ok(f.toolCalls.some(c => c.name === 'chat_history' && c.toolCallId === 'child-hist'));
 
   mock.emit('session/event', child.session, {
@@ -603,8 +605,8 @@ test('invalid approvalTimeoutMs throws RangeError and nia_search_tools discovers
   const agent = mock.agents.get(sessionId1);
 
   // Even with 0 initial deferred tools, nia_search_tools and nia_call_tool are registered
-  assert.equal(mock.tools.has('nia_search_tools'), true);
-  assert.equal(mock.tools.has('nia_call_tool'), true);
+  assert.equal(mock.agentTools.get(sessionId1).has('nia_search_tools'), true);
+  assert.equal(mock.agentTools.get(sessionId1).has('nia_call_tool'), true);
 
   // Server dynamically attaches a deferred tool mid-session
   f.contract = {
@@ -621,10 +623,101 @@ test('invalid approvalTimeoutMs throws RangeError and nia_search_tools discovers
     ],
   };
 
-  const foundRaw = await mock.tools
-    .get('nia_search_tools')
-    .definition.execute({}, { agent, callId: 'dyn-search', signal: new AbortController().signal });
+  const foundRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({}, { agent, callId: 'dyn-search', signal: new AbortController().signal });
   const found = JSON.parse(foundRaw);
   assert.equal(found.length, 1);
   assert.equal(found[0].name, 'dynamic_device_ping');
+});
+
+test('per-agent agent.ctx.tools shadows global send_message, syncs dynamic tools, and releases disposers on close', async t => {
+  const f = await bridgeFixture(t, {
+    toolHandler: async call => ({ content: `nia:${call.name}:${call.arguments.content ?? ''}` }),
+  });
+
+  const globalSendCalls = [];
+  const globalSendMessage = {
+    name: 'send_message',
+    description: 'DSH built-in @deepseek-ai/dsh-tool-subagent-control send_message',
+    parameters: {
+      type: 'object',
+      properties: { agent_id: { type: 'string' }, message: { type: 'string' } },
+      required: ['agent_id', 'message'],
+    },
+    output: { schema: {}, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute(args) {
+      globalSendCalls.push(args);
+      return 'global-subagent-send';
+    },
+  };
+
+  const mock = createMockHost({ globalTools: [globalSendMessage] });
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-shadow',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Send to GroupChat' }],
+  });
+
+  await until(() => mock.agents.has(sessionId1), 'Nia agent created');
+  const niaAgent = mock.agents.get(sessionId1);
+
+  // Global send_message remains untouched for non-Nia DSH agents
+  assert.equal(mock.globalTools.get('send_message'), globalSendMessage);
+  const nonNiaAgent = { id: 'other-dsh-agent', session: { id: 'other-dsh-agent' } };
+  const nonNiaRes = await mock
+    .resolveTool(nonNiaAgent, 'send_message')
+    .execute({ agent_id: 'sub-1', message: 'ping' }, { agent: nonNiaAgent, callId: 'g-1', signal: new AbortController().signal });
+  assert.equal(nonNiaRes, 'global-subagent-send');
+  assert.equal(globalSendCalls.length, 1);
+
+  // Nia agent resolves its scoped send_message (shadowing global) and invokes /api/bridge/tool-call
+  const niaSendTool = mock.resolveTool(niaAgent, 'send_message');
+  assert.notEqual(niaSendTool, globalSendMessage);
+  const niaRes = await niaSendTool.execute(
+    { content: 'Hello Nia GroupChat' },
+    { agent: niaAgent, callId: 'nia-send-1', signal: new AbortController().signal },
+  );
+  assert.equal(niaRes, 'nia:send_message:Hello Nia GroupChat');
+  assert.equal(globalSendCalls.length, 1);
+  assert.ok(
+    f.toolCalls.some(
+      c => c.sessionId === sessionId1 && c.name === 'send_message' && c.arguments.content === 'Hello Nia GroupChat',
+    ),
+  );
+
+  // Dynamic catalog refresh adds new eager tool and removes dropped eager tool in this agent's scope
+  f.contract = {
+    ...f.contract,
+    tools: [
+      f.contract.tools[0], // keep send_message, drop chat_history
+      {
+        name: 'update_group_chat_title',
+        description: 'Update GroupChat title',
+        inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+        namespace: 'nia',
+        deferLoading: false,
+      },
+    ],
+  };
+  await mock
+    .resolveTool(niaAgent, 'nia_search_tools')
+    .execute({}, { agent: niaAgent, callId: 'refresh-1', signal: new AbortController().signal });
+  const scopedTools = mock.agentTools.get(sessionId1);
+  assert.equal(scopedTools.has('send_message'), true);
+  assert.equal(scopedTools.has('update_group_chat_title'), true);
+  assert.equal(scopedTools.has('chat_history'), false);
+
+  // Closing supervisor + host releases all per-agent tool & hook disposers while keeping global send_message intact
+  await sup.close();
+  assert.equal(scopedTools.size, 0);
+  assert.equal(mock.agentHooks.get(sessionId1).get('system-prompt/assemble')?.length ?? 0, 0);
+  assert.equal(mock.globalTools.get('send_message'), globalSendMessage);
+  assert.equal(mock.warnings.length, 0);
 });

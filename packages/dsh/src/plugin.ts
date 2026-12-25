@@ -22,6 +22,7 @@ import type {
 } from '@nia-teams/agent-bridge-core';
 import type {
   Agent,
+  AgentContext,
   AgentHandle,
   AgentOptions,
   ApprovalOutcome,
@@ -152,6 +153,11 @@ export class DshSessionAdapter implements SessionAdapter {
   private readonly cardRequests = new Set<Promise<'approved' | 'rejected' | 'cancelled'>>();
   private readonly cardWithdrawals = new Set<Promise<void>>();
   private readonly pendingQuestions: QuestionWait[] = [];
+  private readonly toolContexts = new Set<{
+    ctx: ToolContext;
+    registered: Map<string, () => void>;
+  }>();
+  private readonly agentDisposers = new Set<() => void>();
   private catalog: BridgeTool[];
   private refreshingCatalog?: Promise<BridgeTool[]>;
   private handle?: AgentHandle;
@@ -246,12 +252,136 @@ export class DshSessionAdapter implements SessionAdapter {
     return (this.refreshingCatalog ??= fetchBridgeTools(this.http, this.sessionId, this.adapterAbort.signal)
       .then(fresh => {
         this.catalog = fresh;
-        this.host.syncTools();
+        this.syncTools();
         return fresh;
       })
       .finally(() => {
         this.refreshingCatalog = undefined;
       }));
+  }
+
+  private syncTools(): void {
+    for (const entry of this.toolContexts) {
+      this.syncToolsForContext(entry);
+    }
+  }
+
+  private syncToolsForContext(entry: { ctx: ToolContext; registered: Map<string, () => void> }): void {
+    const needed = new Set(this.listedTools().map(tool => tool.name));
+    for (const [name, remove] of entry.registered) {
+      if (!needed.has(name)) {
+        remove();
+        entry.registered.delete(name);
+      }
+    }
+    for (const name of needed) {
+      if (!entry.registered.has(name)) {
+        entry.registered.set(name, this.registerTool(entry.ctx, name));
+      }
+    }
+  }
+
+  private registerTool(toolCtx: ToolContext, name: string): () => void {
+    const adapter = this;
+    const definition: ToolDefinition = {
+      name,
+      get description() {
+        return adapter.getToolDefinition(name)?.description ?? name;
+      },
+      get parameters() {
+        return adapter.getToolDefinition(name)?.parameters ?? { type: 'object', properties: {} };
+      },
+      output: {
+        schema: {},
+        render: (_args, value) => [
+          { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) },
+        ],
+      },
+      execute: async (args, exec) => {
+        if (exec.agent && adapter.host.adapterForAgent(exec.agent) !== adapter) {
+          throw new Error('This Agent does not own this Nia Teams session');
+        }
+        return adapter.executeTool(name, args, exec.callId, exec.signal);
+      },
+    };
+    return toolCtx.tools.register(definition);
+  }
+
+  private attachToolContext(toolCtx: ToolContext): void {
+    const entry = { ctx: toolCtx, registered: new Map<string, () => void>() };
+    this.toolContexts.add(entry);
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      this.agentDisposers.delete(dispose);
+      this.toolContexts.delete(entry);
+      for (const remove of entry.registered.values()) remove();
+      entry.registered.clear();
+    };
+    this.agentDisposers.add(dispose);
+    toolCtx.effect?.(() => dispose);
+    try {
+      this.syncToolsForContext(entry);
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+
+  private bindAgentTools(agentCtx: AgentContext | undefined): Promise<void> | void {
+    if (!agentCtx) {
+      this.host.warn('Agent context is unavailable; Nia tools were not registered');
+      return;
+    }
+    if (typeof agentCtx.inject === 'function') {
+      const fork = agentCtx.inject(['tools'], toolCtx => {
+        if (this.closed || this.host.lifetimeSignal.aborted) return;
+        this.attachToolContext(toolCtx);
+      });
+      if (typeof fork === 'function') {
+        this.agentDisposers.add(fork);
+      } else if (fork && typeof fork.dispose === 'function') {
+        this.agentDisposers.add(() => {
+          void fork.dispose?.();
+        });
+      }
+      if (fork && typeof fork !== 'function' && typeof fork.then === 'function') {
+        return Promise.resolve(fork).then(() => {});
+      }
+      return;
+    }
+    if (typeof agentCtx.tools?.register === 'function') {
+      this.attachToolContext({
+        tools: agentCtx.tools,
+        effect: agentCtx.effect?.bind(agentCtx),
+      });
+      return;
+    }
+    this.host.warn('Agent context does not expose tools; Nia tools were not registered');
+  }
+
+  private disposeAgentBindings(): void {
+    const disposers = [...this.agentDisposers].reverse();
+    this.agentDisposers.clear();
+    for (const dispose of disposers) {
+      try {
+        dispose();
+      } catch (error) {
+        this.host.warn(error);
+      }
+    }
+    for (const entry of this.toolContexts) {
+      for (const remove of entry.registered.values()) {
+        try {
+          remove();
+        } catch (error) {
+          this.host.warn(error);
+        }
+      }
+      entry.registered.clear();
+    }
+    this.toolContexts.clear();
   }
 
   private async waitForTurnId(signal?: AbortSignal): Promise<{ turn: Turn; turnId: string }> {
@@ -354,16 +484,31 @@ export class DshSessionAdapter implements SessionAdapter {
   private async open(): Promise<AgentHandle> {
     if (this.handle && this.host.isLiveAgent(this.handle.agent)) return this.handle;
     if (this.opening) return this.opening;
+    if (this.handle) {
+      this.disposeAgentBindings();
+      this.handle = undefined;
+    }
     this.opening = (async () => {
       const presets = this.host.agentPresets();
       const presetId = presets ? (await presets.resolve(this.config.agentPreset)).id : undefined;
       const agentOptions = this.resolveAgentOptions();
       const systemPrompt = this.options.contract.systemPrompt;
 
-      const setup = async (agentCtx: unknown, agent: Agent) => {
-        const scopedCtx = agentCtx as {
-          on?: (event: string, fn: (...args: never[]) => unknown) => void;
-        };
+      let setupAgentCtx: AgentContext | undefined;
+      const setupDisposers: Array<() => void> = [];
+      const cleanupSetup = () => {
+        for (const dispose of setupDisposers.splice(0).reverse()) {
+          try {
+            dispose();
+          } catch (error) {
+            this.host.warn(error);
+          }
+        }
+        setupAgentCtx = undefined;
+      };
+
+      const setup = async (agentCtx: AgentContext, agent: Agent) => {
+        setupAgentCtx = agentCtx;
         if (agentOptions?.provider && agentOptions?.model) {
           agent.model?.select?.({
             provider: agentOptions.provider,
@@ -372,7 +517,7 @@ export class DshSessionAdapter implements SessionAdapter {
               ? {}
               : { reasoningEffort: agentOptions.reasoningEffort }),
           });
-          scopedCtx.on?.(
+          const disposeReq = agentCtx.on?.(
             'agent/request',
             (async (_payload: unknown, next: () => Promise<Record<string, unknown>>) => {
               const resolved = await next();
@@ -387,8 +532,9 @@ export class DshSessionAdapter implements SessionAdapter {
               };
             }) as never,
           );
+          if (typeof disposeReq === 'function') setupDisposers.push(disposeReq);
         }
-        scopedCtx.on?.(
+        const disposePrompt = agentCtx.on?.(
           'system-prompt/assemble',
           (async (
             _assembly: unknown,
@@ -420,6 +566,7 @@ export class DshSessionAdapter implements SessionAdapter {
             };
           }) as never,
         );
+        if (typeof disposePrompt === 'function') setupDisposers.push(disposePrompt);
         if (presets && presetId) await presets.mount(agentCtx, presetId);
       };
 
@@ -431,22 +578,46 @@ export class DshSessionAdapter implements SessionAdapter {
           setup,
         });
       } catch (error) {
+        cleanupSetup();
         if (!missingSession(error, this.sessionId)) throw error;
         if (this.closed || this.host.lifetimeSignal.aborted) throw new Error('Nia Teams plugin disposed');
         const cwd = this.config.cwd ?? process.cwd();
         await mkdir(cwd, { recursive: true });
-        handle = await this.host.agents.create({
-          sessionId: this.sessionId,
-          meta: { cwd, ...(presetId === undefined ? {} : { agentPreset: presetId }) },
-          ...(agentOptions === undefined ? {} : { agentOptions }),
-          setup,
-        });
+        try {
+          handle = await this.host.agents.create({
+            sessionId: this.sessionId,
+            meta: { cwd, ...(presetId === undefined ? {} : { agentPreset: presetId }) },
+            ...(agentOptions === undefined ? {} : { agentOptions }),
+            setup,
+          });
+        } catch (createError) {
+          cleanupSetup();
+          throw createError;
+        }
       }
       if (this.closed || this.host.lifetimeSignal.aborted) {
+        cleanupSetup();
         await handle.dispose();
         throw new Error('Nia Teams plugin disposed');
       }
+      for (const dispose of setupDisposers.splice(0)) {
+        this.agentDisposers.add(dispose);
+      }
       this.handle = handle;
+      try {
+        await this.bindAgentTools(handle.agent.ctx ?? setupAgentCtx);
+      } catch (error) {
+        this.disposeAgentBindings();
+        this.handle = undefined;
+        await handle.dispose().catch(() => {});
+        throw error;
+      }
+      if (this.closed || this.host.lifetimeSignal.aborted) {
+        this.disposeAgentBindings();
+        this.handle = undefined;
+        await handle.dispose();
+        throw new Error('Nia Teams plugin disposed');
+      }
       return handle;
     })();
     try {
@@ -929,6 +1100,7 @@ export class DshSessionAdapter implements SessionAdapter {
         await this.opening.catch(() => {});
       }
       await Promise.allSettled(this.cardRequests);
+      this.disposeAgentBindings();
       const handle = this.handle;
       this.handle = undefined;
       await Promise.allSettled([
@@ -945,10 +1117,6 @@ export class NiaTeamsHost {
   private readonly adapters = new Map<string, DshSessionAdapter>();
   private readonly disposers = new Set<() => void>();
   private readonly lifetime = new AbortController();
-  private readonly toolContexts = new Set<{
-    ctx: ToolContext;
-    registered: Map<string, () => void>;
-  }>();
   private disposal?: Promise<void>;
 
   constructor(
@@ -995,24 +1163,6 @@ export class NiaTeamsHost {
     ]) {
       this.disposers.add(dispose);
     }
-
-    ctx.inject(['tools'], toolCtx => {
-      if (this.lifetime.signal.aborted) return;
-      const entry = { ctx: toolCtx, registered: new Map<string, () => void>() };
-      this.toolContexts.add(entry);
-      this.syncToolsForContext(entry);
-      let disposed = false;
-      const dispose = () => {
-        if (disposed) return;
-        disposed = true;
-        this.disposers.delete(dispose);
-        this.toolContexts.delete(entry);
-        for (const remove of entry.registered.values()) remove();
-        entry.registered.clear();
-      };
-      this.disposers.add(dispose);
-      toolCtx.effect(() => dispose);
-    });
   }
 
   get lifetimeSignal(): AbortSignal {
@@ -1043,76 +1193,13 @@ export class NiaTeamsHost {
     if (this.lifetime.signal.aborted) throw new Error('Nia Teams plugin disposed');
     const adapter = new DshSessionAdapter(this, options, this.config, this.credentials);
     this.adapters.set(options.sessionId, adapter);
-    this.syncTools();
     return adapter;
   }
 
   detachAdapter(adapter: DshSessionAdapter): void {
     if (this.adapters.get(adapter.sessionId) === adapter) {
       this.adapters.delete(adapter.sessionId);
-      this.syncTools();
     }
-  }
-
-  syncTools(): void {
-    for (const entry of this.toolContexts) {
-      this.syncToolsForContext(entry);
-    }
-  }
-
-  private syncToolsForContext(entry: { ctx: ToolContext; registered: Map<string, () => void> }): void {
-    const needed = new Set<string>();
-    for (const adapter of this.adapters.values()) {
-      for (const tool of adapter.listedTools()) {
-        needed.add(tool.name);
-      }
-    }
-    for (const [name, remove] of entry.registered) {
-      if (!needed.has(name)) {
-        remove();
-        entry.registered.delete(name);
-      }
-    }
-    for (const name of needed) {
-      if (!entry.registered.has(name)) {
-        entry.registered.set(name, this.registerTool(entry.ctx, name));
-      }
-    }
-  }
-
-  private findToolMeta(name: string): { description: string; parameters: Record<string, unknown> } | undefined {
-    for (const adapter of this.adapters.values()) {
-      const def = adapter.getToolDefinition(name);
-      if (def) return def;
-    }
-    return undefined;
-  }
-
-  private registerTool(toolCtx: ToolContext, name: string): () => void {
-    const host = this;
-    const definition: ToolDefinition = {
-      name,
-      get description() {
-        return host.findToolMeta(name)?.description ?? name;
-      },
-      get parameters() {
-        return host.findToolMeta(name)?.parameters ?? { type: 'object' };
-      },
-      output: {
-        schema: {},
-        render: (_args, value) => [
-          { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) },
-        ],
-      },
-      execute: async (args, exec) => {
-        const adapter = exec.agent && host.adapterForAgent(exec.agent);
-        if (!adapter) throw new Error('This Agent does not own a Nia Teams session');
-        return adapter.executeTool(name, args, exec.callId, exec.signal);
-      },
-    };
-    return toolCtx.tools.register(definition, {
-      when: ({ agent }) => Boolean(this.adapterForAgent(agent)?.exposesTool(name)),
-    });
   }
 
   adapterForAgent(agent: Agent): DshSessionAdapter | undefined {

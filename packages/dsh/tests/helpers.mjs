@@ -318,13 +318,18 @@ export function createMockHost(options = {}) {
   const listeners = new Map();
   const agents = new Map();
   const children = new Map();
-  const tools = new Map();
+  const globalTools = new Map();
+  const agentTools = new Map();
   const warnings = [];
   const createdSessions = [];
   const resumedSessions = [];
   const disposedSessions = [];
   const mountedPresets = [];
   const agentHooks = new Map();
+
+  for (const def of options.globalTools ?? []) {
+    globalTools.set(def.name, def);
+  }
 
   const on = (event, handler, opts = {}) => {
     let list = listeners.get(event);
@@ -390,9 +395,18 @@ export function createMockHost(options = {}) {
       if (services.includes('tools')) {
         callback({
           tools: {
-            register(definition, opts) {
-              tools.set(definition.name, { definition, options: opts });
-              return () => tools.delete(definition.name);
+            register(definition) {
+              if (globalTools.has(definition.name)) {
+                throw new Error(
+                  `tool "${definition.name}" is already registered (for a per-agent variant, register through that agent's agent.ctx instead)`,
+                );
+              }
+              globalTools.set(definition.name, definition);
+              return () => {
+                if (globalTools.get(definition.name) === definition) {
+                  globalTools.delete(definition.name);
+                }
+              };
             },
           },
           effect(fn) {
@@ -416,9 +430,68 @@ export function createMockHost(options = {}) {
     const cancels = [];
     const selections = [];
     const scopedListeners = new Map();
+    const scopedTools = new Map();
+    const scopedEffects = [];
+
+    const scopedToolRegistry = {
+      register(definition) {
+        if (scopedTools.has(definition.name)) {
+          throw new Error(`tool "${definition.name}" is already registered in this agent scope`);
+        }
+        scopedTools.set(definition.name, definition);
+        return () => {
+          if (scopedTools.get(definition.name) === definition) {
+            scopedTools.delete(definition.name);
+          }
+        };
+      },
+    };
+
+    const agentCtx = {
+      tools: scopedToolRegistry,
+      on(event, fn) {
+        let list = scopedListeners.get(event);
+        if (!list) scopedListeners.set(event, (list = []));
+        list.push(fn);
+        return () => {
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        };
+      },
+      effect(fn) {
+        const dispose = fn();
+        scopedEffects.push(dispose);
+        return () => {
+          const idx = scopedEffects.indexOf(dispose);
+          if (idx >= 0) scopedEffects.splice(idx, 1);
+        };
+      },
+      inject(services, callback) {
+        if (!services.includes('tools')) return { dispose() {} };
+        const forkEffects = [];
+        callback({
+          tools: scopedToolRegistry,
+          effect(fn) {
+            const dispose = fn();
+            forkEffects.push(dispose);
+            return () => {
+              const idx = forkEffects.indexOf(dispose);
+              if (idx >= 0) forkEffects.splice(idx, 1);
+            };
+          },
+        });
+        return {
+          dispose() {
+            for (const fn of forkEffects.splice(0).reverse()) fn();
+          },
+        };
+      },
+    };
+
     const agent = {
       id: sessionId,
       session: { id: sessionId },
+      ctx: agentCtx,
       follows,
       steers,
       cancels,
@@ -443,30 +516,39 @@ export function createMockHost(options = {}) {
         options.onCancel?.(agent, reason);
       },
     };
-    const agentCtx = {
-      on(event, fn) {
-        let list = scopedListeners.get(event);
-        if (!list) scopedListeners.set(event, (list = []));
-        list.push(fn);
-      },
-    };
     agents.set(sessionId, agent);
     agentHooks.set(sessionId, scopedListeners);
+    agentTools.set(sessionId, scopedTools);
     if (setup) await setup(agentCtx, agent);
     return {
       agent,
       async dispose() {
+        for (const fn of scopedEffects.splice(0).reverse()) await fn();
         agents.delete(sessionId);
         disposedSessions.push(sessionId);
       },
     };
   }
 
+  function resolveTool(agent, name) {
+    let cursor = agent?.id;
+    const seen = new Set();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const found = agentTools.get(cursor)?.get(name);
+      if (found) return found;
+      cursor = children.get(cursor);
+    }
+    return globalTools.get(name);
+  }
+
   return {
     ctx,
     agents,
     children,
-    tools,
+    globalTools,
+    agentTools,
+    resolveTool,
     warnings,
     createdSessions,
     resumedSessions,

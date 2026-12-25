@@ -12,9 +12,26 @@ export interface ModelSelection {
   reasoningEffort?: string;
 }
 
+export interface ToolRegistry {
+  register(definition: ToolDefinition): () => void;
+}
+
+export interface InjectFork {
+  dispose?(): void | Promise<void>;
+  then?: PromiseLike<unknown>['then'];
+}
+
+export interface AgentContext {
+  tools?: ToolRegistry;
+  on?(event: string, fn: (...args: never[]) => unknown): (() => void) | void;
+  effect?(body: () => () => void | Promise<void>): () => void;
+  inject?(services: string[], callback: (ctx: ToolContext) => void): InjectFork | (() => void) | void;
+}
+
 export interface Agent {
   id: string;
   session: { id: string };
+  ctx?: AgentContext;
   model?: {
     current?(): Readonly<ModelSelection> | undefined;
     select?(selection: ModelSelection): void;
@@ -184,12 +201,12 @@ export interface HostContext {
       sessionId: string;
       meta: { cwd: string; agentPreset?: string };
       agentOptions?: AgentOptions;
-      setup?: (agentCtx: unknown, agent: Agent) => void | Promise<void>;
+      setup?: (agentCtx: AgentContext, agent: Agent) => void | Promise<void>;
     }): Promise<AgentHandle>;
     resume(options: {
       resumeSessionId: string;
       agentOptions?: AgentOptions;
-      setup?: (agentCtx: unknown, agent: Agent) => void | Promise<void>;
+      setup?: (agentCtx: AgentContext, agent: Agent) => void | Promise<void>;
     }): Promise<AgentHandle>;
     isOwnedBy(id: string, parent: Agent): boolean;
     get(id: string): Agent | undefined;
@@ -207,8 +224,6 @@ export interface HostContext {
 }
 
 export interface ToolContext {
-  tools: {
-    register(definition: ToolDefinition, options?: { when?: (context: { agent: Agent }) => boolean }): () => void;
-  };
-  effect(body: () => () => void | Promise<void>): () => void;
+  tools: ToolRegistry;
+  effect?(body: () => () => void | Promise<void>): () => void;
 }
