@@ -442,7 +442,11 @@ export async function createWorkBuddyAdapter(
             }
             turn.asked = true;
             turn.usedTool = true;
-            if (name.startsWith(niaToolPrefix) || (fullAuto && name !== 'AskUserQuestion')) {
+            const isNiaDeferredTool =
+              (name === 'DeferExecuteTool' && typeof args.toolName === 'string' && args.toolName.startsWith(niaToolPrefix)) ||
+              (name === 'ToolSearch' && Array.isArray(args.tool_names) && args.tool_names.length > 0 &&
+                args.tool_names.every(item => typeof item === 'string' && item.startsWith(niaToolPrefix)));
+            if (name.startsWith(niaToolPrefix) || isNiaDeferredTool || (fullAuto && name !== 'AskUserQuestion')) {
               return allow(args);
             }
             const childScope = turn.transcript.childForPermission(detail.toolUseID, detail.agentID);
