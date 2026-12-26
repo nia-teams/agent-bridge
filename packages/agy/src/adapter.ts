@@ -4,6 +4,8 @@ import { basename, dirname, join } from 'node:path';
 import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-bridge-core';
 import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { createAgyApprovals } from './approval.mjs';
+import { createLocalMcpProxy } from './mcp-proxy.js';
+import type { LocalMcpProxyConfig, LocalMcpProxyHandle } from './mcp-proxy.js';
 import { createResidentRunner } from './resident.mjs';
 import { prepareNativeSkills } from './native-skills.js';
 import { ensureSearchWebHook } from './search-web-hook.js';
@@ -19,6 +21,7 @@ export interface AgyAdapterOptions {
   approvalTimeoutMs?: number;
   hosted?: boolean;
   credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
+  mcpProxy?: LocalMcpProxyConfig;
 }
 export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyAdapterOptions): Promise<SessionAdapter> {
   const { sessionId, baseUrl, tokenFile, fetchImpl, contract, uplink } = options;
@@ -35,7 +38,14 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     if (!runner) throw new Error('AGY runner unavailable');
     return runner.getTurnId();
   } });
+  let localProxy: LocalMcpProxyHandle | undefined;
   try {
+    if (agy.mcpProxy && Object.keys(agy.mcpProxy).length > 0) {
+      localProxy = await createLocalMcpProxy({
+        servers: agy.mcpProxy, sessionId, baseUrl, tokenFile, fetchImpl, contract,
+        credentials: agy.credentials, warn: (message: string) => console.warn(message),
+      });
+    }
     const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
       toolNames: mcp.toolNames, warn: (message: string) => console.warn(message) });
     const resident = runner = createResidentRunner({ sessionId, agyHome, cwd, stateDir: agy.stateDir, uplink, scanMs: agy.scanMs,
@@ -44,6 +54,7 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
         NIA_BRIDGE_MCP_SOCKET: mcp.socketPath, NIA_BRIDGE_SESSION_ID: sessionId,
         NIA_BRIDGE_SERVER_URL: baseUrl, NIA_BRIDGE_TOKEN_FILE: tokenFile,
       }).map(([name, value]) => ({ name, value })) },
+      extraMcpServers: localProxy?.mcpServers ?? [],
       spawnAgy: (args: string[]) => {
         const command = executableCommand(agy.binary, native ? [...args, ...native.args] : args);
         return spawn(command.file, command.args, { ...command.options, cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
@@ -53,9 +64,12 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
     return {
       async dispatch(command, signal) { await resident.accept({ ...command, model: resolvedModel, systemPrompt: contract.systemPrompt }, signal); },
       cancel() { void resident.accept({ type: 'cancel', sessionId }); },
-      cardAction: approval.cardAction,
+      cardAction(action) {
+        if (localProxy?.cardAction(action)) return;
+        approval.cardAction(action);
+      },
       isActive: resident.isActive,
-      async close() { try { await resident.close(); } finally { await mcp.close(); } },
+      async close() { try { await resident.close(); } finally { await Promise.all([mcp.close(), localProxy?.close()]); } },
     };
-  } catch (error) { await mcp.close(); throw error; }
+  } catch (error) { await Promise.all([mcp.close(), localProxy?.close()]); throw error; }
 }
