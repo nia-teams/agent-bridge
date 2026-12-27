@@ -31,18 +31,44 @@ async function unwrapShim(path: string, platform: NodeJS.Platform): Promise<stri
   } finally { await handle.close(); }
   // Quoted paths may contain spaces; unquoted paths must stop at whitespace.
   // Keep the forms separate so a partial unquoted match cannot win inside quotes.
+  const lookupEnv = (name: string) => {
+    const direct = process.env[name];
+    if (direct) return direct;
+    const upper = name.toUpperCase();
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v && k.toUpperCase() === upper) return v;
+    }
+    return undefined;
+  };
+  const resolveBatchTarget = (match: RegExpMatchArray): string | undefined => {
+    const raw = match.groups?.target;
+    if (!raw) return undefined;
+    const normalized = raw.replace(/\\/g, '/');
+    const envName = match.groups?.env;
+    if (envName) {
+      const base = lookupEnv(envName);
+      return base ? resolve(base, normalized) : undefined;
+    }
+    if (/^[a-zA-Z]:\//.test(normalized)) return resolve(normalized);
+    return resolve(dirname(path), normalized);
+  };
   const patterns = batch ? [
     /(["'])%(?:dp0%|~dp0%?)[\\/]*(?<target>[^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
     /(?:^|\s)%(?:dp0%|~dp0%?)[\\/]*(?<target>[^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
+    /(["'])%(?<env>[A-Za-z_][A-Za-z0-9_]*)%[\\/]*(?<target>[^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
+    /(?:^|\s)%(?<env>[A-Za-z_][A-Za-z0-9_]*)%[\\/]*(?<target>[^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
+    /(["'])(?<target>[a-zA-Z]:[\\/][^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
+    /(?:^|\s)(?<target>[a-zA-Z]:[\\/][^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
   ] : [
     /(["'])\$basedir[\\/](?<target>[^"'\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
     /(?:^|\s)\$basedir[\\/](?<target>[^\s"'\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
   ];
   if (batch || /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh)\b/.test(text)) {
     for (const match of patterns.flatMap(pattern => [...text.matchAll(pattern)])) {
-      const target = resolve(dirname(path), match.groups!.target!.replace(/\\/g, '/'));
-      // node.exe is the shim's interpreter, not its CLI entrypoint.
-      if (/(?:^|[/\\])node\.exe$/i.test(target)) continue;
+      const target = batch ? resolveBatchTarget(match) : resolve(dirname(path), match.groups!.target!.replace(/\\/g, '/'));
+      if (!target) continue;
+      // node.exe and cmd.exe are shim interpreters, not CLI entrypoints.
+      if (/(?:^|[/\\])(?:node|cmd)\.exe$/i.test(target)) continue;
       try { if ((await stat(target)).isFile()) return await realpath(target); } catch { /* Try the next literal target. */ }
     }
   }

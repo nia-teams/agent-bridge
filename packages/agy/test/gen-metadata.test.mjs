@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseGenMetadata, parseRootConversation, parseTrajectoryMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from '../dist/gen-metadata.mjs';
+import { createSqliteReader, isSqliteUnavailableError, parseGenMetadata, parseRootConversation, parseTrajectoryMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail, SqliteUnavailableError } from '../dist/gen-metadata.mjs';
 
 const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const child = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -103,4 +103,198 @@ test('parses and reads AGY trajectory metadata with optional field 8 subagent sp
     });
     assert.equal(await readRootConversation(db), root);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('createSqliteReader uses built-in node:sqlite when available and closes connections on success and error', async () => {
+  const opens = [];
+  const closed = [];
+  const pragmas = [];
+  const metaBlob = Uint8Array.from(pbBytes(6, root));
+  const usageBlob = Uint8Array.from([0x01, 0x02]);
+  let failNext = false;
+
+  class MockDatabaseSync {
+    constructor(db, options) {
+      opens.push({ db, options });
+      this.db = db;
+    }
+    exec(sql) {
+      pragmas.push(sql);
+    }
+    prepare(sql) {
+      return {
+        get: () => {
+          if (failNext) throw new Error('database is locked');
+          if (sql.includes('trajectory_metadata_blob')) return { data: metaBlob };
+          if (sql.includes('max(idx)')) return { tail: 4 };
+          return undefined;
+        },
+        all: (...params) => {
+          if (failNext) throw new Error('database is locked');
+          if (sql.includes('gen_metadata')) {
+            assert.deepEqual(params, [1]);
+            return [{ idx: 2, data: usageBlob }];
+          }
+          if (sql.includes('conversation_summaries')) {
+            assert.deepEqual(params, [root, child]);
+            return [
+              { conversation_id: root, status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, killed: 0 },
+              { conversation_id: child, status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 1, killed: 1 },
+            ];
+          }
+          return [];
+        },
+      };
+    }
+    close() {
+      closed.push(this.db);
+    }
+  }
+
+  let cliCalled = false;
+  const reader = createSqliteReader({
+    loadNodeSqlite: async () => MockDatabaseSync,
+    execCli: async () => { cliCalled = true; return ''; },
+  });
+
+  assert.deepEqual(await reader.readTrajectoryMetadata('/tmp/root.db'), { rootId: root });
+  assert.equal(await reader.readRootConversation('/tmp/root.db'), root);
+  assert.equal(await reader.readUsageTail('/tmp/root.db'), 4);
+  assert.deepEqual(await reader.readUsagePage('/tmp/root.db', 1), [{ idx: 2, data: Buffer.from([0x01, 0x02]) }]);
+  assert.deepEqual(await reader.readConversationSummaries('/tmp/summaries.db', [root, child]), new Map([
+    [root, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '0', killed: '0' }],
+    [child, { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: '1', killed: '1' }],
+  ]));
+  assert.deepEqual(await reader.readConversationStates('/tmp/summaries.db', [root, child]), new Map([
+    [root, true],
+    [child, 'cancelled'],
+  ]));
+  assert.equal(cliCalled, false);
+  assert.equal(opens.length, 6);
+  assert.equal(closed.length, 6);
+  assert.ok(opens.every(entry => entry.options?.readOnly === true));
+  assert.ok(pragmas.every(sql => sql === 'PRAGMA busy_timeout = 750'));
+
+  failNext = true;
+  await assert.rejects(() => reader.readUsageTail('/tmp/locked.db'), /database is locked/);
+  assert.equal(closed.length, 7);
+});
+
+test('createSqliteReader CLI fallback handles Windows CRLF output and classifies missing sqlite3 as SqliteUnavailableError', async () => {
+  const crlfReader = createSqliteReader({
+    loadNodeSqlite: async () => null,
+    execCli: async (_db, sql) => {
+      if (sql.includes('gen_metadata')) return '0|0A0B\r\n1|0C0D';
+      if (sql.includes('conversation_summaries')) {
+        return `${root}|CASCADE_RUN_STATUS_IDLE|0|0\r\n${child}|CASCADE_RUN_STATUS_IDLE|1|1`;
+      }
+      return '';
+    },
+  });
+  assert.deepEqual(await crlfReader.readUsagePage('/tmp/root.db', -1), [
+    { idx: 0, data: Buffer.from([0x0a, 0x0b]) },
+    { idx: 1, data: Buffer.from([0x0c, 0x0d]) },
+  ]);
+  assert.deepEqual(await crlfReader.readConversationStates('/tmp/summaries.db', [root, child]), new Map([
+    [root, true],
+    [child, 'cancelled'],
+  ]));
+
+  const unavailableReader = createSqliteReader({
+    loadNodeSqlite: async () => null,
+    execCli: async () => { throw new SqliteUnavailableError(Object.assign(new Error('spawn sqlite3 ENOENT'), { code: 'ENOENT' })); },
+  });
+  await assert.rejects(() => unavailableReader.readUsageTail('/tmp/root.db'), error => {
+    assert.equal(isSqliteUnavailableError(error), true);
+    assert.match(error.message, /node:sqlite/);
+    assert.match(error.message, /sqlite3/);
+    return true;
+  });
+});
+
+test('resident warns once and avoids schema error spam when SQLite reader is unavailable', async t => {
+  const { EventEmitter } = await import('node:events');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { createInterface } = await import('node:readline');
+  const { PassThrough } = await import('node:stream');
+  const { createResidentRunner } = await import('../dist/resident.mjs');
+  const { session, temp, waitFor } = await import('../../core/test/helpers.mjs');
+
+  const dir = await temp(t);
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  mkdirSync(join(dir, 'conversations'), { recursive: true });
+  writeFileSync(join(dir, 'sessions', session), root);
+
+  const warnings = [];
+  const events = [];
+  let sqliteCalls = 0;
+  const failUnavailable = async () => {
+    sqliteCalls++;
+    throw new SqliteUnavailableError(Object.assign(new Error('spawn sqlite3 ENOENT'), { code: 'ENOENT' }));
+  };
+
+  let finishPrompt;
+  const runner = createResidentRunner({
+    sessionId: session,
+    agyHome: dir,
+    stateDir: dir,
+    cwd: dir,
+    mcpServer: {},
+    scanMs: 15,
+    logger: { warn: msg => warnings.push(msg), error: () => {}, log: () => {} },
+    uplink: { emit: (type, data) => events.push({ type, ...data }) },
+    sqlite: {
+      readUsageTail: failUnavailable,
+      readUsagePage: failUnavailable,
+      readConversationSummaries: failUnavailable,
+      readConversationStates: failUnavailable,
+      readTrajectoryMetadata: failUnavailable,
+      readRootConversation: failUnavailable,
+    },
+    spawnAgy() {
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill() {
+          this.stdin.end();
+          this.stdout.end();
+          queueMicrotask(() => this.emit('exit'));
+        },
+      });
+      const send = frame => proc.stdout.write(`${JSON.stringify(frame)}\n`);
+      createInterface({ input: proc.stdin }).on('line', line => {
+        const rpc = JSON.parse(line);
+        if (rpc.method === 'session/prompt') {
+          finishPrompt = () => send({ id: rpc.id, result: { stopReason: 'end_turn' } });
+          return;
+        }
+        send({ id: rpc.id, result: { sessionId: root } });
+      });
+      return proc;
+    },
+  });
+
+  try {
+    const turn = runner.accept({
+      type: 'dispatch',
+      sessionId: session,
+      systemPrompt: 'opening',
+      turnId: 'turn-win-sqlite',
+      deliveries: [{ id: 'd-1', text: 'hello' }],
+    });
+    await waitFor(() => Boolean(finishPrompt));
+    // Wait several scan intervals to prove no repeated warning or polling spam.
+    await new Promise(resolve => setTimeout(resolve, 90));
+    finishPrompt();
+    await turn;
+    await waitFor(() => events.some(e => e.type === 'idle'));
+
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /AGY SQLite reader unavailable/);
+    assert.ok(!warnings.some(w => /schema error/i.test(w)));
+    assert.equal(sqliteCalls, 1);
+    assert.ok(events.some(e => e.type === 'turn_end' && e.stopReason === 'end_turn'));
+  } finally {
+    await runner.close();
+  }
 });

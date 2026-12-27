@@ -77,7 +77,7 @@ Codex, Claude Code, Antigravity, and Pi below use `next`; all other rows describ
 
 ### Step 1: Prepare the host and install an adapter
 
-Install one bridge from the list above and sign in to its runtime with the OS account that will run the bridge. The `next` packages require Node.js 20.3+. Codex needs Codex CLI 0.167.0+ on `PATH`; the Claude Agent SDK supplies the Claude Code executable; Antigravity needs AGY 1.5.20+ and `sqlite3` on `PATH`; Pi needs `pi` on `PATH` (or `--pi-bin`). Check the package guides for `latest` requirements (Doubao needs Node.js 22+).
+Install one bridge from the list above and sign in to its runtime with the OS account that will run the bridge. The `next` packages require Node.js 20.3+. Codex needs Codex CLI 0.167.0+ on `PATH`; the Claude Agent SDK supplies the Claude Code executable; Antigravity needs AGY 1.5.20+ (uses built-in `node:sqlite` on Node.js 22.13+, falling back to `sqlite3` on `PATH` on older Node.js); Pi needs `pi` on `PATH` (or `--pi-bin`). Check the package guides for `latest` requirements (Doubao needs Node.js 22+).
 
 ### Step 2: Pair the host and create an Agent
 

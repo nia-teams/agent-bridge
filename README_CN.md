@@ -77,7 +77,7 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 
 ### 第 1 步：准备宿主并安装适配器
 
-从上方列表选择一个桥接包，配对前用运行桥接程序的系统账户登录对应宿主。`next` 包需要 Node.js 20.3+。Codex 需要 `PATH` 中的 Codex CLI 0.167.0+；Claude Code 可执行文件由 Claude Agent SDK 提供；Antigravity 需要 AGY 1.5.20+ 及 `PATH` 中的 `sqlite3`；Pi 需要 `PATH` 中的 `pi` CLI（或通过 `--pi-bin` 指定）。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
+从上方列表选择一个桥接包，配对前用运行桥接程序的系统账户登录对应宿主。`next` 包需要 Node.js 20.3+。Codex 需要 `PATH` 中的 Codex CLI 0.167.0+；Claude Code 可执行文件由 Claude Agent SDK 提供；Antigravity 需要 AGY 1.5.20+（Node.js 22.13+ 直接使用内置 `node:sqlite`，旧版 Node.js 回退使用 `PATH` 中的 `sqlite3`）；Pi 需要 `PATH` 中的 `pi` CLI（或通过 `--pi-bin` 指定）。`latest` 的宿主要求见各包文档（豆包需要 Node.js 22+）。
 
 ### 第 2 步：配对主机并在浏览器创建 Agent
 

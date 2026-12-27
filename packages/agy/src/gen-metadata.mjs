@@ -107,45 +107,150 @@ export function parseRootConversation(data) {
   return parseTrajectoryMetadata(data).rootId;
 }
 
-async function query(db, sql) {
-  const { stdout } = await exec('sqlite3', ['-readonly', '-batch', '-noheader', '-cmd', '.timeout 750', db, sql], {
-    maxBuffer: 32 * 1024 * 1024, timeout: 5_000,
-  });
-  return stdout.trim();
-}
-export async function readTrajectoryMetadata(db) {
-  const value = await query(db, "SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main'");
-  return value ? parseTrajectoryMetadata(Buffer.from(value, 'hex')) : undefined;
-}
-export async function readRootConversation(db) {
-  return (await readTrajectoryMetadata(db))?.rootId;
-}
-export async function readUsagePage(db, after) {
-  if (!Number.isSafeInteger(after) || after < -1) throw new Error('Invalid gen_metadata idx cursor');
-  const rows = await query(db, `SELECT idx, hex(data) FROM gen_metadata WHERE idx > ${after} ORDER BY idx LIMIT 8`);
-  return rows ? rows.split('\n').map(line => {
-    const [idx, data] = line.split('|');
-    return { idx: Number(idx), data: Buffer.from(data, 'hex') };
-  }) : [];
-}
-export async function readUsageTail(db) {
-  return Number(await query(db, 'SELECT coalesce(max(idx), -1) FROM gen_metadata'));
+export class SqliteUnavailableError extends Error {
+  constructor(cause) {
+    super('AGY SQLite reader unavailable: Node.js built-in node:sqlite requires Node.js >= 22.13 and sqlite3 CLI was not found on PATH. Upgrade Node.js to 22.13+ or install sqlite3.', { cause });
+    this.name = 'SqliteUnavailableError';
+    this.code = 'SQLITE_UNAVAILABLE';
+  }
 }
 
-export async function readConversationSummaries(db, ids) {
-  if (!ids.length) return new Map();
-  if (!ids.every(isCascadeId)) throw new Error('Invalid conversation ID');
-  const rows = await query(db, `SELECT conversation_id,status,not_fully_idle,killed FROM conversation_summaries WHERE conversation_id IN (${ids.map(id => `'${id}'`).join(',')})`);
-  return new Map(rows ? rows.split('\n').map(row => {
-    const [id, status, notFullyIdle, killed] = row.split('|');
-    return [id, { status, notFullyIdle, killed }];
-  }) : []);
+export function isSqliteUnavailableError(error) {
+  return Boolean(error && typeof error === 'object' && error.code === 'SQLITE_UNAVAILABLE');
 }
 
-export async function readConversationStates(db, ids) {
-  const summaries = await readConversationSummaries(db, ids);
-  return new Map([...summaries].map(([id, { status, notFullyIdle, killed }]) => [
-    id,
-    killed === '1' ? 'cancelled' : (status === 'CASCADE_RUN_STATUS_IDLE' && notFullyIdle === '0'),
-  ]));
+function toBuffer(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (typeof value === 'string') return Buffer.from(value, 'hex');
+  return Buffer.alloc(0);
 }
+
+let cachedNodeSqlite;
+async function defaultLoadNodeSqlite() {
+  cachedNodeSqlite ??= import('node:sqlite').then(mod => mod?.DatabaseSync ?? null, () => null);
+  return cachedNodeSqlite;
+}
+
+async function defaultExecCli(db, sql) {
+  try {
+    const { stdout } = await exec('sqlite3', ['-readonly', '-batch', '-noheader', '-cmd', '.timeout 750', db, sql], {
+      maxBuffer: 32 * 1024 * 1024, timeout: 5_000, windowsHide: true,
+    });
+    return stdout.trim();
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') {
+      throw new SqliteUnavailableError(error);
+    }
+    throw error;
+  }
+}
+
+function withReadOnlyDb(DatabaseSync, db, fn) {
+  const conn = new DatabaseSync(db, { readOnly: true });
+  try {
+    conn.exec('PRAGMA busy_timeout = 750');
+    return fn(conn);
+  } finally {
+    conn.close();
+  }
+}
+
+export function createSqliteReader({ loadNodeSqlite = defaultLoadNodeSqlite, execCli = defaultExecCli } = {}) {
+  async function readTrajectoryMetadata(db) {
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      const data = withReadOnlyDb(DatabaseSync, db, conn =>
+        conn.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get()?.data);
+      const buf = data ? toBuffer(data) : undefined;
+      return buf?.length ? parseTrajectoryMetadata(buf) : undefined;
+    }
+    const value = await execCli(db, "SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main'");
+    return value ? parseTrajectoryMetadata(Buffer.from(value, 'hex')) : undefined;
+  }
+
+  async function readRootConversation(db) {
+    return (await readTrajectoryMetadata(db))?.rootId;
+  }
+
+  async function readUsagePage(db, after) {
+    if (!Number.isSafeInteger(after) || after < -1) throw new Error('Invalid gen_metadata idx cursor');
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      return withReadOnlyDb(DatabaseSync, db, conn =>
+        conn.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT 8')
+          .all(after)
+          .map(row => ({ idx: Number(row.idx), data: toBuffer(row.data) })));
+    }
+    const rows = await execCli(db, `SELECT idx, hex(data) FROM gen_metadata WHERE idx > ${after} ORDER BY idx LIMIT 8`);
+    return rows ? rows.split(/\r?\n/).map(line => {
+      const [idx, data] = line.split('|');
+      return { idx: Number(idx), data: Buffer.from(data, 'hex') };
+    }) : [];
+  }
+
+  async function readUsageTail(db) {
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      return withReadOnlyDb(DatabaseSync, db, conn => {
+        const row = conn.prepare('SELECT coalesce(max(idx), -1) AS tail FROM gen_metadata').get();
+        return Number(row?.tail ?? -1);
+      });
+    }
+    return Number(await execCli(db, 'SELECT coalesce(max(idx), -1) FROM gen_metadata'));
+  }
+
+  async function readConversationSummaries(db, ids) {
+    if (!ids.length) return new Map();
+    if (!ids.every(isCascadeId)) throw new Error('Invalid conversation ID');
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      return withReadOnlyDb(DatabaseSync, db, conn => {
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = conn.prepare(
+          `SELECT conversation_id, status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id IN (${placeholders})`,
+        ).all(...ids);
+        return new Map(rows.map(row => [
+          String(row.conversation_id),
+          {
+            status: String(row.status ?? ''),
+            notFullyIdle: String(row.not_fully_idle ?? ''),
+            killed: String(row.killed ?? ''),
+          },
+        ]));
+      });
+    }
+    const rows = await execCli(db, `SELECT conversation_id,status,not_fully_idle,killed FROM conversation_summaries WHERE conversation_id IN (${ids.map(id => `'${id}'`).join(',')})`);
+    return new Map(rows ? rows.split(/\r?\n/).map(row => {
+      const [id, status, notFullyIdle, killed] = row.split('|');
+      return [id, { status, notFullyIdle, killed }];
+    }) : []);
+  }
+
+  async function readConversationStates(db, ids) {
+    const summaries = await readConversationSummaries(db, ids);
+    return new Map([...summaries].map(([id, { status, notFullyIdle, killed }]) => [
+      id,
+      killed === '1' ? 'cancelled' : (status === 'CASCADE_RUN_STATUS_IDLE' && notFullyIdle === '0'),
+    ]));
+  }
+
+  return {
+    readTrajectoryMetadata,
+    readRootConversation,
+    readUsagePage,
+    readUsageTail,
+    readConversationSummaries,
+    readConversationStates,
+  };
+}
+
+const defaultReader = createSqliteReader();
+export const {
+  readTrajectoryMetadata,
+  readRootConversation,
+  readUsagePage,
+  readUsageTail,
+  readConversationSummaries,
+  readConversationStates,
+} = defaultReader;

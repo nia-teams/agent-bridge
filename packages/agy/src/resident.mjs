@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { diagnosticText } from '@nia-teams/agent-bridge-core';
 import { permissionOption } from './approval.mjs';
-import { isCascadeId, parseGenMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
+import { isCascadeId, isSqliteUnavailableError, parseGenMetadata, readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail } from './gen-metadata.mjs';
 const MAX_RECENT_IDS = 4096;
 const MAX_SETTLED_CHILDREN = 256;
 function remember(ids, id) {
@@ -372,7 +372,9 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
   const cursor = join(stateDir, 'sessions', sessionId);
   const summaryInactiveState = summary =>
     summary.killed === '1' ? 'cancelled' : (summary.status === 'CASCADE_RUN_STATUS_IDLE' && summary.notFullyIdle === '0');
+  let sqliteUnavailable = false;
   async function readChildInactiveState(id) {
+    if (sqliteUnavailable) return undefined;
     if (typeof sqlite.readConversationSummaries === 'function') {
       const summaries = await sqlite.readConversationSummaries(summariesDb, [id]);
       const summary = summaries.get(id);
@@ -440,6 +442,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
     }
   }
   const warning = message => logger.warn(message);
+  function noteSqliteUnavailable(error) {
+    if (!isSqliteUnavailableError(error)) return false;
+    if (!sqliteUnavailable) {
+      sqliteUnavailable = true;
+      warning('AGY SQLite reader unavailable (no node:sqlite and sqlite3 CLI not found on PATH); usage and subagent tracking disabled. Upgrade Node.js to 22.13+ or install sqlite3.');
+    }
+    return true;
+  }
   const db = id => join(conversationDir, `${id}.db`);
   const emit = (type, data) => uplink?.emit(type, data);
   const printable = value => typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value);
@@ -653,10 +663,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
             let childState;
             try {
               childState = await readChildInactiveState(recipient);
-            } catch { /* unreadable summaries db */ }
+            } catch (err) { noteSqliteUnavailable(err); }
             if ((childState === true || childState === 'cancelled') && !closed && child === checkChild && children.get(recipient) === activeChild) {
               try { await scanUsage(recipient, activeChild, activeChild.turnId); }
-              catch { warning('AGY child gen_metadata read/schema error'); }
+              catch (err) { if (!noteSqliteUnavailable(err)) warning('AGY child gen_metadata read/schema error'); }
               if (!closed && child === checkChild) retireChild(recipient, activeChild, childState);
             }
           });
@@ -675,17 +685,21 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
         } else if (checkedRecipient !== recipient) {
           deferSendMessageCheck(async checkChild => {
             let meta;
-            try {
-              meta = sqlite.readTrajectoryMetadata
-                ? await sqlite.readTrajectoryMetadata(db(recipient))
-                : { rootId: await sqlite.readRootConversation(db(recipient)) };
-            } catch { /* unreadable or missing db */ }
+            if (!sqliteUnavailable) {
+              try {
+                meta = sqlite.readTrajectoryMetadata
+                  ? await sqlite.readTrajectoryMetadata(db(recipient))
+                  : { rootId: await sqlite.readRootConversation(db(recipient)) };
+              } catch (err) { noteSqliteUnavailable(err); }
+            }
             if (closed || !isActiveChild(checkChild) || sid !== mainId) return;
             if (meta?.rootId === sid) {
               let tailIdx = -1;
-              try {
-                if (typeof sqlite.readUsageTail === 'function') tailIdx = await sqlite.readUsageTail(db(recipient));
-              } catch { /* fallback to -1 */ }
+              if (!sqliteUnavailable) {
+                try {
+                  if (typeof sqlite.readUsageTail === 'function') tailIdx = await sqlite.readUsageTail(db(recipient));
+                } catch (err) { noteSqliteUnavailable(err); }
+              }
               if (closed || !isActiveChild(checkChild) || sid !== mainId) return;
               if (!settledChildren.has(recipient) && !children.has(recipient)) {
                 rememberSettled(recipient, {
@@ -898,6 +912,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
     ready = request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.4.0-next.0' } });
   }
   function scanUsage(sid, run, turnId) {
+    if (sqliteUnavailable) return Promise.resolve();
     if (run.usageScan) return run.usageScan;
     const work = (async () => {
       for (;;) {
@@ -990,6 +1005,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
         if (!name.endsWith('.db')) continue;
         const sid = name.slice(0, -3);
         if (!isCascadeId(sid) || sid === rootId || seen.has(sid) || children.has(sid) || settledChildren.has(sid) || preExisting.has(sid)) continue;
+        if (sqliteUnavailable) continue;
         let meta;
         try {
           // A previous turn's children remain on disk after they age out of seen.
@@ -1000,7 +1016,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
           meta = sqlite.readTrajectoryMetadata
             ? await sqlite.readTrajectoryMetadata(db(sid))
             : { rootId: await sqlite.readRootConversation(db(sid)) };
-        } catch { continue; }
+        } catch (err) { noteSqliteUnavailable(err); continue; }
         if (child !== scanningChild) return;
         const parent = meta?.rootId;
         if (!parent) continue;
@@ -1023,9 +1039,14 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
         reconcileAbortedChild(sub);
         if (!busy || sub.turnId !== owningTurn) ensureChildLink(sub);
       }
-      if (current && mainTurn === current) {
+      if (current && mainTurn === current && !sqliteUnavailable) {
         try { await scanUsage(rootId, current, current.id); }
-        catch { current.schemaError = true; warning('AGY main gen_metadata read/schema error; retrying'); }
+        catch (err) {
+          if (!noteSqliteUnavailable(err)) {
+            current.schemaError = true;
+            warning('AGY main gen_metadata read/schema error; retrying');
+          }
+        }
         mainIdx = current.idx;
       }
       const canReactivate = () => Boolean(mainId && isActiveChild(child) && child === scanningChild);
@@ -1036,12 +1057,17 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
       const displayEpoch = mainDisplayEpoch;
       let inactive, mainSummary;
       const reactivated = [];
-      if (typeof sqlite.readConversationSummaries === 'function') {
+      if (sqliteUnavailable) {
+        inactive = new Map();
+      } else if (typeof sqlite.readConversationSummaries === 'function') {
         const skipMissingDb = children.size === 0 && sqlite.readConversationSummaries === readConversationSummaries && !existsSync(summariesDb);
         const summaries = skipMissingDb
           ? new Map()
           : await sqlite.readConversationSummaries(summariesDb, queryIds)
-              .catch(() => { if (children.size > 0) warning('AGY conversation states unreadable; retrying'); return new Map(); });
+              .catch(err => {
+                if (!noteSqliteUnavailable(err) && children.size > 0) warning('AGY conversation states unreadable; retrying');
+                return new Map();
+              });
         inactive = new Map();
         const allowReactivate = canReactivate();
         for (const [id, summary] of summaries) {
@@ -1054,7 +1080,10 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
         mainSummary = canQueryMain ? summaries.get(mainId) : undefined;
       } else {
         const states = await sqlite.readConversationStates(summariesDb, [...children.keys(), ...settledIds])
-          .catch(() => { warning('AGY conversation states unreadable; retrying'); return new Map(); });
+          .catch(err => {
+            if (!noteSqliteUnavailable(err)) warning('AGY conversation states unreadable; retrying');
+            return new Map();
+          });
         inactive = new Map();
         const allowReactivate = canReactivate();
         for (const [id, state] of states) {
@@ -1092,7 +1121,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
       }
       for (const [id, sub] of children) {
         try { await scanUsage(id, sub, sub.turnId); }
-        catch { warning('AGY child gen_metadata read/schema error'); }
+        catch (err) { if (!noteSqliteUnavailable(err)) warning('AGY child gen_metadata read/schema error'); }
         if (children.get(id) !== sub) continue;
         if (sub.awaitingActivation && sub.resumeBaseIdx !== undefined && sub.idx > sub.resumeBaseIdx) {
           sub.awaitingActivation = false;
@@ -1316,7 +1345,15 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
       }
       if (resumeId && cascadeId !== resumeId) throw new Error('AGY could not resume the interrupted conversation');
       if (cascadeId) {
-        idx = cascadeId === lastMainId ? mainIdx : await sqlite.readUsageTail(db(cascadeId));
+        if (cascadeId === lastMainId) idx = mainIdx;
+        else if (sqliteUnavailable) idx = -1;
+        else {
+          try { idx = await sqlite.readUsageTail(db(cascadeId)); }
+          catch (err) {
+            if (noteSqliteUnavailable(err)) idx = -1;
+            else throw err;
+          }
+        }
         checkCurrent();
         // History from an old runner/conversation is already accounted for by
         // that run; do not auto-discover completed pre-existing children on disk.

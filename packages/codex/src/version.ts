@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { realpath, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { diagnosticText, executableCommand, findExecutable } from '@nia-teams/agent-bridge-core';
 
@@ -7,6 +10,68 @@ const minimum = '0.167.0';
 const VERSION_CHECK_TIMEOUT_MS = 12_000;
 const exec = promisify(execFile);
 const versionLine = /^(?:codex(?:-cli)?\s+)?v?((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?)$/i;
+const WINDOWS_CODEX_TARGETS: Record<string, { triple: string; pkg: string }> = {
+  x64: { triple: 'x86_64-pc-windows-msvc', pkg: '@openai/codex-win32-x64' },
+  arm64: { triple: 'aarch64-pc-windows-msvc', pkg: '@openai/codex-win32-arm64' },
+};
+
+async function existingFile(candidate: string): Promise<string | undefined> {
+  try {
+    const canonical = await realpath(candidate);
+    if ((await stat(canonical)).isFile()) return canonical;
+  } catch { /* Probe next candidate. */ }
+  return undefined;
+}
+
+async function resolveNativeFromJs(jsPath: string, target: { triple: string; pkg: string } | undefined): Promise<string | undefined> {
+  if (!target) return undefined;
+  const vendorRoots: string[] = [];
+  try {
+    const pkgJson = createRequire(jsPath).resolve(`${target.pkg}/package.json`);
+    vendorRoots.push(join(dirname(pkgJson), 'vendor'));
+  } catch { /* Optional platform package not resolvable from this entrypoint. */ }
+  vendorRoots.push(join(dirname(jsPath), '..', 'vendor'));
+  for (const vendorRoot of vendorRoots) {
+    for (const subdir of ['bin', 'codex']) {
+      const found = await existingFile(join(vendorRoot, target.triple, subdir, 'codex.exe'));
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * On Windows, prefer the native codex.exe over .cmd/.bat shims or bin/codex.js
+ * so quoted -c TOML arguments are passed directly via CreateProcess without cmd.exe.
+ */
+export async function resolveNativeCodexBinary(
+  binary: string,
+  options: { platform?: NodeJS.Platform; arch?: string } = {},
+): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'win32' || /\.exe$/i.test(binary)) return binary;
+  const target = WINDOWS_CODEX_TARGETS[options.arch ?? process.arch];
+  if (/\.(?:mjs|cjs|js)$/i.test(binary)) {
+    return (await resolveNativeFromJs(binary, target)) ?? binary;
+  }
+  if (/\.(?:cmd|bat)$/i.test(binary)) {
+    const dir = dirname(binary);
+    if (/^codex\.(?:cmd|bat)$/i.test(basename(binary))) {
+      const siblingExe = await existingFile(join(dir, 'codex.exe'));
+      if (siblingExe) return siblingExe;
+    }
+    const siblingJs = await existingFile(join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'));
+    if (siblingJs) return (await resolveNativeFromJs(siblingJs, target)) ?? siblingJs;
+    if (target) {
+      const pkgDir = join(dir, 'node_modules', ...target.pkg.split('/'));
+      for (const subdir of ['bin', 'codex']) {
+        const found = await existingFile(join(pkgDir, 'vendor', target.triple, subdir, 'codex.exe'));
+        if (found) return found;
+      }
+    }
+  }
+  return binary;
+}
 
 function describeExecFailure(error: unknown, timeoutMs: number): string {
   if (!error || typeof error !== 'object') return diagnosticText(String(error)).slice(0, 120) || 'unknown error';
@@ -45,6 +110,7 @@ export async function findSupportedCodex(explicit?: string, timeoutMs = VERSION_
   let binary: string;
   try { binary = await findExecutable('codex', explicit); }
   catch (error) { throw versionError('not found', error); }
+  binary = await resolveNativeCodexBinary(binary);
   const command = executableCommand(binary, ['--version']);
   let output: string;
   try {
