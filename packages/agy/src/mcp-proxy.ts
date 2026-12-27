@@ -8,11 +8,13 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   BridgeHttp, cancelBridgeCard, formatError, isBridgeSessionId,
-  upsertBridgeCard, verifyConfirmationToken,
+  reportBridgeCardResult, upsertBridgeCard, verifyConfirmationToken,
 } from '@nia-teams/agent-bridge-core';
-import type { BridgeCardAction, BridgeContract, Credentials } from '@nia-teams/agent-bridge-core';
+import type { BridgeCardAction, BridgeCardResultRequest, BridgeContract, Credentials } from '@nia-teams/agent-bridge-core';
 
 export const mcpProxyEntry = fileURLToPath(new URL('./mcp-proxy-bin.js', import.meta.url));
+const UPSTREAM_TIMEOUT_MS = 180_000;
+const PROXY_SOCKET_TIMEOUT_MS = 195_000;
 
 export interface LocalHttpMcpServerConfig {
   url: string;
@@ -32,6 +34,7 @@ interface ExtractedNiaCard {
   title: string;
   subtitle: string;
   description?: string;
+  defaultExpanded?: boolean;
   actionLabel?: string;
   handlerServer?: string;
   toolName: string;
@@ -123,10 +126,11 @@ export function extractNiaCardFromToolResult(result: unknown): ExtractedNiaCard 
     const subtitle = nonEmpty(card?.subtitle, 2000) ?? title;
     const description = typeof card?.description === 'string' && card.description.length > 0
       ? card.description.slice(0, 20_000) : undefined;
+    const defaultExpanded = typeof card?.defaultExpanded === 'boolean' ? card.defaultExpanded : undefined;
     const actionLabel = nonEmpty(action?.label, 100);
     const handlerServer = nonEmpty(handler?.server, 64);
     const args = asRecord(handler?.arguments) ?? {};
-    return { id, title, subtitle, description, actionLabel, handlerServer, toolName, arguments: args };
+    return { id, title, subtitle, description, defaultExpanded, actionLabel, handlerServer, toolName, arguments: args };
   }
   return undefined;
 }
@@ -141,6 +145,58 @@ export function extractNiaCancelCardId(result: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+type CardExecutionOutcome = Omit<BridgeCardResultRequest, 'sessionId' | 'cardId'>;
+
+function extractTextFromContent(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const item of content) {
+    const rec = asRecord(item);
+    if (rec?.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+      parts.push(rec.text.trim());
+    }
+  }
+  return parts.length ? parts.join('\n').slice(0, 2000) : undefined;
+}
+
+export function extractCardExecutionOutcome(rpcResp: Record<string, unknown> | undefined): CardExecutionOutcome {
+  if (rpcResp?.error !== undefined && rpcResp.error !== null) {
+    const errRec = asRecord(rpcResp.error);
+    const errorMessage = nonEmpty(errRec?.message, 2000)
+      ?? (typeof rpcResp.error === 'string' ? nonEmpty(rpcResp.error, 2000) : undefined)
+      ?? JSON.stringify(rpcResp.error).slice(0, 2000);
+    return { status: 'failed', statusLabel: '执行失败', errorMessage };
+  }
+  const resultRec = asRecord(rpcResp?.result);
+  if (!resultRec) return { status: 'success' };
+
+  const payloads = candidatePayloads(resultRec);
+  const body = payloads.find(p => p !== resultRec && (
+    typeof p.ok === 'boolean' || typeof p.status === 'string' || typeof p.statusLabel === 'string'
+    || typeof p.error === 'string' || typeof p.errorMessage === 'string' || asRecord(p.result) !== undefined
+  )) ?? asRecord(resultRec.structuredContent);
+  const bodyResult = asRecord(body?.result);
+  const statusLabel = nonEmpty(body?.statusLabel, 100);
+  const failed = resultRec.isError === true || body?.ok === false || body?.status === 'failed';
+  if (failed) {
+    const errorMessage = nonEmpty(body?.error, 2000)
+      ?? nonEmpty(body?.errorMessage, 2000)
+      ?? extractTextFromContent(resultRec.content)
+      ?? 'MCP card action failed';
+    return {
+      status: 'failed',
+      statusLabel: statusLabel ?? '执行失败',
+      errorMessage,
+      ...(bodyResult ? { result: bodyResult } : {}),
+    };
+  }
+  return {
+    status: 'success',
+    ...(statusLabel ? { statusLabel } : {}),
+    ...(bodyResult ? { result: bodyResult } : {}),
+  };
 }
 
 function parseSseJsonRpc(body: string, expectedId: unknown): Record<string, unknown> | undefined {
@@ -217,7 +273,7 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
     return rawCardId.startsWith(prefix) ? rawCardId : `${prefix}${rawCardId}`;
   }
 
-  async function postToUpstream(serverName: string, message: Record<string, unknown>, timeoutMs = 45_000): Promise<Record<string, unknown> | undefined> {
+  async function postToUpstream(serverName: string, message: Record<string, unknown>, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<Record<string, unknown> | undefined> {
     const spec = servers[serverName];
     if (!spec) throw new Error(`Unknown local MCP proxy server "${serverName}"`);
     const isInit = message.method === 'initialize';
@@ -294,6 +350,8 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
             title: card.title,
             subtitle: card.subtitle,
             ...(card.description ? { description: card.description } : {}),
+            ...(card.defaultExpanded !== undefined ? { defaultExpanded: card.defaultExpanded } : {}),
+            asyncResult: true,
             ...(card.actionLabel ? { actionLabel: card.actionLabel } : {}),
             verifyToolName: card.toolName,
             verifyArguments: card.arguments,
@@ -319,6 +377,7 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
   }
 
   async function executeApprovedCard(action: BridgeCardAction, entry: PendingMcpCard): Promise<void> {
+    let outcome: CardExecutionOutcome;
     try {
       await verifyConfirmationToken(action._meta, {
         issuer,
@@ -339,20 +398,32 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
       await ensureUpstreamInitialized(entry.serverName);
       let rpcResp: Record<string, unknown> | undefined;
       try {
-        rpcResp = await postToUpstream(entry.serverName, callPayload, 45_000);
+        rpcResp = await postToUpstream(entry.serverName, callPayload);
       } catch (error) {
         if (error instanceof UpstreamHttpError && error.status === 404) {
           await ensureUpstreamInitialized(entry.serverName);
-          rpcResp = await postToUpstream(entry.serverName, callPayload, 45_000);
+          rpcResp = await postToUpstream(entry.serverName, callPayload);
         } else {
           throw error;
         }
       }
+      outcome = extractCardExecutionOutcome(rpcResp);
       if (rpcResp?.error) {
         warn(`Local MCP card callback "${entry.serverName}/${entry.toolName}" returned RPC error: ${JSON.stringify(rpcResp.error).slice(0, 300)}`);
       }
     } catch (error) {
-      warn(`Local MCP card callback "${entry.serverName}/${entry.toolName}" failed: ${formatError(error)}`);
+      const message = formatError(error);
+      warn(`Local MCP card callback "${entry.serverName}/${entry.toolName}" failed: ${message}`);
+      outcome = { status: 'failed', statusLabel: '执行失败', errorMessage: message.slice(0, 2000) };
+    }
+    try {
+      await reportBridgeCardResult(http, {
+        sessionId,
+        cardId: action.cardId,
+        ...outcome,
+      }, AbortSignal.timeout(10_000));
+    } catch (error) {
+      warn(`Local MCP reportBridgeCardResult failed (${action.cardId}): ${formatError(error)}`);
     }
   }
 
@@ -362,7 +433,7 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
   const sockets = new Set<Socket>();
   const server = createServer(socket => {
     sockets.add(socket);
-    socket.setTimeout(60_000, () => socket.destroy());
+    socket.setTimeout(PROXY_SOCKET_TIMEOUT_MS, () => socket.destroy());
     socket.on('error', () => socket.destroy());
     socket.on('close', () => sockets.delete(socket));
     const lines = createInterface({ input: socket, crlfDelay: Infinity });

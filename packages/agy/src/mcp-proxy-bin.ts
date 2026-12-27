@@ -12,7 +12,7 @@ if (!socketPath || !serverName) {
 function forward(message: unknown): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath!);
-    socket.setTimeout(60_000, () => socket.destroy(new Error('Local MCP proxy timed out')));
+    socket.setTimeout(195_000, () => socket.destroy(new Error('Local MCP proxy timed out')));
     let settled = false;
     const finish = (error?: Error, line?: string) => {
       if (settled) return;

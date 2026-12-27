@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { canonicalJsonSha256 } from '@nia-teams/agent-bridge-core';
-import { createLocalMcpProxy, loadMcpProxyConfig } from '../dist/mcp-proxy.js';
+import { createLocalMcpProxy, extractCardExecutionOutcome, loadMcpProxyConfig } from '../dist/mcp-proxy.js';
 
 function signConfirmationToken(privateKey, kid, claims) {
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
@@ -66,6 +66,34 @@ test('loadMcpProxyConfig validates mcpServers and rejects reserved/invalid entri
   }
 });
 
+test('extractCardExecutionOutcome handles error:null, JSON text payloads, and plain text success', () => {
+  assert.deepEqual(
+    extractCardExecutionOutcome({ jsonrpc: '2.0', id: 1, error: null, result: { content: [{ type: 'text', text: 'done' }] } }),
+    { status: 'success' },
+  );
+  assert.deepEqual(
+    extractCardExecutionOutcome({
+      jsonrpc: '2.0', id: 2,
+      result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ errorMessage: 'GUI locked', result: { retryable: true } }) }] },
+    }),
+    { status: 'failed', statusLabel: '执行失败', errorMessage: 'GUI locked', result: { retryable: true } },
+  );
+  assert.deepEqual(
+    extractCardExecutionOutcome({
+      jsonrpc: '2.0', id: 3,
+      result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'contact missing', statusLabel: '未找到联系人' }) }] },
+    }),
+    { status: 'failed', statusLabel: '未找到联系人', errorMessage: 'contact missing' },
+  );
+  assert.deepEqual(
+    extractCardExecutionOutcome({
+      jsonrpc: '2.0', id: 4,
+      result: { content: [{ type: 'text', text: JSON.stringify({ result: { messageId: 'm42' } }) }] },
+    }),
+    { status: 'success', result: { messageId: 'm42' } },
+  );
+});
+
 test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clicks, recovers stale session and forwards _meta callback', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-mcp-proxy-'));
   const tokenFile = join(dir, 'token');
@@ -79,6 +107,7 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
   const userId = 'c'.repeat(24);
   const upserts = [];
   const cancels = [];
+  const cardResults = [];
 
   const niaServer = await startHttpServer(async (req, res) => {
     const chunks = [];
@@ -101,6 +130,12 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
       res.end(JSON.stringify({ ok: true, canceled: true }));
       return;
     }
+    if (req.url === '/api/bridge/cards/result') {
+      cardResults.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cardId: body.cardId, status: body.status }));
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -110,6 +145,7 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
   let activeSessionId = 'mcp-sess-1';
   let sessionCounter = 1;
   let forceStaleOnce = false;
+  let nextExecuteMode = 'success';
 
   const localMcp = await startHttpServer(async (req, res) => {
     receivedHeaders.push(req.headers['x-local-bridge-secret']);
@@ -147,6 +183,7 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
               title: 'Send reply to Alice',
               subtitle: 'Local Reply · Alice',
               description: 'See you at 7pm',
+              defaultExpanded: true,
               action: {
                 label: 'Send',
                 handler: {
@@ -180,7 +217,27 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     if (msg.method === 'tools/call' && msg.params.name === 'execute_local_send') {
       executedCallbacks.push({ params: msg.params, secret: req.headers['x-local-bridge-secret'], sid: req.headers['mcp-session-id'] });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'sent' }] } }));
+      if (nextExecuteMode === 'isError') {
+        res.end(JSON.stringify({
+          jsonrpc: '2.0', id: msg.id,
+          result: { isError: true, content: [{ type: 'text', text: 'WeChat window not found' }], structuredContent: { ok: false, error: 'WeChat window not found', statusLabel: '发送失败' } },
+        }));
+        return;
+      }
+      if (nextExecuteMode === 'rpcError') {
+        res.end(JSON.stringify({
+          jsonrpc: '2.0', id: msg.id,
+          error: { code: -32000, message: 'Upstream tool crashed' },
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: {
+          content: [{ type: 'text', text: 'sent' }],
+          structuredContent: { ok: true, status: 'success', statusLabel: '已发送', result: { messageId: 'wx-1' } },
+        },
+      }));
       return;
     }
     res.writeHead(400);
@@ -223,6 +280,8 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     const expectedWireCardId = `agent_bridge:${teamId}:local-send:draft_123`;
     const expectedArgs = { proposalId: 'draft_123', text: 'See you at 7pm' };
     assert.equal(upserts[0].cardId, expectedWireCardId);
+    assert.equal(upserts[0].defaultExpanded, true);
+    assert.equal(upserts[0].asyncResult, true);
     assert.equal(upserts[0].verifyToolName, 'execute_local_send');
     assert.deepEqual(upserts[0].verifyArguments, expectedArgs);
     assert.equal(upserts[0].actionLabel, 'Send');
@@ -264,7 +323,7 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     // Second concurrent click must be ignored synchronously
     assert.equal(proxy.cardAction({ ...approvedAction, deliveryId: 'd1-dup' }), false);
 
-    for (let i = 0; i < 40 && executedCallbacks.length === 0; i++) {
+    for (let i = 0; i < 40 && cardResults.length < 1; i++) {
       await new Promise(r => setTimeout(r, 25));
     }
     assert.equal(executedCallbacks.length, 1);
@@ -274,6 +333,50 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     assert.deepEqual(executedCallbacks[0].params.arguments, expectedArgs);
     assert.equal(executedCallbacks[0].params._meta['nia/confirmationToken'], token);
     assert.equal(warnings.length, 0);
+    assert.deepEqual(cardResults[0], {
+      sessionId,
+      cardId: expectedWireCardId,
+      status: 'success',
+      statusLabel: '已发送',
+      result: { messageId: 'wx-1' },
+    });
+
+    // isError: true failure callback reports failed card result
+    nextExecuteMode = 'isError';
+    await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 21, method: 'tools/call',
+      params: { name: 'draft_local_reply', arguments: { to: 'Alice', text: 'See you at 7pm' } },
+    });
+    assert.equal(proxy.cardAction({ ...approvedAction, deliveryId: 'd-iserror' }), true);
+    for (let i = 0; i < 40 && cardResults.length < 2; i++) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.deepEqual(cardResults[1], {
+      sessionId,
+      cardId: expectedWireCardId,
+      status: 'failed',
+      statusLabel: '发送失败',
+      errorMessage: 'WeChat window not found',
+    });
+
+    // JSON-RPC error callback reports failed card result
+    nextExecuteMode = 'rpcError';
+    await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 22, method: 'tools/call',
+      params: { name: 'draft_local_reply', arguments: { to: 'Alice', text: 'See you at 7pm' } },
+    });
+    assert.equal(proxy.cardAction({ ...approvedAction, deliveryId: 'd-rpcerror' }), true);
+    for (let i = 0; i < 40 && cardResults.length < 3; i++) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.deepEqual(cardResults[2], {
+      sessionId,
+      cardId: expectedWireCardId,
+      status: 'failed',
+      statusLabel: '执行失败',
+      errorMessage: 'Upstream tool crashed',
+    });
+    nextExecuteMode = 'success';
 
     // Cancel card propagation
     await sendStdioRpc(child, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cancel_draft', arguments: {} } });
@@ -292,9 +395,14 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
       clickedBy: { userId, name: 'Test User' },
       _meta: { 'nia/confirmationToken': 'invalid.jwt.token' },
     }), true);
-    await new Promise(r => setTimeout(r, 100));
-    assert.equal(executedCallbacks.length, 1);
+    for (let i = 0; i < 40 && cardResults.length < 4; i++) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(executedCallbacks.length, 3);
     assert.ok(warnings.some(w => w.includes('Invalid Bridge confirmation token')));
+    assert.equal(cardResults[3].status, 'failed');
+    assert.equal(cardResults[3].statusLabel, '执行失败');
+    assert.ok(cardResults[3].errorMessage.includes('Invalid Bridge confirmation token'));
 
     // Canceled card action clears pending without invoking upstream tool
     await sendStdioRpc(child, {
@@ -312,7 +420,7 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
       clickedBy: { userId, name: 'Test User' },
       _meta: { 'nia/confirmationToken': token },
     }), false);
-    assert.equal(executedCallbacks.length, 1);
+    assert.equal(executedCallbacks.length, 3);
   } finally {
     child.kill();
     await proxy.close();

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { BridgeHttp, cancelBridgeCard, canonicalJson, parseBridgeSse, upsertBridgeCard, verifyConfirmationToken } from '../dist/index.js';
+import { BridgeHttp, cancelBridgeCard, canonicalJson, parseBridgeSse, reportBridgeCardResult, upsertBridgeCard, verifyConfirmationToken } from '../dist/index.js';
 import { confirmationFixture } from './confirmation-fixture.mjs';
 import { sse, session, temp } from './helpers.mjs';
 
@@ -92,24 +92,29 @@ test('card HTTP helpers send the exact wire bodies, reload token on 401 and chec
   const tokenFile = join(await temp(t), 'token');
   await writeFile(tokenFile, 'old');
   const signal = new AbortController().signal;
-  const upsert = { sessionId: session, cardId, toolCallId: 'tool-call', title: 'Allow?', subtitle: 'shell', verifyToolName: 'agy.approval', verifyArguments: {} };
+  const upsert = { sessionId: session, cardId, toolCallId: 'tool-call', title: 'Allow?', subtitle: 'shell', defaultExpanded: true, asyncResult: true, verifyToolName: 'agy.approval', verifyArguments: {} };
   const cancel = { sessionId: session, cardId };
+  const cardResult = { sessionId: session, cardId, status: 'success', statusLabel: 'Sent', result: { messageId: 'm1' } };
   const requests = [];
   const http = new BridgeHttp({ baseUrl: 'https://bridge.invalid', tokenFile, fetchImpl: async (url, init) => {
     const route = new URL(url).pathname;
     requests.push([route, init.headers.get('Authorization'), JSON.parse(init.body)]);
     assert.equal(init.method, 'POST');
     assert.equal(init.signal, signal);
-    if (requests.length === 1 || requests.length === 3) {
-      await writeFile(tokenFile, requests.length === 1 ? 'new' : 'newer');
+    if (requests.length === 1 || requests.length === 3 || requests.length === 6) {
+      await writeFile(tokenFile, requests.length === 1 ? 'new' : requests.length === 3 ? 'newer' : 'newest');
       return new Response('', { status: 401 });
     }
-    return Response.json(route.endsWith('upsert') ? { ok: true, cardId, status: 'pending' } : { ok: true, canceled: requests.length === 4 });
+    if (route.endsWith('upsert')) return Response.json({ ok: true, cardId, status: 'pending' });
+    if (route.endsWith('result')) return Response.json({ ok: true, cardId, status: 'success' });
+    return Response.json({ ok: true, canceled: requests.length === 4 });
   } });
   await upsertBridgeCard(http, upsert, signal);
   await cancelBridgeCard(http, cancel, signal);
   await assert.rejects(cancelBridgeCard(http, cancel, signal), /Invalid Bridge card cancellation/);
+  await reportBridgeCardResult(http, cardResult, signal);
   assert.deepEqual(requests, [['/api/bridge/cards/upsert', 'Bearer old', upsert], ['/api/bridge/cards/upsert', 'Bearer new', upsert],
     ['/api/bridge/cards/cancel', 'Bearer new', cancel], ['/api/bridge/cards/cancel', 'Bearer newer', cancel],
-    ['/api/bridge/cards/cancel', 'Bearer newer', cancel]]);
+    ['/api/bridge/cards/cancel', 'Bearer newer', cancel],
+    ['/api/bridge/cards/result', 'Bearer newer', cardResult], ['/api/bridge/cards/result', 'Bearer newest', cardResult]]);
 });
