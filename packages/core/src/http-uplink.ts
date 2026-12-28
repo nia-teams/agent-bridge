@@ -1,13 +1,20 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { normalizeServerUrl, BridgeHttpError } from './http.js';
+import { downloadFile, safeName } from './file-transfer.js';
+import { assertAllowedTransferUrl, normalizeServerUrl, BridgeHttpError } from './http.js';
 import { BridgeMessageAssembler } from './message-assembler.js';
 import type { BridgeCardCancelRequest, BridgeCardResultRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
 export class BridgeHttp {
   readonly baseUrl: string;
-  constructor(private readonly options: BridgeHttpOptions) { this.baseUrl = normalizeServerUrl(options.baseUrl); }
+  readonly fetchImpl?: typeof fetch;
+  constructor(private readonly options: BridgeHttpOptions) {
+    this.baseUrl = normalizeServerUrl(options.baseUrl);
+    this.fetchImpl = options.fetchImpl;
+  }
   async request(route: string, signal: AbortSignal, body?: object): Promise<Response> {
     const token = (await readFile(this.options.tokenFile, { encoding: 'utf8', signal })).trim();
     if (!token || /\s/.test(token)) throw new Error('Invalid Bridge bearer token file');
@@ -81,7 +88,76 @@ export async function fetchBridgeTools(http: BridgeHttp, sessionId: string, sign
 export async function callBridgeTool(http: BridgeHttp, sessionId: string, call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
   const deadline = signalWithTimeout(120_000, signal);
   const body = { ...call, sessionId };
-  return postWithAuthRetry(http, 'tool-call', deadline, body);
+  const result = await postWithAuthRetry<ToolResult>(http, 'tool-call', deadline, body);
+  if (call.name !== 'fetch_file') return result;
+  return materializeFetchFileResult(http, call.arguments, result, signal);
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const isByteCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isIdentifier = (value: string): boolean => /^[a-z\d_-]{1,128}$/iu.test(value);
+
+async function materializeFetchFileResult(
+  http: BridgeHttp,
+  args: Record<string, unknown>,
+  result: ToolResult,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
+  let payload: unknown = result.content;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch { return result; }
+  }
+  if (!isRecord(payload) || payload._niaBridgeDownload !== true) return result;
+  try {
+    if (
+      result.isError ||
+      typeof payload.downloadUrl !== 'string' ||
+      typeof payload.filename !== 'string' ||
+      !isByteCount(payload.size) ||
+      typeof payload.targetTeamId !== 'string' ||
+      !isIdentifier(payload.targetTeamId) ||
+      typeof payload.sourcePath !== 'string'
+    ) {
+      throw new Error('Invalid file download ticket');
+    }
+    const file = safeName(payload.filename);
+    const team = payload.targetTeamId;
+    const explicit = typeof args.to === 'string' ? args.to.trim() : '';
+    const serverDefault = `.fetched/${team}/${payload.filename}`;
+    if (payload.destinationPath !== undefined && payload.destinationPath !== (explicit || serverDefault)) {
+      throw new Error('Invalid file download ticket');
+    }
+    const url = assertAllowedTransferUrl(payload.downloadUrl, http.baseUrl, { sameOrigin: true });
+    const base = process.cwd();
+    let destPath: string;
+    if (explicit) {
+      if (explicit === '~' || /[/\\]$/u.test(explicit) || /\x00/u.test(explicit) || /(?:^|[/\\])\.\.(?:$|[/\\])/u.test(explicit)) {
+        throw new Error('Invalid file destination');
+      }
+      if (isAbsolute(explicit) || /^~[/\\]/u.test(explicit)) {
+        destPath = /^~[/\\]/u.test(explicit) ? resolve(homedir(), explicit.slice(2)) : resolve(base, explicit);
+        if (destPath === homedir()) throw new Error('Invalid file destination');
+      } else {
+        const parts = explicit.split(/[/\\]/u).filter(part => part !== '.' && part !== '').map(safeName);
+        if (!parts.length) throw new Error('Invalid file destination');
+        destPath = join(base, ...parts);
+      }
+    } else {
+      destPath = join(base, '.fetched', team, file);
+    }
+    await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+    const size = await downloadFile(url, destPath, signal, payload.size, http.fetchImpl);
+    return { content: `Fetched ${payload.sourcePath} from agent ${team} to ${destPath} (${size} bytes). Use your local read tool on this path.` };
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Never return the raw envelope or any underlying HTTP error containing the signed download URL.
+    const message = error instanceof Error && /^(?:HTTP file download failed|Download exceeds size limit|Downloaded file size does not match the ticket|Invalid file download ticket|Invalid file destination)/u.test(error.message)
+      ? ` ${error.message}.`
+      : '';
+    return { isError: true, content: `Could not fetch the file locally.${message}` };
+  }
 }
 
 async function requestWithAuthRetry(http: BridgeHttp, route: string, signal: AbortSignal, body?: object): Promise<Response> {

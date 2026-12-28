@@ -2,6 +2,12 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+- **`fetch_file` local download materialization (`@nia-teams/agent-bridge-core`)**: Restored transparent handling of `_niaBridgeDownload` responses in `callBridgeTool` so external Agents automatically download cross-agent files to `<cwd>/.fetched/<agentId>/<filename>` (or an explicit `to` path) with same-origin transfer URL enforcement, path validation, size verification, and sanitized errors without exposing signed ticket URLs.
+- Aligned all 9 adapter packages to `@nia-teams/agent-bridge-core@0.4.1`.
+
 ## [0.4.0] - 2026-12-28
 
 Unified all 10 workspace packages (`@nia-teams/agent-bridge-core` and all 9 adapters) onto the HTTP/SSE v2 architecture and promoted `0.4.0` to the npm `latest` dist-tag.
