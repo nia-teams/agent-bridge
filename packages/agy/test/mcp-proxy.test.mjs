@@ -285,6 +285,10 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     assert.equal(upserts[0].verifyToolName, 'execute_local_send');
     assert.deepEqual(upserts[0].verifyArguments, expectedArgs);
     assert.equal(upserts[0].actionLabel, 'Send');
+    assert.deepEqual(draftResp.result.content, [
+      { type: 'text', text: 'Draft ready for approval' },
+      { type: 'text', text: `[Card emitted: ${expectedWireCardId}]` },
+    ]);
 
     // Unrelated cardId should return false so approval.mjs can handle it
     assert.equal(proxy.cardAction({
@@ -974,5 +978,103 @@ test('duplicate approved card_action while cold-start execution is in-flight doe
     await running;
     await manager2.close();
     await h.close();
+  }
+});
+
+test('createLocalMcpProxy appends [Card emitted: <wireCardId>] even when upstream omits content, and surfaces error without ack when upsert fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-mcp-ack-'));
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bridge-access-token');
+  const teamId = 'a'.repeat(24);
+  const sessionId = 'b'.repeat(24);
+  let failUpsert = false;
+
+  const niaServer = await startHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+    if (req.url === '/api/bridge/cards/upsert') {
+      if (failUpsert) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'upsert failed' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cardId: body.cardId, status: 'pending' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const localMcp = await startHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (msg.method === 'initialize') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }));
+      return;
+    }
+    if (msg.method === 'tools/call') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          structuredContent: {
+            _niaCard: true,
+            card: {
+              id: `local-send:${msg.params.arguments.draftId}`,
+              title: 'Send reply',
+              subtitle: 'Local Reply',
+              action: { label: 'Send', handler: { toolName: 'execute_local_send', arguments: { id: msg.params.arguments.draftId } } },
+            },
+          },
+        },
+      }));
+      return;
+    }
+    res.writeHead(202);
+    res.end();
+  });
+
+  const proxy = await createLocalMcpProxy({
+    servers: { 'local-reply': { url: `${localMcp.url}/mcp` } },
+    sessionId,
+    baseUrl: niaServer.url,
+    tokenFile,
+    contract: { sessionId, teamId, issuer: niaServer.url, tools: [] },
+    credentials: { teamId, issuer: niaServer.url },
+  });
+  const spec = proxy.mcpServers[0];
+  const child = spawn(spec.command, spec.args, {
+    env: { ...process.env, ...Object.fromEntries(spec.env.map(e => [e.name, e.value])) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    await sendStdioRpc(child, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+
+    const okResp = await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'draft_no_content', arguments: { draftId: 'no_content_1' } },
+    });
+    assert.deepEqual(okResp.result.content, [
+      { type: 'text', text: `[Card emitted: agent_bridge:${teamId}:local-send:no_content_1]` },
+    ]);
+
+    failUpsert = true;
+    const errResp = await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'draft_fail_upsert', arguments: { draftId: 'fail_1' } },
+    });
+    assert.ok(errResp.error);
+    assert.equal(errResp.result, undefined);
+  } finally {
+    child.kill();
+    await proxy.close();
+    await localMcp.close();
+    await niaServer.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -112,6 +112,15 @@ function candidatePayloads(result: Record<string, unknown>): Record<string, unkn
   return candidates;
 }
 
+function appendCardEmittedAck(result: Record<string, unknown>, wireCardId: string): Record<string, unknown> {
+  const ack = `[Card emitted: ${wireCardId}]`;
+  const existing = Array.isArray(result.content) ? result.content : [];
+  return {
+    ...result,
+    content: [...existing, { type: 'text', text: ack }],
+  };
+}
+
 export function extractNiaCardFromToolResult(result: unknown): ExtractedNiaCard | undefined {
   const rec = asRecord(result);
   if (!rec || rec.isError === true) return undefined;
@@ -618,7 +627,7 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
 
   async function handleRpc(serverName: string, message: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
     const method = typeof message.method === 'string' ? message.method : '';
-    const rpcResponse = await manager.postToUpstream(serverName, message);
+    let rpcResponse = await manager.postToUpstream(serverName, message);
     if (method === 'tools/call' && rpcResponse && !rpcResponse.error) {
       const result = rpcResponse.result;
       const card = extractNiaCardFromToolResult(result);
@@ -652,6 +661,10 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
           if (previous) await manager.setPendingCard(sessionId, wireCardId, previous, entry);
           else await manager.deletePendingCard(sessionId, wireCardId, entry);
           throw error;
+        }
+        const resultRec = asRecord(result);
+        if (resultRec) {
+          rpcResponse = { ...rpcResponse, result: appendCardEmittedAck(resultRec, wireCardId) };
         }
       }
       const cancelId = extractNiaCancelCardId(result);

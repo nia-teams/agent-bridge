@@ -2,6 +2,11 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.4.3] - 2026-12-28
+
+### Fixed
+- **Expose emitted card ID in `--mcp-proxy` tool results (`@nia-teams/agy-bridge`)**: Append `[Card emitted: <wireCardId>]` to the `content` array returned to AGY after `upsertBridgeCard` succeeds, so models that only read MCP `content` text receive the exact card ID needed for `cancel_card`.
+
 ## [0.4.2] - 2026-12-28
 
 ### Fixed
