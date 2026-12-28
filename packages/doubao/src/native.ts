@@ -5,7 +5,11 @@ import { access, realpath, stat } from 'node:fs/promises';
 import { homedir, platform } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { TurnContext, TurnResult } from '@nia-teams/agent-bridge-core';
+
+export interface NativeDoubaoResult {
+  sessionId: string;
+  text: string;
+}
 
 /** Official CLI discovery prefers its OS runtime over potentially interactive npm launchers. */
 export async function resolveNativeDoubaoBinary(explicit?: string, environment = { os: platform(), home: homedir(), env: process.env }, bundledDriver?: string): Promise<string> {
@@ -29,6 +33,7 @@ export async function resolveNativeDoubaoBinary(explicit?: string, environment =
   }
   throw new Error(`Cannot find official @bytedance/doubao-cli${explicit ? ` at ${explicit}` : ''}. Install it or pass --doubao-bin <official-binary>; alternatively install/sign in to DoubaoWork.app or Doubao.app, or explicitly select --platform headless.`);
 }
+
 async function nativeAuthenticated(binary: string, cwd: string): Promise<boolean> {
   return new Promise((resolveStatus, reject) => {
     const command = executableCommand(binary, ['auth', 'status', '--verify']);
@@ -39,6 +44,7 @@ async function nativeAuthenticated(binary: string, cwd: string): Promise<boolean
     });
   });
 }
+
 export async function readyNativeDoubao(binary: string, cwd: string, interactive: boolean): Promise<void> {
   if (await nativeAuthenticated(binary, cwd)) return;
   if (!interactive) throw new Error('Doubao CLI is not signed in. Run nia-doubao start in an interactive local terminal for QR login, or run doubao login in your terminal first. Login is never performed in Nia Teams chat.');
@@ -53,11 +59,16 @@ export async function readyNativeDoubao(binary: string, cwd: string, interactive
 }
 
 /** Official text CLI transport: its login, flags and session markers differ from CDP. */
-export async function runNativeDoubao(binary: string, options: { cwd: string; model?: string; fullAuto: boolean }, context: TurnContext, resume?: string): Promise<TurnResult> {
-  context.signal.throwIfAborted();
+export async function runNativeDoubao(
+  binary: string,
+  options: { cwd: string; model?: string; fullAuto: boolean },
+  input: { systemPrompt: string; prompt: string; signal: AbortSignal },
+  resume?: string,
+): Promise<NativeDoubaoResult> {
+  input.signal.throwIfAborted();
   const result = await new Promise<{ text: string; sessionId?: string; code: number | null; stderr: string }>((resolveTurn, reject) => {
     const args = ['-C', options.cwd, '--permission-mode', options.fullAuto ? 'always_allow' : 'ask_always',
-      ...(options.model ? ['--model', options.model] : []), ...(resume ? ['--resume', resume] : []), '-p', (resume ? context.prompt : `${context.systemPrompt}\n\n${context.prompt}`)];
+      ...(options.model ? ['--model', options.model] : []), ...(resume ? ['--resume', resume] : []), '-p', (resume ? input.prompt : `${input.systemPrompt}\n\n${input.prompt}`)];
     const command = executableCommand(binary, args);
     const child = spawn(command.file, command.args, { ...command.options, cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let text = '', stderr = '', sessionId: string | undefined, overflow = false;
@@ -70,34 +81,38 @@ export async function runNativeDoubao(binary: string, options: { cwd: string; mo
       escalation ??= setTimeout(() => kill('SIGKILL'), 1500);
       escalation.unref();
     };
-    context.signal.addEventListener('abort', terminate, { once: true });
-    if (context.signal.aborted) terminate();
+    input.signal.addEventListener('abort', terminate, { once: true });
+    if (input.signal.aborted) terminate();
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', data => {
+      if (overflow) return;
       text += data;
       if (Buffer.byteLength(text) > 480 * 1024) { overflow = true; terminate(); }
     });
-    createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => {
+    const stderrReader = createInterface({ input: child.stderr, crlfDelay: Infinity });
+    stderrReader.on('line', line => {
       stderr = (stderr + line + '\n').slice(-64 * 1024);
       try {
         const event = JSON.parse(line);
-        if (event.type === 'session' && typeof event.session_id === 'string' && event.session_id.trim()) sessionId = event.session_id;
+        if (event.type === 'session' && typeof event.session_id === 'string' && event.session_id.trim()) sessionId = event.session_id.trim();
       } catch { /* Native diagnostics may be plain text. */ }
     });
-    const cleanup = () => { context.signal.removeEventListener('abort', terminate); if (escalation) clearTimeout(escalation); };
+    const cleanup = () => {
+      input.signal.removeEventListener('abort', terminate);
+      if (escalation) clearTimeout(escalation);
+      stderrReader.close();
+    };
     child.once('error', () => { cleanup(); reject(new Error('Unable to start official Doubao CLI; check --doubao-bin and its runtime installation.')); });
     child.once('close', code => {
-      if (context.signal.aborted || overflow) kill('SIGKILL');
+      if (input.signal.aborted || overflow) kill('SIGKILL');
       cleanup();
-      if (context.signal.aborted) reject(context.signal.reason);
+      if (input.signal.aborted) reject(input.signal.reason);
       else if (overflow) reject(new Error('Doubao output exceeds bridge frame limit'));
       else resolveTurn({ text: text.trim(), sessionId, code, stderr });
     });
   });
-  context.signal.throwIfAborted();
+  input.signal.throwIfAborted();
   if (result.code !== 0) throw new Error(`Doubao CLI failed (${result.code}): ${result.stderr.trim() || 'No diagnostic output'}`);
   if (!result.sessionId) throw new Error('Doubao CLI did not emit a session marker; refusing an unresumable successful turn');
-  await context.session(`cli:${result.sessionId}`);
-  if (result.text?.trim()) await context.send(result.text);
-  return;
+  return { sessionId: result.sessionId, text: result.text };
 }

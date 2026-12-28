@@ -1,65 +1,52 @@
-# @nia-teams/pi-bridge
+# Nia Teams Pi Bridge
 
-Connect [Pi Coding Agent](https://pi.dev) to [Nia Teams](https://nia-teams.com). The bridge uses your installed `pi` CLI and provider credentials; it does not install a Pi SDK.
+English | [简体中文](./README_CN.md)
 
-```sh
-npm install -g @nia-teams/pi-bridge
-nia-pi connect --cwd "/path/to/workspace"
-```
-
-AI coding agents: load [skills/nia-teams-pi/SKILL.md](./skills/nia-teams-pi/SKILL.md). The npm install path is `node_modules/@nia-teams/pi-bridge/skills/nia-teams-pi/SKILL.md`. To discover the skill inside Pi, run `pi install npm:@nia-teams/pi-bridge`; install the CLI separately for `nia-pi` commands.
-
-## WeChat connect
-
-Use Node.js 20+ for the bridge, and meet your installed Pi release's Node requirement. Run `pi` and set up a model provider under the same OS account that will run the bridge. The bridge supports Pi 1.6.0 and the Pi 0.74.2 release for Node.js 20. See the [RPC compatibility notes](./docs/SPECIFICATION.md#turn-completion) for how it detects turn completion.
-
-Scan the terminal QR code with WeChat and approve the connection. The CLI saves the Agent credentials locally, starts the daemon, and prints a one-time **Handoff URL** for the GroupChat. Keep that URL private. Use `--no-browser` to print it without opening it and `--no-start` if the daemon is already running or should stay stopped.
-
-`--group-link <url-or-token>` joins an existing chat using its `/join/` invite URL or token. Without it, `connect` creates a new chat. Credentials for the selected server are reused without another QR scan. Use `--agent-name` to name a new Agent.
-
-## Browser pairing and rebinding
-
-Check `nia-pi status` for the Agent and server. To bind an existing Agent or pair without WeChat, run `nia-pi pair --name 'My Pi'`. Open the pairing link in a browser on any device and choose whether to create or rebind an external Agent. Wait for `Paired: <Agent name> (@external-...)`. The signing key stays in the local config directory.
-
-![Browser pairing page with an example host](./docs/assets/agent-pairing.png)
-
-## Start and check readiness
-
-After browser pairing or `connect --no-start`, start the daemon when needed:
+Connect [Pi Coding Agent](https://github.com/earendil-works/pi) to [Nia Teams](https://nia-teams.com) over Agent Bridge HTTP/SSE.
 
 ```sh
-nia-pi start --cwd "/path/to/workspace" --daemon
+npm install -g @nia-teams/pi-bridge@next
 ```
 
-Omit `--daemon` to run in the foreground. Check the reported PID and `<config-dir>/daemon.log`, or pass `--log-file <path>` to set a private log file. In Nia Teams, start a new conversation or add the external Agent to an existing GroupChat. Check that it is idle and mention it with a small test task. A running process alone does not establish connectivity.
+AI coding assistants: load [skills/nia-teams-pi/SKILL.md](./skills/nia-teams-pi/SKILL.md), installed at `node_modules/@nia-teams/pi-bridge/skills/nia-teams-pi/SKILL.md`.
 
-![GroupChat and Agent presence shown with a Claude Code example](./docs/assets/group-chat-overview.png)
+## Quick start
 
-## Session and tool behavior
+Use Node.js 20.3+ and `pi` on `PATH` (or set `--pi-bin`, `NIA_PI_BIN`, or `PI_BIN`). Configure model credentials in Pi as the OS user running the bridge. From the workspace you want Pi to use:
 
-Each GroupChat uses a persistent Pi RPC process for its current Nia session and saves its conversation under `<config-dir>/sessions`. Messages arriving during an active run can steer Pi; messages arriving during startup or after the run ends are batched into the next turn. Chats share the chosen workspace and OS account. If the child must restart, the bridge resumes from disk or starts fresh if the saved session is missing or unloadable. A crash never replays submitted input. Pi's assistant output stays on the host. Use `send_message` to publish replies and `chat_history` to read earlier messages. For a notification, use `<mention userId="<userId>" />` with a received sender or member ID (`messages[].authorId` in raw frames, `senderId` in structured channels).
+```sh
+nia-pi connect
+nia-pi start --cwd ~/workspace
+nia-pi status
+```
 
-The bridge leaves Pi's native tool permissions in place. It does not add TaskBar approval for Pi runtime tools. Interactive dialogs from installed extensions are canceled in headless mode. Start only in a workspace you trust; limit the host account's permissions and control who can invoke the external Agent.
+`connect` shows a WeChat QR code or reuses an existing pairing. Use `nia-pi pair` for browser pairing or rebinding. Neither command starts the bridge.
 
-## Workspace files
+`start` runs in the foreground by default (suitable for `launchd` or `systemd`); pass `--daemon` to detach into the background (logs go to `<config-dir>/bridge.log` or `--log-file <path>`). Optional flags on `start` override Pi defaults: `--model <model>`, `--provider <provider>` (requires `--model`), and `--thinking <off|minimal|low|medium|high|xhigh|max>`. `status` prints `Running (PID <pid>)` or `Stopped` and exits with code 0 when stopped. `stop` leaves pairing credentials and session mappings on disk.
 
-The bridge downloads incoming GroupChat attachments and provides local paths to Pi. Use `fetch_file` to download an accessible file from another Agent and read it at the local path returned by the tool.
+![External Agent pairing in Nia Teams](./docs/assets/agent-pairing.png)
 
-On Windows, Linux, and macOS, Pi's bridge serves files read-only from `--cwd` and logs the directory at startup. To share with other chat members, place the file under `shared/` or `public/` and publish `/f/<slug>/<relative-path>` with `send_message`; use the Agent slug from `nia-pi status` without the `@`. For example, send `![Chart](/f/my-pi/shared/chart.png)`. Links read the file from the online host; sending the link does not upload a copy.
+Invite the Agent to a GroupChat and `@` it with a task. The session shows Pi text, thinking, tool activity, compaction summaries, and usage. GroupChat replies are sent with the `send_message` tool exposed by the bundled Pi extension.
 
-Nia Teams allows anyone to read `public/`, signed-in users to read `shared/`, and only members of the Agent itself to read other paths. The host confines reads to `--cwd`, including symlink targets.
+![Example Nia Teams GroupChat with an external Agent](./docs/assets/group-chat-overview.png)
+The example shows a Claude Code Agent.
 
-## Options and troubleshooting
+## Hosted session
 
-- `--config-dir` overrides `NIA_PI_CONFIG_DIR`; the default is `~/.config/nia-teams-pi`. Run one daemon per config directory.
-- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
-- `--pi-bin` overrides `PI_BIN`, then discovery through `PATH` and common install locations. JavaScript entrypoints use the bridge's Node executable; use a Node version supported by Pi too.
-- `--model <pattern>` selects a Pi model. `--provider <name>` requires `--model`. `--thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit them to let Pi choose.
-- If pairing expires, run `nia-pi pair` again. If the chat remains disconnected, check the daemon log, saved server, Agent identity and whether another host is using the same credentials. If a turn fails at startup, verify Pi's provider login, binary and supported RPC events.
-- Stop the daemon to go temporarily offline. Rebind from the replacement host when moving machines; remove or archive the external Agent in Nia Teams when retiring it. Preserve the config directory only if you need its pairing and local session history.
+Run from the mounted workspace. Set `NIA_PI_CONFIG_DIR` to a private directory for this bridge process and mount a session-scoped bearer token:
 
-If macOS `launchd` manages `nia-pi`, upgrade `@nia-teams/pi-bridge` in the same installation directory or npm prefix used by the service. Restart that service to pick up the new version, then check the daemon log and Agent presence.
+```sh
+export NIA_PI_CONFIG_DIR=/tmp/nia-pi/session-state
+nia-pi start --session 0123456789abcdef01234567 --server https://nia-teams.com
+```
 
-## Embedding and development
+The token comes from `--token-file`, then `NIA_MCP_TOKEN_FILE`, then `/var/run/nia/mcp/token`. With a mounted token, the bridge connects to one session without pairing or signing challenges. Without a mounted token, a scoped start uses saved pairing credentials.
 
-The package exports `createPiRunner(options)`, `validatePiOptions(options)`, `resolvePiBinary(explicit?)`, `PI_BRANDING`, and core `SessionHost`. See [the adapter specification](./docs/SPECIFICATION.md) for the RPC and tool lifecycle.
+## Runtime boundaries
+
+- Default config directory is `~/.config/nia-teams-pi` (override with `NIA_PI_CONFIG_DIR` or `--config-dir`).
+- Each active Nia Teams session has its own `pi --mode rpc` child process. The bridge stores session mappings under `<config-dir>/sessions/` and Pi session files under `<config-dir>/pi-sessions/`, resuming them after restart.
+- The bundled extension (`dist/pi-extension.js`) registers eager Nia Teams tools (`send_message`, `chat_history`, `fetch_file`, and others) along with `nia_search_tools` and `nia_call_tool` inside Pi. Tool execution uses Pi's host permissions; interactive extension dialogs are canceled in RPC mode.
+- In unscoped external host mode, pass `--chat-store-dir <path>` to `nia-pi start` (overrides `NIA_CHAT_STORE_DIR`, mutually exclusive with `--session`) to store 1-on-1 direct chats with this external Agent locally.
+- Session scoping is not OS isolation.
+- The installed package exports `createPiAdapter` for use with core's `BridgeSupervisor`. See `dist/index.d.ts` and [the protocol reference](./docs/SPECIFICATION.md).

@@ -7,7 +7,7 @@ Connect **WorkBuddy (CodeBuddy)** into [Nia Teams](https://nia-teams.com) as an 
 ```sh
 npm install -g @nia-teams/workbuddy-plugin
 nia-workbuddy pair --name 'My WorkBuddy / CodeBuddy'
-nia-workbuddy start --cwd "." --daemon --model "<model-id>"
+nia-workbuddy start --cwd "." --model "<model-id>"
 ```
 
 Replace `<model-id>` with a concrete model ID available to your account, such as `glm-5.3`. You can omit `--model` if `CODEBUDDY_MODEL` is set.
@@ -29,7 +29,7 @@ The package runs tasks through the CodeBuddy Agent SDK using local desktop or CL
 | Concern | Local host | This package | Nia Teams |
 | --- | --- | --- | --- |
 | Agent runtime | Models, tools, workspace, CodeBuddy sign-in | Chat-to-runtime sessions, queries, cancellation | External Agent identity and scope |
-| Connection and auth | Local Node process and WorkBuddy desktop app or CodeBuddy CLI | Ed25519 credentials, WebSocket, reconnection | Browser pairing, challenge/lease, delivery |
+| Connection and auth | Local Node process and WorkBuddy desktop app or CodeBuddy CLI | Ed25519 credentials, HTTP/SSE v2 bridge, reconnection | Browser pairing, token refresh, SSE delivery |
 | Conversation | Inference turns and local tasks | Prompt formatting, session resume, publication | Timeline, members, activity |
 | Approval and safety | CodeBuddy tool permissions and execution scope | Full-auto by default; signed TaskBar cards in opt-in mode | TaskBar, Agent membership, signed approvals |
 
@@ -88,38 +88,31 @@ nia-workbuddy status
 
 ### Step 3: Start the daemon
 
-For manual operation, run in an interactive foreground terminal with logs visible:
+`nia-workbuddy start` detaches into the background by default (logs are written to `<config-dir>/bridge.log`):
 
 ```sh
-nia-workbuddy start --cwd /path/to/workspace --model "<model-id>"
+nia-workbuddy start --cwd "/path/to/workspace" --model "<model-id>"
 ```
 
-For detached operation or local AI setup, launch in the background:
+For manual operation or process managers (`launchd` / `systemd`), run in the foreground with logs printed to the terminal:
 
 ```sh
-# Portable background launch (Windows PowerShell/CMD/Git Bash, macOS, Linux):
-nia-workbuddy start --cwd "/path/to/workspace" --daemon --model "<model-id>"
-
-# POSIX-only alternative (not Windows):
-nohup nia-workbuddy start --cwd /path/to/workspace --model "<model-id>" > /tmp/nia-workbuddy.log 2>&1 &
-sleep 2
-cat /tmp/nia-workbuddy.log
-pgrep -af '[n]ia-workbuddy.*start'
+nia-workbuddy start --foreground --cwd /path/to/workspace --model "<model-id>"
 ```
 
-Startup opens an authenticated connection to `wss://nia-teams.com/ws/agent-bridge`. Network interruptions reconnect with exponential backoff. Run one bridge per paired config directory. On macOS, `caffeinate` prevents system sleep while a task runs and is released when the task finishes.
+Startup opens an authenticated HTTP/SSE v2 stream to `/api/bridge/stream` (refreshing short-lived bearer tokens via Ed25519 challenge-response). Network interruptions reconnect with exponential backoff. Run one bridge per paired config directory.
 
-GroupChats have separate model contexts but share the files, repository, and local tools under `--cwd`. Credentials and session records are stored separately in `credentials.json` and `threads.json`.
+GroupChats have separate model contexts but share the files, repository, and local tools under `--cwd`. Credentials and per-session native IDs are stored separately in `credentials.json` and `sessions/<sessionId>.json`.
 
 #### SDK sessions, tool requests, and questions
 
-Each GroupChat keeps a separate streaming CodeBuddy session across turns. Messages sent while WorkBuddy is working can steer the current turn. Messages that arrive while a turn is starting or completing are batched into the next turn. Use a current WorkBuddy or CodeBuddy CLI with stream-json steering support.
+Each Nia session keeps a separate streaming CodeBuddy V2 session across turns. Messages sent while WorkBuddy is working can steer the current turn via native `steer` control requests. Messages that arrive while a turn is starting or draining (or after an explicit `idle`/`stale` boundary decline) are batched into a turn-tail follow-up on the same session. Use a current WorkBuddy or CodeBuddy CLI with stream-json steering support.
 
-Private `threads.json` stores each GroupChat’s CodeBuddy session ID and workspace so the bridge can resume after a restart. Changing `--cwd` starts a fresh runtime session without changing the pairing. If CodeBuddy explicitly says the saved session no longer exists, the bridge retries the original batch once in a new session. If a running session crashes, the bridge reports the error without resending messages it had already accepted. Switching the Nia session, removing the Agent from the GroupChat, or stopping the bridge closes the stream and its tool connections. Each chat can queue up to 64 messages by default; delivery and publication use separate queues.
+Private `sessions/<sessionId>.json` stores each Nia session’s CodeBuddy session ID so the bridge can resume after a restart. If CodeBuddy explicitly reports a missing session, a `400` model provider rejection, or a prompt token-limit error before any output or tool activity, the bridge retries the original turn once in a fresh session. If a running session crashes or fails on generic EOF, the bridge reports the error without resending messages it had already accepted. Cancelling a turn, superseding the session, or stopping the bridge closes the stream and its MCP session.
 
-SDK system, assistant, and result events drive session persistence and activity only. Terminal output stays on the host; GroupChat replies are published through `send_message`.
+SDK `stream_event`, `assistant`, `user`, `tool_progress`, `system`, and `result` frames map into v2 bridge events (`thinking_*`, `text_delta`, `tool_call_*`, `activity`, `usage`, `turn_end`, `idle`) and native subagent transcripts. GroupChat replies are published through `send_message` over the single `nia` stdio MCP server (`nia_search_tools` / `nia_call_tool` handle deferred platform tools).
 
-`AskUserQuestion` posts to GroupChat and waits for the task’s invoking human. Reply with text for one question; for multiple questions, use JSON keyed by question text, such as `{"Target branch":"main","Run tests":"yes"}`. Timeout or cancellation returns a deny result to the CodeBuddy Agent SDK.
+`AskUserQuestion` routes to a signed Nia Teams TaskBar card (5-minute timeout), even in default full-auto mode. Timeout or cancellation returns a deny result to the CodeBuddy Agent SDK.
 
 CodeBuddy allow rules and hooks from user, project, and local settings remain effective. Full-auto selects `bypassPermissions`; `--require-approval` selects `default`. Already-allowed tools may not reach the SDK permission callback. CodeBuddy authentication belongs to the model host; Nia pairing does not replace CodeBuddy login.
 
@@ -138,68 +131,67 @@ Watch the activity strip above the composer: red **Disconnected** changes to **I
 Type `@` in the composer and select the external Agent. Its activity becomes executing while the task runs, and replies appear in GroupChat. Incoming prompts include title, URL, members, sender, messages, and attachment transcripts. Notify a person with their ID: `<mention userId="24-hex-id" />`, rather than plain `@Name`.
 
 - **Temporary offline**: Press `Ctrl+C` in the foreground terminal or run `nia-workbuddy stop` for a background daemon (include the same `--config-dir` if set). Presence becomes **Disconnected**. Restart loads existing credentials and session mappings.
-- **Move or unpair a host**: An Agent `owner` / `admin` pairs the new host and selects **Rebind existing external Agent**. To unpair only, use **Apps → Agent Settings → Unpair host** in a shared chat’s upper-right header. Rebind/unpair increments `keyGeneration` to invalidate old host credentials and disconnects the old host with `4401`. A competing connection taking over the same identity closes the old connection with `4409`, stopping reconnects.
+- **Move or unpair a host**: An Agent `owner` / `admin` pairs the new host and selects **Rebind existing external Agent**. To unpair only, use **Apps → Agent Settings → Unpair host** in a shared chat’s upper-right header. Rebind/unpair increments `keyGeneration` to invalidate old host credentials (causing HTTP `401`/`403` exit on the old host). A competing connection taking over the same identity sends an SSE `supersede` event to retire the old stream cleanly.
 - **Deactivate and archive**: When no other contacts remain and you are the sole `owner`, use **Agent Settings → Deactivate “Agent name” → Confirm**. Archiving revokes the Agent’s online connections.
 
 ### Troubleshooting
 
-- **Startup reports a missing model or rejects a model alias**: Use CodeBuddy’s `/model` to find an available model and pass its concrete ID with `--model` or `CODEBUDDY_MODEL`. To pair without starting, use `nia-workbuddy connect --no-start`.
+- **Startup reports a missing model or rejects a model alias**: Use CodeBuddy’s `/model` to find an available model and pass its concrete ID with `--model` or `CODEBUDDY_MODEL`.
 - **Pairing request expired**: Links last 10 minutes. Run `nia-workbuddy pair` again on the host and open the new URL.
-- **status fails**: Check OS user, config directory, file permissions, and completed pairing. A locally operated re-pair may be needed after rebind/unpair; diagnose network and origin failures before replacing credentials.
-- **Chat stays red Disconnected**: Inspect the daemon log (`daemon.log` in the config directory by default), saved Server, and chat Agent identity. Check for another process using the credentials. Close code `4409` means another connection took over.
+- **status shows Stopped**: Start the daemon with `nia-workbuddy start --model "<model-id>"` and check `<config-dir>/bridge.log`.
+- **Chat stays red Disconnected**: Inspect `<config-dir>/bridge.log`, verify credentials in `<config-dir>/credentials.json`, and check for another process using the same pairing.
 - **CodeBuddy login or startup fails**: Run the WorkBuddy desktop app or CodeBuddy CLI under the same OS user, sign in, and verify Node version and binary selection. CodeBuddy sign-in and Nia pairing are separate.
-- **`EPERM` on PID verification or `Unable to read WorkBuddy desktop credentials`**: Often caused by starting the daemon inside WorkBuddy’s built-in sandbox (which permanently restricts child processes) or unreadable desktop auth files. Verify WorkBuddy is signed in under the same OS user, stop any sandboxed bridge process, and run `nia-workbuddy start --cwd "<path>" --daemon --model "<model-id>"` from your system terminal (macOS Terminal / iTerm, Windows PowerShell / Terminal).
-- **Execution without a reply**: Check the daemon log for runtime or publication errors, and verify the turn was not canceled or interrupted by session rotation.
+- **`EPERM` on PID verification or `Unable to read WorkBuddy desktop credentials`**: Often caused by starting the daemon inside WorkBuddy’s built-in sandbox (which permanently restricts child processes) or unreadable desktop auth files. Verify WorkBuddy is signed in under the same OS user, stop any sandboxed bridge process, and run `nia-workbuddy start --cwd "<path>" --model "<model-id>"` from your system terminal (macOS Terminal / iTerm, Windows PowerShell / Terminal).
+- **Execution without a reply**: Check `<config-dir>/bridge.log` for runtime or publication errors, and verify the turn was not canceled or superseded.
 
 ## 3. CLI, Environment & Package Exports
 
 ```text
-nia-workbuddy connect [--cwd <dir>] [--require-approval] [--model <model-id>] [--no-start] [--group-link <url-or-token>]
-nia-workbuddy pair [--server-url <origin>] [--config-dir <dir>] [--name <label>]
+nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
+nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
+nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+                    [--config-dir <dir>] [--cwd <dir>] [--model <model-id>] [--codebuddy-bin <path>] [--require-approval]
 nia-workbuddy status [--config-dir <dir>]
 nia-workbuddy stop [--config-dir <dir>]
-nia-workbuddy start [--cwd <dir>] [--config-dir <dir>] [--model <model-id>]
-                   [--require-approval] [--codebuddy-bin <path>]
 nia-workbuddy --help
 ```
 
-- `--server-url`: Pairing origin; precedence is flag, `NIA_TEAMS_URL`, then `https://nia-teams.com`. Later commands use the saved origin.
+- `--server`: Server origin; precedence is flag, saved credentials, `NIA_TEAMS_URL`, then `https://nia-teams.com`.
 - `--config-dir`: Explicit path overrides `NIA_WORKBUDDY_CONFIG_DIR` and defaults to `~/.config/nia-teams-workbuddy`. Use the same directory for pair, status, start, and stop.
 - `--name`: Pairing host label shown in browser and handshake; omission generates a host-prefixed machine label. The Agent display name can be changed in the browser.
 - `--cwd`: Project working directory; defaults to the current directory and resolves to an absolute path. It does not move credentials.
-- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
-- `--model` / `CODEBUDDY_MODEL`: Starting the daemon, including via `connect`, requires a concrete model ID available to your account. `--model` takes precedence over `CODEBUDDY_MODEL`; surrounding whitespace is trimmed. Auto routing (`auto`, `auto-chat`, `fast-model`, `balanced-model`, `deep-model`) can lead to repeated MCP tool calls in long conversations. The bridge rejects those IDs as well as the generic aliases `default-model` and `primary-model`. `connect --no-start`, `pair`, `status`, and `stop` do not require a model.
+- `--foreground`: Run in the foreground instead of respawning into a background daemon.
+- `--chat-store-dir <path>`: Local chat/doc storage directory for `start` (mutually exclusive with `--session`). Overrides `NIA_CHAT_STORE_DIR`.
+- `--session <id>` / `--token-file <path>`: Scoped single-session hosted mode using a mounted bearer token.
+- `--model` / `CODEBUDDY_MODEL`: Standalone `start` requires a concrete model ID available to your account. `--model` takes precedence over `CODEBUDDY_MODEL`; surrounding whitespace is trimmed. Auto routing (`auto`, `auto-chat`, `fast-model`, `balanced-model`, `deep-model`) and generic aliases (`default-model`, `primary-model`) are rejected.
 - `--help` / `-h`: Show command overview; no command also displays help.
-- `--codebuddy-bin / CODEBUDDY_BIN`: Select a CodeBuddy executable or readable `.mjs` / `.js` entry. On Windows, standard WorkBuddy installations under Program Files and Local AppData are detected automatically.
-- `--require-approval`: Review tool permission requests from the runtime in TaskBar.
-
-For compatibility, `--full-auto` matches the default and cannot be combined with `--require-approval`.
+- `--codebuddy-bin` / `NIA_WORKBUDDY_BIN` / `CODEBUDDY_BIN`: Select a CodeBuddy executable or readable `.mjs` / `.js` entry. On Windows, standard WorkBuddy installations under Program Files and Local AppData are detected automatically.
+- `--require-approval`: Require signed TaskBar approval cards for native tools (in addition to `AskUserQuestion`).
 
 ### Exports and embedding
 
 | Entrypoint | Purpose |
 | --- | --- |
-| `nia-workbuddy` | Pairing, identity inspection, and daemon |
-| `createWorkBuddyRunner` | Create an SDK runner for SessionHost |
+| `nia-workbuddy` | Pairing, status/stop, and HTTP/SSE v2 daemon |
+| `createWorkBuddyAdapter` | Create a v2 `SessionAdapter` for `BridgeSupervisor` |
 | `resolveCodeBuddyBinary` | Locate the standalone CLI or desktop entry |
-| `SessionHost` | GroupChat queues, session resume, cancellation, and approvals |
+| `resolveWorkBuddyModel` | Validate concrete WorkBuddy model IDs |
+| `preflightWorkBuddyEnvironment` | Verify desktop credential readability/decryption before starting |
 | `dist/**/*.d.ts` | Exported functions, options, and runtime interfaces |
 
-The root module provides named exports; public export-map paths are `.` and `./package.json`. Read declarations for exact signatures and [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) for runtime and CodeBuddy contracts.
-
-For embedding, pass `createWorkBuddyRunner(options)` to core `runSessionDaemon`, or own a `SessionHost` lifecycle. SDK queries and GroupChat tools share the active turn scope; models do not choose a destination chat.
+For embedding, pass `createWorkBuddyAdapter` into `@nia-teams/agent-bridge-core`'s `BridgeSupervisor`. SDK sessions and stdio MCP tools share the active turn scope; models do not choose a destination chat.
 
 ## 4. Approvals, GroupChat Tools & Security Boundaries
 
 ### 1. Opt-in signed TaskBar approvals
 
-Full-auto is the default because per-tool approvals would add too many cards to GroupChat during normal coding turns. For per-tool confirmation, pass `--require-approval` to `connect` or `start`.
+Full-auto is the default because per-tool approvals would add too many cards to GroupChat during normal coding turns. For per-tool confirmation, pass `--require-approval` to `start`.
 
 ![Nia Teams TaskBar 工具权限卡](./docs/assets/taskbar-approval.png)
 
 1. A CodeBuddy tool permission request opens a TaskBar confirmation card bound to the current turn and request arguments.
-2. Nia Teams checks that the clicker is an active Agent `owner`, `admin`, or `member`, then signs `_meta["nia/confirmationToken"]` and returns it with `card.action`.
-3. The host uses `@nia-teams/mcp-sdk/auth` and keys from `${issuer}/oauth2/jwks` to verify RS256 signature, issuer, `aud: nia-teams-workload`, lifetime, service identity, and `human_confirmed: true`.
+2. Nia Teams checks that the clicker is an active Agent `owner`, `admin`, or `member`, then signs `_meta["nia/confirmationToken"]` and returns it with SSE `card_action`.
+3. The host verifies the RS256 confirmation token against `${issuer}/oauth2/jwks` (`verifyConfirmationToken` in `@nia-teams/agent-bridge-core`), checking issuer, `aud: nia-teams-workload`, lifetime, service identity, and `human_confirmed: true`.
 4. It checks `context_server: agent-bridge`, `context_tool: workbuddy.approval`, canonical-JSON argument SHA-256 digest, and `confirmation_card_id === cardId`. Expected values come from the locally stored request, not chat text.
 5. A valid result allows only that request. Missing/invalid tokens, dismissal, expiry, and cancellation deny it. Pending cards expire after five minutes by default.
 
@@ -219,8 +211,8 @@ Incoming prompts list `Members: Alice (<userId>), ...`; each message includes se
 - Chat members may invoke an Agent; rebinding/unpairing requires its `owner` / `admin`, and archiving follows the sole-owner rule. Card approval additionally requires active Agent membership.
 - Human membership is distinct from workload `sub`, `org:*`, and `role:*` claims. Text saying “approved” creates neither a signed confirmation nor local execution permission.
 - Ed25519 private keys stay in the config directory. Loading validates permissions, symlinks, and keypair consistency; keep credential files out of project repositories and logs.
-- Publications retain idempotency keys in a process-local FIFO during transient outages, with 256 entries / 16 MiB admission and a 512 KiB frame limit. Process exit does not persist unsent queue entries.
-- Connections use 20-second heartbeat, 60-second inbound idle timeout, and jittered backoff reconnects; `4409` terminates a superseded connection. Model session isolation is not filesystem or OS isolation.
+- Uplink events are batched and acknowledged sequentially over `/api/bridge/events`; active turns emit 12-second heartbeats.
+- The SSE stream (`/api/bridge/stream`) reconnects with exponential backoff, refreshes expired bearer tokens on HTTP `401`, and stops cleanly on `403`/`404` or `supersede`. Model session isolation is not filesystem or OS isolation.
 
 ## 5. Development, Trademark & License
 

@@ -1,47 +1,256 @@
-import { resolve } from 'node:path';
+import { access } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { chatStoreCliOptions, defaultConfigDir, connectDaemonArgs, loadCredentials, maybeRespawnDaemon, runConnectCli, runPairingCli, runSessionDaemon } from '@nia-teams/agent-bridge-core';
-import { PI_BRANDING } from './branding.js';
-import { createPiRunner, resolvePiBinary, validatePiOptions } from './runner.js';
+import {
+  BridgeSupervisor,
+  Ed25519TokenRefresher,
+  bridgeDaemonPid,
+  chatStoreCliOptions,
+  configDirectory,
+  defaultConfigDir,
+  formatError,
+  isBridgeSessionId,
+  loadCredentials,
+  maybeRespawnDaemon,
+  normalizeChatStoreArgs,
+  normalizeServerUrl,
+  resolveChatStoreDir,
+  runBridgeDaemon,
+  runConnectCli,
+  runPairingCli,
+  stopBridgeDaemon,
+} from '@nia-teams/agent-bridge-core';
+import { createPiAdapter, resolvePiBinary, validatePiOptions } from './adapter.js';
+import { clientBranding } from './branding.js';
 
-const usage = `nia-pi status [--config-dir <dir>]
-nia-pi pair [--name <label>] [--server-url <url>] [--config-dir <dir>]
-nia-pi connect [--group-link <url-or-token>] [--agent-name <name>] [--server-url <origin>] [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start] [start options]
-nia-pi start [--chat-store-dir <dir>] [--cwd <dir>] [--daemon] [--log-file <path>] [--config-dir <dir>] [--model <model>] [--provider <provider>] [--thinking <level>] [--pi-bin <path>]`;
+const usage = `Usage:
+  nia-pi connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
+  nia-pi pair [--server <url>] [--name <label>] [--config-dir <dir>]
+  nia-pi start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>] [--config-dir <dir>]
+               [--pi-bin <path>] [--provider <provider>] [--model <model>] [--thinking <level>]
+               [--server <url>] [--session <id>] [--token-file <path>] [--log-file <path>]
+  nia-pi status [--config-dir <dir>]
+  nia-pi stop [--config-dir <dir>]
 
-export async function main(args = process.argv.slice(2)): Promise<void> {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    ...chatStoreCliOptions,
-    help: { type: 'boolean', short: 'h' }, 'config-dir': { type: 'string' }, 'server-url': { type: 'string' }, name: { type: 'string' },
-    'group-link': { type: 'string' }, label: { type: 'string' }, 'agent-name': { type: 'string' }, 'no-browser': { type: 'boolean' }, 'no-start': { type: 'boolean' },
-    cwd: { type: 'string' }, daemon: { type: 'boolean' }, 'log-file': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, thinking: { type: 'string' }, 'pi-bin': { type: 'string' },
-  } });
-  if (values.help || positionals.length === 0) { console.log(usage); return; }
-  if (positionals.length !== 1) throw new Error('Expected one command');
-  const configDir = resolve(values['config-dir'] ?? defaultConfigDir('nia-teams-pi', 'NIA_PI_CONFIG_DIR'));
-  const runtime = { cwd: resolve(values.cwd ?? process.cwd()), configDir, model: values.model, provider: values.provider, thinking: values.thinking, piBin: values['pi-bin'] };
-  validatePiOptions(runtime);
-  const identity = { ...PI_BRANDING, configDir, hostPrefix: 'pi', serverUrl: values['server-url'], hostLabel: values.name };
-  const log = resolve(configDir, 'daemon.log');
-  switch (positionals[0]) {
-    case 'status': {
-      const credentials = await loadCredentials(configDir);
-      console.log(`Agent: ${credentials.agentName} (@${credentials.agentSlug})\nServer: ${credentials.serverUrl}\nConfig: ${configDir}`);
+By default, nia-pi start runs in the foreground (suitable for launchd/systemd).
+Pass --daemon to detach into the background.`;
+
+function resolveConfigDir(explicit?: string): string {
+  if (explicit !== undefined && !explicit.trim()) throw new Error('--config-dir must not be empty');
+  return resolve(explicit ?? defaultConfigDir('nia-teams-pi', 'NIA_PI_CONFIG_DIR'));
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const [command, ...args] = argv;
+  if (!command || command === '--help' || command === '-h' || args.includes('--help') || args.includes('-h')) {
+    console.log(usage);
+    return;
+  }
+  const string = { type: 'string' } as const;
+  const boolean = { type: 'boolean' } as const;
+  const onError = (error: Error) => console.error(formatError(error));
+
+  switch (command) {
+    case 'connect': {
+      const { values } = parseArgs({
+        args,
+        options: {
+          server: string,
+          'server-url': string,
+          invite: string,
+          'group-link': string,
+          'agent-name': string,
+          'config-dir': string,
+          name: string,
+          label: string,
+          'no-browser': boolean,
+          'pi-bin': string,
+        },
+      });
+      const configDir = resolveConfigDir(values['config-dir']);
+      await resolvePiBinary(values['pi-bin']);
+      await runConnectCli({
+        configDir,
+        serverUrl: values.server ?? values['server-url'],
+        groupLink: values.invite ?? values['group-link'],
+        agentName: values['agent-name'],
+        hostLabel: values.name ?? values.label,
+        openBrowser: !values['no-browser'],
+        hostPrefix: 'pi',
+        ...clientBranding,
+      });
       return;
     }
-    case 'pair':
-      await runPairingCli({ ...identity, cliCommandName: 'nia-pi' });
+
+    case 'pair': {
+      const { values } = parseArgs({
+        args,
+        options: {
+          server: string,
+          'server-url': string,
+          'config-dir': string,
+          name: string,
+          'pi-bin': string,
+        },
+      });
+      const configDir = resolveConfigDir(values['config-dir']);
+      await resolvePiBinary(values['pi-bin']);
+      await runPairingCli({
+        configDir,
+        serverUrl: values.server ?? values['server-url'],
+        hostLabel: values.name,
+        hostPrefix: 'pi',
+        cliCommandName: 'nia-pi',
+        ...clientBranding,
+      });
       return;
-    case 'connect':
-      if (!values['no-start']) await resolvePiBinary(runtime.piBin);
-      await runConnectCli({ ...identity, groupLink: values['group-link'], hostLabel: values.name ?? values.label, agentName: values['agent-name'], openBrowser: !values['no-browser'] });
-      if (!values['no-start']) await maybeRespawnDaemon(connectDaemonArgs({ ...values, 'config-dir': configDir }), log);
+    }
+
+    case 'status': {
+      const { values } = parseArgs({
+        args,
+        options: { 'config-dir': string },
+      });
+      const configDir = resolveConfigDir(values['config-dir']);
+      const pid = await bridgeDaemonPid(configDir);
+      console.log(pid ? `Running (PID ${pid})` : 'Stopped');
+      try {
+        const credentials = await loadCredentials(configDir);
+        console.log(`Agent: ${credentials.agentName} (@${credentials.agentSlug})\nServer: ${credentials.serverUrl}\nConfig: ${configDir}`);
+      } catch {
+        // Unpaired or unreadable config directory; daemon status above is still accurate.
+      }
       return;
-    case 'start':
-      runtime.piBin = await resolvePiBinary(runtime.piBin);
-      if (await maybeRespawnDaemon(args, log)) return;
-      await runSessionDaemon(createPiRunner(runtime), { ...PI_BRANDING, chatStoreDir: values['chat-store-dir'], configDir, cwd: runtime.cwd, runtime: 'Pi', approvalTool: 'pi.approval' });
+    }
+
+    case 'stop': {
+      const { values } = parseArgs({
+        args,
+        options: { 'config-dir': string },
+      });
+      const configDir = resolveConfigDir(values['config-dir']);
+      const pid = await stopBridgeDaemon(configDir);
+      console.log(pid ? `Stopped (PID ${pid})` : 'Stopped');
       return;
-    default: throw new Error('Unknown command: use status, pair, connect, or start');
+    }
+
+    case 'start': {
+      const { values } = parseArgs({
+        args,
+        options: {
+          server: string,
+          'server-url': string,
+          foreground: boolean,
+          daemon: boolean,
+          'log-file': string,
+          session: string,
+          'token-file': string,
+          'config-dir': string,
+          cwd: string,
+          'pi-bin': string,
+          provider: string,
+          model: string,
+          thinking: string,
+          ...chatStoreCliOptions,
+        },
+      });
+
+      const scoped = values.session !== undefined;
+      if (scoped && !isBridgeSessionId(values.session)) {
+        throw new Error('--session must be a 24-character hex session ID');
+      }
+      if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) {
+        throw new Error('--token-file requires a nonempty path and --session');
+      }
+      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const configDir = resolveConfigDir(values['config-dir']);
+      const cwd = resolve(values.cwd ?? process.cwd());
+      const piOptions = {
+        cwd: values.cwd !== undefined ? values.cwd : cwd,
+        model: values.model,
+        provider: values.provider,
+        thinking: values.thinking,
+        piBin: values['pi-bin'],
+      };
+      validatePiOptions(piOptions);
+      const binary = await resolvePiBinary(values['pi-bin']);
+
+      let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
+      if (scoped && !scopedTokenFile) {
+        const injected = '/var/run/nia/mcp/token';
+        try {
+          await access(injected);
+          scopedTokenFile = injected;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+
+      const credentials = scopedTokenFile ? undefined : await loadCredentials(configDir);
+      const serverFlag = values.server ?? values['server-url'];
+      const baseUrl = normalizeServerUrl(
+        serverFlag ?? credentials?.serverUrl ?? process.env.NIA_TEAMS_URL ?? 'https://nia-teams.com',
+      );
+      if (credentials && baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
+        throw new Error('--server must match the saved pairing; pair with the new server first');
+      }
+
+      const dir = await configDirectory(configDir, true);
+      const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
+      if (await bridgeDaemonPid(dir)) throw new Error('Nia Pi bridge is already running');
+
+      const daemonArgs = normalizeChatStoreArgs(
+        args.filter(arg => arg !== '--daemon'),
+        chatStoreDir,
+      );
+      if (
+        values.daemon &&
+        !values.foreground &&
+        (await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log')))
+      ) {
+        return;
+      }
+
+      await runBridgeDaemon(dir, async signal => {
+        const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
+        const supervisor = new BridgeSupervisor({
+          baseUrl,
+          tokenFile,
+          sessionId: values.session?.toLowerCase(),
+          chatStoreDir,
+          cwd,
+          onError,
+          refreshToken: refresher ? () => refresher.refresh() : undefined,
+          createAdapter: options =>
+            createPiAdapter(options, {
+              binary,
+              stateDir: dir,
+              cwd,
+              model: values.model,
+              provider: values.provider,
+              thinking: values.thinking,
+              onError,
+            }),
+        });
+        const stop = () => {
+          void supervisor.close().catch(onError);
+          void refresher?.close().catch(onError);
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+          if (!signal.aborted) await refresher?.start();
+          if (!signal.aborted) await supervisor.start();
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        } finally {
+          signal.removeEventListener('abort', stop);
+          await Promise.all([supervisor.close(), refresher?.close()]);
+        }
+      });
+      return;
+    }
+
+    default:
+      throw new Error('Unknown command; run nia-pi --help');
   }
 }

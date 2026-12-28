@@ -3,43 +3,25 @@
 Repository context for AI coding agents maintaining `@nia-teams/dsh-plugin`.
 
 - Configuring or embedding this package in a DeepSeek Harness host: read `skills/nia-teams-dsh/SKILL.md`.
-- Wire-level Agent Bridge v2 HTTP/WebSocket frames, Ed25519 challenge signatures, and `nia/confirmationToken` claims: read `docs/SPECIFICATION.md`.
-
-- Load collaboration policy and tool definitions from `ready.systemPrompt` / `ready.tools`; preserve server prompts with `resolveThreadPrompt(frame)`.
-- Publish replies explicitly; turn-end text stays local. Report idle with the processed `deliveryId`; silent-turn reminders come from server `thread.message` prompts.
+- Wire-level Agent Bridge HTTP/SSE v2 contract: read `../core/docs/SPECIFICATION.md` and `docs/SPECIFICATION.md`.
 
 ## Scope & Layering
 
-`@nia-teams/dsh-plugin` bridges a DeepSeek Harness 0.2.x host to Nia Teams.
-`@deepseek-ai/cordis` supplies the plugin lifecycle; the host supplies `agents`,
-optional `tools`, `agentPresets`, and `agentDefaultModel` services. Model providers,
-workspace execution, and session persistence remain host responsibilities.
+`@nia-teams/dsh-plugin` bridges a DeepSeek Harness 0.2.x / 0.3.x host to Nia Teams in-process via `@nia-teams/agent-bridge-core` (`Ed25519TokenRefresher` + `BridgeSupervisor`).
+`@deepseek-ai/cordis` supplies the plugin lifecycle; the host supplies `agents` and optional `tools`, `agentPresets`, and `agentDefaultModel` services. Model providers, workspace execution, and session persistence remain host responsibilities.
 
-- `src/pairing.ts` and `src/credentials.ts`: Ed25519 pairing, challenge/lease acquisition, private host credentials.
-- `src/bridge-client.ts`: authenticated WebSocket, delivery acknowledgment/deduplication, RPC, confirmation verification.
-- `src/plugin.ts`: owned GroupChat Agents, session resumption, activity leases, tool/approval/question interception, disposal.
-- `src/publications.ts`: bounded, process-local FIFO publication retries with stable idempotency keys.
-- `src/questions.ts`: numbered human question formatting and complete-batch reply parsing.
-- `src/prompt.ts`: runtime mention and Rich HTML guidance injected through `system-prompt/assemble`.
+- `src/index.ts`: Cordis named plugin exports (`name`, `inject`, `Config`, `apply`) instantiating `Ed25519TokenRefresher`, `NiaTeamsHost`, and `BridgeSupervisor`.
+- `src/plugin.ts`: `NiaTeamsHost` and `DshSessionAdapter` (1:1 Nia 24-hex `sessionId` → DSH session mapping, `system-prompt/assemble` injection, `agent/request` model/effort override, in-process tool registration, TaskBar approval cards, human questions, steering, cancellation, child-agent ownership).
+- `src/events.ts`: `DshTranscript` translating DSH 0.3.x `agent/assistant-stream` and DSH 0.2.x / 0.3.x `session/event` into Bridge v2 uplink events with stream/commit deduplication and server schema validation.
+- `src/tools.ts`: Progressive tool discovery (`nia_search_tools`, `nia_call_tool`) and `ToolResult` formatting for in-process `ctx.tools.register`.
+- `src/questions.ts`: Numbered human question formatting and complete-batch reply parsing.
+- `src/cli.ts`, `src/pairing.ts`, `src/credentials.ts`: `nia-dsh connect | pair | status` backed by `@nia-teams/agent-bridge-core`.
 
 ## Invariants
 
-- **Cordis named exports**: `src/index.ts` exports `name`, `inject`, `Config`, and `apply`
-  with **no `default` export**. A default export hides `inject` metadata from
-  `@deepseek-ai/cordis-plugin-loader`.
-- **Confirmation token verification**: `dsh.approval` and `dsh.question_approval` verify
-  `action._meta["nia/confirmationToken"]` via `createWorkloadOidcVerifier` from
-  `@nia-teams/mcp-sdk/auth` against the paired `issuer`, `nia-teams-workload` audience,
-  `server: "agent-bridge"`, exact `tool` and `arguments` digest, and `expectedCardId`.
-  Missing/tampered tokens fail closed. Ordinary approvals return `'allowed-once'`,
-  never mutating `sessionAllowTools`; that list is explicit operator preauthorization.
-- **Ownership & session isolation**: Use `stableExternalAgentThreadId(groupChatId, teamId)`.
-  `send_message` and `chat_history` enforce `ownsAgent(agent)`
-  (root + `isOwnedBy` descendants) at both presentation and execution. Child-agent
-  final text stays private to the parent. Preserve Nia session IDs on publication retries.
-- **Contract sync & verification**: Changes to CLI flags, `Config`, exported APIs, or
-  Agent Bridge v2 frames update `docs/SPECIFICATION.md`, `skills/nia-teams-dsh/SKILL.md`,
-  `README.md`, and `README_CN.md` together. Run `npm run typecheck`, `npm run build`,
-  `npm test`, and check `npm pack --dry-run` against `package.json` `files`.
-
-Shared bridge modules are thin re-exports from @nia-teams/agent-bridge-core. Preview packaging preserves named Harness exports and bundles runtime dependencies; nia-dsh remains pair/status, not a second Harness daemon.
+- **Cordis named exports**: `src/index.ts` exports `name`, `inject`, `Config`, and `apply` with **no `default` export**. A default export hides `inject` metadata from `@deepseek-ai/cordis-plugin-loader`.
+- **1:1 Nia session mapping**: Map each 24-hex Nia `sessionId` directly to its own DSH session. Do not share one DSH session across different `sessionId` values.
+- **Usage & event validation**: Never emit `cachedWrite` on `usage` events; fold `cacheWriteTokens` into `uncachedInput`. Bound `model` (`<=200`), `toolName` (`<=512`), and validate `toolCallId` (`1..256`). Wait for `uplink.waitForAck(turn.startSeq)` before calling `callBridgeTool`.
+- **Confirmation token verification**: `dsh.approval` and `dsh.question_approval` verify `action._meta["nia/confirmationToken"]` via `verifyConfirmationToken` from `@nia-teams/agent-bridge-core` against the trusted `issuer`, `cardId`, `tool`, and `arguments` digest. Missing or tampered tokens fail closed and withdraw the card. Ordinary approvals return `'allowed-once'` without mutating `sessionAllowTools`.
+- **Ownership isolation**: Platform tools and approvals enforce `ownsAgent(agent)` (root + `isOwnedBy` descendants). Child-agent `assistant/message` and `turn/end` stay private to the parent.
+- **Verification**: Run `npm run typecheck`, `npm run build`, `npm test`, and `npm pack --dry-run` before publishing.

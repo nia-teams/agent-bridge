@@ -1,40 +1,9 @@
 {
   "name": "@nia-teams/pi-bridge",
-  "version": "0.3.14",
+  "version": "0.4.0-next.1",
   "type": "module",
   "license": "MIT",
-  "engines": {
-    "node": ">=20"
-  },
-  "bin": {
-    "nia-pi": "bin/nia-pi.mjs"
-  },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
-  },
-  "files": [
-    "dist",
-    "bin",
-    "README.md",
-    "README_CN.md",
-    "skills",
-    "docs",
-    "LICENSE"
-  ],
-  "scripts": {
-    "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs",
-    "prepack": "npm run build"
-  },
-  "dependencies": {
-    "@nia-teams/agent-bridge-core": "^0.3.19"
-  },
+  "description": "Connect Pi Coding Agent to Nia Teams group chats through Pi RPC",
   "author": "Nia Teams",
   "homepage": "https://nia-teams.com",
   "repository": {
@@ -46,7 +15,6 @@
     "access": "public",
     "registry": "https://registry.npmjs.org"
   },
-  "description": "Connect Pi Coding Agent to Nia Teams group chats through Pi RPC",
   "keywords": [
     "pi-package"
   ],
@@ -54,5 +22,32 @@
     "skills": [
       "./skills"
     ]
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "README_CN.md",
+    "docs",
+    "skills",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "nia-pi": "./bin/nia-pi.mjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "dependencies": {
+    "@nia-teams/agent-bridge-core": "0.4.0-next.10"
   }
 }

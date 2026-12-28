@@ -7,7 +7,7 @@
 ```sh
 npm install -g @nia-teams/workbuddy-plugin
 nia-workbuddy pair --name 'My WorkBuddy / CodeBuddy'
-nia-workbuddy start --cwd "." --daemon --model "<model-id>"
+nia-workbuddy start --cwd "." --model "<model-id>"
 ```
 
 请将 `<model-id>` 替换为账号可用的具体模型 ID，例如 `glm-5.3`。也可以设置 `CODEBUDDY_MODEL` 后省略 `--model`。
@@ -29,7 +29,7 @@ AI 编程助手请加载 [skills/nia-teams-workbuddy/SKILL.md](./skills/nia-team
 | 模块 | 本地宿主 | 本包 | Nia Teams |
 | --- | --- | --- | --- |
 | Agent 运行时 | 模型、工具、工作目录与 CodeBuddy 登录 | 群聊到运行时会话映射、查询与取消 | 外部 Agent 身份与归属 |
-| 连接与认证 | 本机 Node.js 进程与 WorkBuddy 桌面端或 CodeBuddy CLI | Ed25519 凭证、WebSocket 长连接与重连 | 浏览器配对、challenge/lease 与消息投递 |
+| 连接与认证 | 本机 Node.js 进程与 WorkBuddy 桌面端或 CodeBuddy CLI | Ed25519 凭证、HTTP/SSE v2 桥接与重连 | 浏览器配对、Token 刷新与 SSE 投递 |
 | 群聊对话 | 推理轮次与本地任务 | 提示格式、会话恢复与回复发布 | 群聊时间线、成员与活动状态 |
 | 人工确认与安全边界 | CodeBuddy 工具权限与执行范围 | 默认免确认；可选 TaskBar 签名确认卡 | TaskBar 卡片、Agent 成员权限与签名 |
 
@@ -89,38 +89,31 @@ nia-workbuddy status
 
 ### 第 3 步：启动守护进程
 
-手动操作时可在交互终端以前台方式运行，日志保留在终端：
+`nia-workbuddy start` 默认以守护进程方式在后台运行（日志默认写入 `<config-dir>/bridge.log`）：
 
 ```sh
-nia-workbuddy start --cwd /path/to/workspace --model "<model-id>"
+nia-workbuddy start --cwd "/path/to/workspace" --model "<model-id>"
 ```
 
-后台运行或由本地 AI 启动时，使用脱离终端的进程：
+手动调试或交由 `launchd` / `systemd` 托管时，加 `--foreground` 在前台运行：
 
 ```sh
-# 跨平台后台启动（Windows PowerShell/CMD/Git Bash、macOS、Linux）：
-nia-workbuddy start --cwd "/path/to/workspace" --daemon --model "<model-id>"
-
-# 仅 POSIX 的替代方式（不适用于 Windows）：
-nohup nia-workbuddy start --cwd /path/to/workspace --model "<model-id>" > /tmp/nia-workbuddy.log 2>&1 &
-sleep 2
-cat /tmp/nia-workbuddy.log
-pgrep -af '[n]ia-workbuddy.*start'
+nia-workbuddy start --foreground --cwd /path/to/workspace --model "<model-id>"
 ```
 
-启动后建立到 `wss://nia-teams.com/ws/agent-bridge` 的认证连接。网络中断后使用指数退避重连；同一配对目录只由一个桥接进程持有。macOS 上任务执行期间通过 `caffeinate` 防止系统休眠，任务结束后释放。
+启动后通过 HTTP/SSE v2（`/api/bridge/stream`）接入 Nia Teams，并通过 Ed25519 挑战签名自动刷新短期 Token。网络中断后使用指数退避重连；同一配对目录只由一个桥接进程持有。
 
-各群聊的模型上下文彼此独立，但共享 `--cwd` 指定的代码目录、仓库和本地工具。凭证与会话记录分别保存在 `credentials.json` 和 `threads.json` 中。
+各群聊的模型上下文彼此独立，但共享 `--cwd` 指定的代码目录、仓库和本地工具。凭证与会话映射分别保存在 `credentials.json` 和 `sessions/<sessionId>.json` 中。
 
 #### SDK 会话、工具请求与提问
 
-每个群聊有独立的 CodeBuddy 流式会话，可跨轮复用。WorkBuddy 工作时可以在群里发消息，直接补充或调整本轮任务。轮次启动或收尾时收到的消息会合并到下一轮。请使用支持 stream-json 轮内插话的新版 WorkBuddy 或 CodeBuddy CLI。
+每个 Nia 会话有独立的 CodeBuddy V2 流式会话，可跨轮复用。WorkBuddy 工作时可以在群里发消息，通过原生 `steer` 控制请求直接补充或调整本轮任务；在轮次启动、收尾阶段或收到 CLI 明确的 `idle`/`stale` 边界拒收时，消息会合并到本轮尾部的续发请求，不丢消息。请使用支持 stream-json 轮内插话的新版 WorkBuddy 或 CodeBuddy CLI。
 
-私有 `threads.json` 保存各群聊的 CodeBuddy 会话标识及工作目录，供桥接重启后恢复。更换 `--cwd` 会开启新的运行时会话，配对不变。CodeBuddy 明确报告原会话不存在时，桥接会新建会话并重试原批次一次；运行中异常退出时会报告错误，已接收的消息不会自动重发。切换 Nia 会话、从群里移除 Agent 或停止桥接时，旧会话和工具连接都会关闭。每个群聊默认最多排队 64 条消息，输入队列与待发回复队列分别管理。
+私有 `sessions/<sessionId>.json` 保存各会话对应的 CodeBuddy 会话 ID，供桥接重启后恢复。在尚未产生输出或工具调用前，若 CodeBuddy 明确报告原会话不存在、网关返回 `400` 参数拒收或提示词超出 token 上限，桥接会新建会话并重试原轮次一次；运行中异常退出或通用 EOF 会直接报错，不自动重放已接收的消息。取消轮次、会话被接管或停止桥接时，旧会话和 MCP 连接都会关闭。
 
-SDK 的 system、assistant 与 result 事件仅用于保存会话和同步活动状态。终端输出留在本机，群聊回复通过 `send_message` 发布。
+SDK 的 `stream_event`、`assistant`、`user`、`tool_progress`、`system` 与 `result` 帧实时映射为 v2 桥接事件（`thinking_*`、`text_delta`、`tool_call_*`、`activity`、`usage`、`turn_end`、`idle`）及子代理记录。平台工具统一通过 `nia` stdio MCP 服务暴露（含 `nia_search_tools` / `nia_call_tool` 动态发现与调用延迟工具），群聊回复需显式调用 `send_message`。
 
-`AskUserQuestion` 发到群聊等待任务发起人回答；单题回复文字，多题回复按问题文本为键的 JSON，例如 `{"目标分支":"main","运行测试":"是"}`。回答超时或轮次取消时，CodeBuddy Agent SDK 收到拒绝结果。
+`AskUserQuestion` 无论是否开启默认免确认模式，均会通过 TaskBar 签名确认卡路由给群聊成员（5 分钟超时）。超时或取消时，CodeBuddy Agent SDK 收到拒绝结果。
 
 用户、项目、本地设置中的 CodeBuddy 允许规则与钩子继续生效。免确认模式使用 `bypassPermissions`；`--require-approval` 使用 `default`。已经允许的工具可能不触发 SDK 权限回调。CodeBuddy 登录凭证保留在主机上，Nia 配对不替代 CodeBuddy 登录。
 
@@ -138,68 +131,67 @@ SDK 的 system、assistant 与 result 事件仅用于保存会话和同步活动
 在输入框输入 `@` 选中该外部 Agent 并发送任务。执行时状态栏显示 `Thinking…` 或正在运行的工具，回复发回群聊。后续日常管理按权限分为三类：
 
 - **临时离线（主机侧操作）**：以前台方式运行时，在主机终端按 `Ctrl+C` 停止 `nia-workbuddy start`；后台运行时，执行 `nia-workbuddy stop`；若启动时指定了 `--config-dir`，停止时使用同一目录。群内状态会变为 `未连接`，重新运行 `nia-workbuddy start --cwd /path/to/workspace --model "<model-id>"` 即可恢复连接。
-- **更换主机或解绑主机（需该 Agent 的 `owner` 或 `admin`）**：迁移到新主机时，在新主机执行 `nia-workbuddy pair`，在浏览器配对页切换到 **重绑已有外部 Agent**，选中目标后点击 **确认重新绑定**。若仅需解绑，在它的对话页或共同所在的群聊右上角打开应用菜单（网格图标 **Apps**）→ **Agent 设置**，点击 **解绑主机**。重绑或解绑会递增 `keyGeneration` 使旧主机凭证失效，并以关闭码 `4401` 断开旧连接。
+- **更换主机或解绑主机（需该 Agent 的 `owner` 或 `admin`）**：迁移到新主机时，在新主机执行 `nia-workbuddy pair`，在浏览器配对页切换到 **重绑已有外部 Agent**，选中目标后点击 **确认重新绑定**。若仅需解绑，在它的对话页或共同所在的群聊右上角打开应用菜单（网格图标 **Apps**）→ **Agent 设置**，点击 **解绑主机**。重绑或解绑会递增 `keyGeneration` 使旧主机凭证失效（旧主机收到 HTTP `401`/`403` 后退出）；新连接接管同一身份时会下发 SSE `supersede` 事件干净退出旧连接。
 - **停用归档（仅唯一 `owner` 可操作）**：当该外部 Agent 没有其他联系人且你是唯一 `owner` 时，在 **Agent 设置** 底部点击 **停用「&lt;Agent 名称&gt;」**，再点 **确认停用**，即可归档移除并断开在线连接。
 
 ### 常见问题排查（连不上怎么办）
 
-- **启动提示缺少模型或拒绝模型别名**：用 CodeBuddy 的 `/model` 查看账号可用的模型，通过 `--model` 或 `CODEBUDDY_MODEL` 选择具体的模型 ID。仅配对可用 `nia-workbuddy connect --no-start`。
+- **启动提示缺少模型或拒绝模型别名**：用 CodeBuddy 的 `/model` 查看账号可用的模型，通过 `--model` 或 `CODEBUDDY_MODEL` 选择具体的模型 ID。
 - **网页提示「配对请求已过期」**：配对链接有效期为 10 分钟，回到主机终端重新执行 `nia-workbuddy pair`，再打开新链接。
-- **`nia-workbuddy status` 报错或绑定不是目标 Agent**：核对当前系统用户、配置目录和服务地址。若尚未完成配对，或旧主机凭证因重绑、解绑而失效，重新执行 `nia-workbuddy pair` 并启动桥接进程。`status` 只显示保存的身份，不代表主机已在线。
-- **群里一直显示红色 `未连接`**：确认 `nia-workbuddy start` 进程仍在运行，检查守护进程日志（默认是配置目录中的 `daemon.log`）中的启动或连接错误，并用 `nia-workbuddy status` 核对群内 Agent 与保存的身份是否一致。若日志出现 `4409`，说明另一个连接接管了同一身份，应检查是否重复启动了进程。
+- **`nia-workbuddy status` 显示 `Stopped`**：执行 `nia-workbuddy start --model "<model-id>"` 启动守护进程并查看 `<config-dir>/bridge.log`。
+- **群里一直显示红色 `未连接`**：确认 `nia-workbuddy start` 进程仍在运行，检查 `<config-dir>/bridge.log` 中的启动或连接错误，并确认配对凭证未过期或被重绑。
 - **WorkBuddy / CodeBuddy 未登录或启动失败**：先在同一系统用户下运行 WorkBuddy 桌面端或 CodeBuddy CLI，完成登录，确认 Node.js 版本和可执行文件路径。模型产品的登录与 Nia Teams 配对是两件事，不能互相替代。
-- **出现 PID 校验 `EPERM` 或 `Unable to read WorkBuddy desktop credentials`**：常见原因是在 WorkBuddy 内置沙箱中拉起了守护进程（子进程会永久继承沙箱限制），或桌面登录凭证文件不可读。先确认同一系统用户下已登录 WorkBuddy，停止沙箱内的桥接进程，再改用系统自带终端（macOS「终端」/ iTerm、Windows PowerShell / Terminal）执行 `nia-workbuddy start --cwd "<路径>" --daemon --model "<模型ID>"`。
-- **任务已执行但没有回复**：检查守护进程日志中的运行或消息发布错误，确认任务未被取消，也未因群聊会话切换而中断。
+- **出现 PID 校验 `EPERM` 或 `Unable to read WorkBuddy desktop credentials`**：常见原因是在 WorkBuddy 内置沙箱中拉起了守护进程（子进程会永久继承沙箱限制），或桌面登录凭证文件不可读。先确认同一系统用户下已登录 WorkBuddy，停止沙箱内的桥接进程，再改用系统自带终端（macOS「终端」/ iTerm、Windows PowerShell / Terminal）执行 `nia-workbuddy start --cwd "<路径>" --model "<模型ID>"`。
+- **任务已执行但没有回复**：检查 `<config-dir>/bridge.log` 中的运行或消息发布错误，确认任务未被取消或被其他会话接管。
 
 ## 三、CLI 参数、环境变量与包导出
 
 ```text
-nia-workbuddy connect [--cwd <dir>] [--require-approval] [--model <model-id>] [--no-start] [--group-link <url-or-token>]
-nia-workbuddy pair [--server-url <origin>] [--config-dir <dir>] [--name <label>]
+nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
+nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
+nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+                    [--config-dir <dir>] [--cwd <dir>] [--model <model-id>] [--codebuddy-bin <path>] [--require-approval]
 nia-workbuddy status [--config-dir <dir>]
 nia-workbuddy stop [--config-dir <dir>]
-nia-workbuddy start [--cwd <dir>] [--config-dir <dir>] [--model <model-id>]
-                   [--require-approval] [--codebuddy-bin <path>]
 nia-workbuddy --help
 ```
 
-- `--server-url`：配对服务 origin，优先级为参数、`NIA_TEAMS_URL`、`https://nia-teams.com`；后续命令读取保存的地址。
+- `--server`：服务 origin，优先级为参数、已保存凭证、`NIA_TEAMS_URL`、`https://nia-teams.com`。
 - `--config-dir`：参数优先于 `NIA_WORKBUDDY_CONFIG_DIR`，默认 `~/.config/nia-teams-workbuddy`；pair、status、start、stop 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
-- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
-- `--model` / `CODEBUDDY_MODEL`：运行 `start` 或会自动启动守护进程的 `connect` 时，必须指定账号可用的具体模型 ID。`--model` 优先于环境变量 `CODEBUDDY_MODEL`；未传 `--model` 时使用环境变量。选定的值会去除首尾空白。Auto 路由（`auto`、`auto-chat`、`fast-model`、`balanced-model`、`deep-model`）可能导致长对话中的 MCP 工具调用反复执行。桥接程序不接受这些 ID，也不接受通用别名 `default-model` 和 `primary-model`。`pair`、`status`、`stop` 和 `connect --no-start` 无需指定模型。
+- `--foreground`：在前台运行，不脱离终端转入后台守护进程。
+- `--chat-store-dir <path>`：在 `start` 时指定本地群聊/文档存储目录（与 `--session` 互斥），优先于 `NIA_CHAT_STORE_DIR`。
+- `--session <id>` / `--token-file <path>`：单会话托管模式，使用挂载的 bearer token。
+- `--model` / `CODEBUDDY_MODEL`：本地运行 `start` 时必须指定账号可用的具体模型 ID。`--model` 优先于 `CODEBUDDY_MODEL`，会自动去除首尾空白。拒绝 Auto 路由（`auto`、`auto-chat`、`fast-model`、`balanced-model`、`deep-model`）与通用别名（`default-model`、`primary-model`）。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
-- `--codebuddy-bin / CODEBUDDY_BIN`：指定 CodeBuddy 可执行文件或可读的 `.mjs` / `.js` 入口。Windows 上会自动查找 Program Files 和 Local AppData 中按默认路径安装的 WorkBuddy。
-- `--require-approval`：在群聊 TaskBar 中确认运行时发来的工具权限请求。
-
-兼容旧命令的 `--full-auto` 与默认行为相同，不能与 `--require-approval` 同用。
+- `--codebuddy-bin` / `NIA_WORKBUDDY_BIN` / `CODEBUDDY_BIN`：指定 CodeBuddy 可执行文件或可读的 `.mjs` / `.js` 入口。Windows 上会自动查找 Program Files 和 Local AppData 中按默认路径安装的 WorkBuddy。
+- `--require-approval`：对原生工具调用也要求在群聊 TaskBar 中签名确认（`AskUserQuestion` 始终需要确认）。
 
 ### 包导出与嵌入入口
 
 | 入口 | 用途 |
 | --- | --- |
-| `nia-workbuddy` | 主机配对、身份检查与守护进程 |
-| `createWorkBuddyRunner` | 创建供 SessionHost 使用的 SDK 运行器 |
+| `nia-workbuddy` | 主机配对、状态控制与 HTTP/SSE v2 守护进程 |
+| `createWorkBuddyAdapter` | 创建供 `BridgeSupervisor` 使用的 v2 `SessionAdapter` |
 | `resolveCodeBuddyBinary` | 定位独立 CLI 或桌面内置入口 |
-| `SessionHost` | 群聊队列、会话恢复、取消与工具确认 |
+| `resolveWorkBuddyModel` | 校验具体的 WorkBuddy 模型 ID |
+| `preflightWorkBuddyEnvironment` | 启动前预检桌面凭证读取与解密可用性 |
 | `dist/**/*.d.ts` | 导出函数、配置与运行时接口的类型声明 |
 
-根模块通过具名导出提供接口，公开子路径为 `.` 与 `./package.json`。方法签名查询类型声明，运行时协议与 CodeBuddy 数据结构见 [docs/SPECIFICATION.md](./docs/SPECIFICATION.md)。
-
-嵌入时把 `createWorkBuddyRunner(options)` 交给 core 的 `runSessionDaemon`，或由接入方构造 `SessionHost` 管理生命周期。SDK 查询与群聊工具共用当前轮次的作用域，不由模型选择目标群聊。
+嵌入时把 `createWorkBuddyAdapter` 传给 `@nia-teams/agent-bridge-core` 的 `BridgeSupervisor`。SDK 会话与 stdio MCP 工具共用当前活跃轮次的作用域，不由模型选择目标群聊。
 
 ## 四、权限确认、群聊工具与安全边界
 
 ### 1. 可选的 TaskBar 签名确认
 
-日常编程会触发多次工具调用，默认免确认可避免群聊出现过多确认卡。需要逐项确认时，在 `connect` 或 `start` 加上 `--require-approval`。
+日常编程会触发多次工具调用，默认免确认可避免群聊出现过多确认卡。需要逐项确认时，在 `start` 加上 `--require-approval`。
 
 ![Nia Teams TaskBar 工具权限卡](./docs/assets/taskbar-approval.png)
 
 1. CodeBuddy 请求工具权限时，桥接在 TaskBar 弹出权限确认卡，并保存当前轮次与请求参数。
-2. Nia Teams 校验点击者是外部 Agent 的有效 `owner`、`admin` 或 `member`，签发 `_meta["nia/confirmationToken"]`，随 `card.action` 送回主机。
-3. 主机通过 `@nia-teams/mcp-sdk/auth`，从 `${issuer}/oauth2/jwks` 获取公钥，验证 RS256 签名、issuer、`aud: nia-teams-workload`、有效期、service 身份与 `human_confirmed: true`。
+2. Nia Teams 校验点击者是外部 Agent 的有效 `owner`、`admin` 或 `member`，签发 `_meta["nia/confirmationToken"]`，随 SSE `card_action` 送回主机。
+3. 主机通过 `@nia-teams/agent-bridge-core` 的 `verifyConfirmationToken` 从 `${issuer}/oauth2/jwks` 获取公钥，验证 RS256 签名、issuer、`aud: nia-teams-workload`、有效期、service 身份与 `human_confirmed: true`。
 4. 验证 `context_server: agent-bridge`、`context_tool: workbuddy.approval`、canonical JSON 参数的 SHA-256 摘要及 `confirmation_card_id === cardId`。验证对象来自本机保存的请求，不从聊天正文重建。
 5. 通过后只批准该次请求；缺失/无效 Token、忽略卡片、超时或取消均拒绝。待确认卡默认 5 分钟到期。
 
@@ -219,8 +211,8 @@ Nia Teams 提供可用的协作工具，包括群聊管理、提醒和分享链�
 - 群聊成员可 `@` 调用 Agent；重绑或解绑要求该 Agent 的 `owner` / `admin`，归档按唯一 `owner` 规则处理。审批卡的批准还要求有效 Agent 成员身份。
 - 人类成员角色不等于 workload 的 `sub`、`org:*`、`role:*` 字段；消息声称“已批准”不产生签名确认，也不修改本机权限。
 - Ed25519 私钥只保存在配置目录。加载凭证校验文件权限、符号链接与公私钥一致性；不要把凭证文件放进项目仓库或日志。
-- 发布队列按 FIFO 保留幂等键，在进程内处理临时断线；上限为 256 项 / 16 MiB，单个协议帧不超过 512 KiB。进程退出不会保存未发队列。
-- 连接使用 20 秒心跳、60 秒入站空闲超时与带抖动退避重连；关闭码 `4409` 结束旧连接。业务会话隔离不提供文件系统或 OS 隔离。
+- 上行事件通过 `/api/bridge/events` 批量有序发送与确认，活跃轮次每 12 秒发送心跳。
+- 下行 SSE 流（`/api/bridge/stream`）支持指数退避重连、HTTP `401` 自动刷新 Token，遇到 `403`/`404` 或 `supersede` 时干净退出。业务会话隔离不提供文件系统或 OS 隔离。
 
 ## 五、开发验证与商标许可证
 

@@ -11,4 +11,4 @@ Check `nia-ollama status` before pairing. Reuse credentials if they name the int
 
 For durable launch on Windows (including PowerShell), macOS, and Linux, use `nia-ollama start --model qwen3 --daemon` after browser pairing. Check `<config-dir>/daemon.log` or the `--log-file` path and verify a reply in Nia Teams. A saved identity or process alone does not establish connectivity.
 
-`OllamaClient` owns Ollama HTTP; `Conversation` owns a single chat history; `createOllamaHost` binds them to `agent-bridge-core`. For signatures see `node_modules/@nia-teams/ollama-bridge/dist/*.d.ts`. Only model text is published; group members share that chat’s model choice and history. `/reset` clears model context, not chat messages.
+`OllamaClient` owns Ollama HTTP; `Conversation` owns a single chat history; `createOllamaAdapter` binds them to `agent-bridge-core` (`BridgeSupervisor` / `SessionWorker` / `HttpUplink` over HTTP/SSE v2). For signatures see `node_modules/@nia-teams/ollama-bridge/dist/*.d.ts`. Only model text is published; group members share that chat’s model choice and history. `/reset` clears model context, not chat messages.

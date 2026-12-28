@@ -2,7 +2,7 @@
 
 Pinned driver: MIT `doubao-cli@0.23.3`, Node >=22. Both local usage modes remain first-class. `work`/`doubao` select desktop AUTHENTICATION, not desktop webpack/DOM task execution. `cli` remains the separate official @bytedance/doubao-cli transport; explicit `headless` uses pre-provisioned independent HTTP credentials.
 
-The runtime has no custom tool injection. New conversations prepend `ready.systemPrompt`; resumed conversations retain their instructions. The adapter calls `context.send(replyText)` for successful nonempty completed replies; core does not publish return text. Turn completion reports `thread.activity` with `state: 'idle'` and the processed `deliveryId`. Silent-turn reminders arrive as server `thread.message` prompts.
+The runtime has no custom tool injection. New conversations prepend `contract.systemPrompt`; resumed conversations retain their instructions. The v2 adapter (`createDoubaoAdapter`) emits `turn_start`, `ack`, and `messages_consumed` over `POST /api/bridge/events`, waits for `turn_start` acknowledgement, and publishes successful nonempty completed replies via `POST /api/bridge/tool-call` (`name: "send_message"`). Turn completion emits `turn_end` (`end_turn` | `cancelled` | `error`) and `idle`. Silent-turn reminders arrive as SSE `dispatch` deliveries.
 
 ## Verified upstream findings
 
@@ -44,7 +44,7 @@ Worker onAccepted emits only public conversationId/runId/status. Parent persists
 
 On abort with known IDs, parent independently calls `node <bundled-driver> --platform headless --json sessions stop <rawId> --run <runId> --timeout 15`, keeping the worker's local runtime alive during stop, then terminating that worker with bounded SIGTERM/SIGKILL cleanup. Before receipt, cancellation waits for the remaining acceptance watchdog budget (30 seconds by default, overridden by positive finite `acceptanceTimeoutMs`). JavaScript watchdog delays are capped at 2,147,483,647 ms to avoid Node timer overflow. A valid conversationId/runId receipt clears that watchdog immediately. Active execution has no default parent wall-clock timer; positive finite `promptTimeoutMs`, when explicitly supplied, starts a separate execution watchdog after acceptance and uses the same exact-run stop path on expiry. The bundled driver receives `--timeout 86400` by default (24 hours); explicit execution limits instead supply the rounded-up sum of acceptance and execution budgets in seconds, at least 1 and capped at 2,147,000 seconds to avoid Node timer overflow. No receipt means stop is unconfirmed; there is no resend. The same stop path handles uncertain/nonterminal failures. A process exit alone is not claimed as remote termination. Native SIGINT/SIGTERM alone has no magic remote-stop guarantee.
 
-Namespaces remain work:<id>, doubao:<id>, cli:<id>, headless:<id>. Match only the active backend prefix; foreign/legacy values create fresh conversations. Desktop-auth HTTP execution retains work/doubao prefixes. Shared core owns per-chat persistence and publication semantics.
+Namespaces remain work:<id>, doubao:<id>, cli:<id>, headless:<id>, persisted per bridge session in `<stateDir>/sessions/<sessionId>.json` (`0700` dir / `0600` file, atomic rename). Match only the active backend prefix; foreign/legacy values create fresh conversations. Desktop-auth HTTP execution retains work/doubao prefixes.
 
 ## Official native CLI
 
@@ -58,10 +58,10 @@ Tests use real local HTTP + WebSocket CDP fixtures for both app identities, bloc
 
 ## GroupChat sender identity and mentions
 
-Incoming messages carry sender metadata, for example `[chat:<chatId>] Alice (<userId>): ...`, or `senderId` in structured channel payloads. This bridge's raw `thread.message` uses `messages[].authorId`; its formatted prompt lists `Alice (<userId>)` and member IDs. Use the received sender/member ID, not the display name.
+Incoming `dispatch` deliveries carry formatted sender metadata, for example `[chat:<chatId>] Alice (<userId>): ...` (or hydrated `localPull` `messages[].authorId` when external chat storage is enabled), along with member IDs. Use the received sender/member ID, not the display name.
 
 To notify a member with a native Nia Teams highlight, emit `<mention userId="<userId>" />` in the published reply. Plain `@Name` is text, not a real mention. Do not invent IDs; consult the member list/history if needed.
 
 ## Shared bridge transport
 
-Version 0.3.3 uses core Agent Bridge `protocolVersion: 3`. Doubao has no model tool-calling interface: its existing final-reply publication uses the shared `send_message` queue and `tool.call` envelope. It does not synthesize tool registration or ToolSearch.
+Version 0.4.0-next.0 uses the core Agent Bridge HTTP/SSE v2 transport (`BridgeSupervisor`, `SessionWorker`, `HttpUplink`, `Ed25519TokenRefresher`, `runBridgeDaemon`, `stopBridgeDaemon`) with `/api/bridge/stream`, `/api/bridge/contract`, `/api/bridge/events` (`protocolVersion: 2`), and `/api/bridge/tool-call`. Doubao has no model tool-calling interface: final-reply publication invokes `send_message` through `callBridgeTool` after `turn_start` is acknowledged. It does not synthesize MCP tool registration or ToolSearch.

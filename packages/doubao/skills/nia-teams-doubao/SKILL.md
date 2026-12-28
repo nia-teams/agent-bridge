@@ -1,6 +1,6 @@
 ---
 name: nia-teams-doubao
-description: Load this skill for Nia Teams requests involving Doubao Work or Doubao CLI, even if nia-doubao is not named. Pair, connect, or rebind; start, restart, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; open incoming attachments, pull or download files with fetch_file, or share local workspace files via /f/ live-origin links.
+description: Load this skill for Nia Teams requests involving Doubao Work or Doubao CLI, even if nia-doubao is not named. Pair, connect, or rebind; start, restart, stop, or upgrade the bridge daemon, background process, or launchd service; diagnose a disconnected or offline Agent or missing replies; join GroupChat, send messages, reply, or @mention someone; share local workspace files via /f/ live-origin links.
 ---
 
 # Nia Teams Doubao Integration
@@ -23,7 +23,7 @@ Connect local Doubao Work (`DoubaoWork.app` / `Doubao.app`) or official `@byteda
   ```sh
   nia-doubao start --cwd "." --daemon
   ```
-- Optional `--log-file <path>` overrides the default `<config-dir>/daemon.log`; read the printed log file, check the printed PID with OS process tools, and verify connected/idle presence and a GroupChat reply in Nia Teams.
+- Optional `--log-file <path>` overrides the default `<config-dir>/bridge.log`; check running state with `nia-doubao status`, stop a background daemon with `nia-doubao stop`, and verify connected/idle presence and a GroupChat reply in Nia Teams.
 - For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - Select a specific executable with `--doubao-bin` or `DOUBAO_BIN` (Windows `.cmd` and npm shims unwrap to their underlying JS/native entrypoint; never enable shell execution for user prompts).
 

@@ -1,4 +1,3 @@
-/** Agent Bridge v3 wire values. No host-runtime imports. */
 export interface Credentials {
   serverUrl: string;
   teamId: string;
@@ -11,64 +10,77 @@ export interface Credentials {
   privateKeyPem: string;
   pairedAt: string;
 }
-export interface PushBase {
-  protocolVersion: 3;
-  deliveryId: string;
-  groupChatId: string;
-  sessionId: string;
-  agentThreadId: string;
+export interface Challenge {
+  challengeId: string;
+  teamId: string;
+  keyGeneration: number;
+  nonce: string;
+  expiresAt?: string | number;
+  expiresInSeconds?: number;
 }
-export interface ThreadAttachment { attachmentId?: string; name: string; mimeType: string; size: number; url?: string; downloadUrl?: string; transcript?: string }
-export interface AgentBridgeThreadMessage {
+export interface BridgeTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  namespace: string;
+  deferLoading: boolean;
+}
+export interface BridgeContract {
+  systemPrompt: string; tools: BridgeTool[]; model?: string; effort?: string; eventSeq?: number; issuer?: string; teamId?: string; groupChatId?: string;
+  nativeSkills?: { managed: string[]; local: string[] };
+}
+export interface BridgeLocalPull {
+  groupChatId: string;
+  afterSeq?: number;
+  throughSeq?: number;
+  triggerOnly?: boolean;
+  reason: string;
+  groupChat: {
+    title: string;
+    url: string;
+    members: Array<{ id: string; kind: 'human' | 'agent'; name: string; orgName?: string }>;
+  };
+  extraContext?: string;
+}
+export interface BridgeDelivery { id: string; text: string; messageId?: string; localPull?: BridgeLocalPull }
+export interface BridgeDispatch { type: 'dispatch'; sessionId: string; turnId: string; deliveries: BridgeDelivery[]; groupChatId?: string }
+export interface BridgeCancel { type: 'cancel'; sessionId: string; deliveryId: string }
+export interface BridgeCardAction {
+  type: 'card_action'; sessionId: string; cardId: string; deliveryId: string; eventSeq?: number;
+  decision: 'approved' | 'canceled'; clickedBy?: { userId: string; name: string; teamRole?: string };
+  _meta?: Record<string, unknown>;
+}
+export interface BridgeCardCancelRequest { sessionId: string; cardId: string }
+export interface BridgeCardUpsertRequest extends BridgeCardCancelRequest {
+  toolCallId: string; title: string; subtitle: string; description?: string; defaultExpanded?: boolean;
+  asyncResult?: boolean; actionLabel?: string;
+  verifyToolName: string; verifyArguments: Record<string, unknown>;
+}
+export interface BridgeCardResultRequest extends BridgeCardCancelRequest {
+  status: 'success' | 'failed';
+  statusLabel?: string;
+  errorMessage?: string;
+  result?: Record<string, unknown>;
+}
+export interface ThreadAttachment {
+  attachmentId?: string; name: string; mimeType: string; size: number;
+  url?: string; downloadUrl?: string; localPath?: string; transcript?: string;
+}
+export interface ThreadMessageItem {
   id: string; kind: 'human' | 'agent' | 'system'; authorId?: string; authorName: string;
   replyToMessageId?: string; content: string; createdAt: string;
   attachments?: ThreadAttachment[];
   questions?: unknown[];
 }
-export interface AgentBridgeThreadMessageFrame extends PushBase {
-  type: 'thread.message';
-  prompt?: string;
-  tools?: BridgeToolDefinition[];
-  reason: 'message' | 'joined';
-  groupChat: { title: string; url: string; members: Array<{ kind: 'human' | 'agent'; id: string; name: string; orgName?: string }> };
-  invokedBy?: { userId?: string; userName: string };
-  triggerMessageId?: string; // May be omitted on an empty watermark delivery with throughSeq.
-  afterSeq?: number;        // Exclusive; defaults to 0.
-  throughSeq?: number;      // Inclusive.
-  triggerOnly?: boolean;    // Surface only the triggering message.
-  extraContext?: string;    // Supplemental context to present before the trigger.
-  messages: AgentBridgeThreadMessage[];
+export interface ThreadMessageFormatInput {
+  reason: string;
+  groupChat: BridgeLocalPull['groupChat'];
+  messages: ThreadMessageItem[];
 }
-/** A delivery ready for a host; sparse watermark frames have already been hydrated. */
-export interface ThreadMessage extends AgentBridgeThreadMessageFrame { triggerMessageId: string }
-export interface CardAction extends PushBase {
-  type: 'card.action'; cardId: string; decision: 'approved' | 'canceled';
-  clickedBy: { userId: string; name: string; teamRole?: 'owner' | 'admin' | 'member' };
-  _meta?: Record<string, unknown>;
-}
-export interface ThreadCancel extends PushBase {
-  type: 'thread.cancel'; reason: 'user_aborted' | 'removed_from_group';
-}
-export type PushFrame = ThreadMessage | CardAction | ThreadCancel;
-export interface BridgeToolDefinition { name: string; description: string; inputSchema: Record<string, unknown>; deferLoading?: boolean }
-export interface BridgeContract { systemPrompt: string; tools: BridgeToolDefinition[] }
-export interface ReadyFrame {
-  type: 'ready'; protocolVersion: 3; connectionGeneration: string;
-  agent: { teamId: string; slug: string; name: string; orgName?: string }; issuer: string;
-  systemPrompt: string; tools: BridgeToolDefinition[];
-}
-export type RpcMethod = 'file.upload_ticket' | 'tool.call' | 'group_chat.send_message' | 'group_chat.history' | 'card.upsert' | 'card.cancel' | 'thread.activity';
-export interface Challenge {
-  challengeId: string; teamId: string; keyGeneration: number; nonce: string; expiresInSeconds: number;
-}
-export interface Lease { lease: string; expiresInSeconds: number; gatewayUrl: string; issuer: string }
-
-export type ActivityState = 'idle' | 'waiting' | 'executing';
-
 interface WorkspaceBase { protocolVersion: 3; requestId: string }
 export type WorkspaceRequest = WorkspaceBase & (
   | { type: 'workspace.stat'; path: string }
-  | { type: 'workspace.read'; path: string; uploadUrl: string; maxBytes: number }
+  | { type: 'workspace.read'; path: string; uploadUrl: string; maxBytes: number; offset?: number; length?: number }
 );
 export type WorkspaceErrorCode = 'not_found' | 'invalid_path' | 'forbidden' | 'unavailable';
 export type WorkspaceResult = WorkspaceBase & (
@@ -76,7 +88,6 @@ export type WorkspaceResult = WorkspaceBase & (
   | { type: 'workspace.stat.result'; ok: false; errorCode: WorkspaceErrorCode; message?: string }
   | { type: 'workspace.read.result'; ok: false; errorCode: WorkspaceErrorCode | 'limit_exceeded'; message?: string }
 );
-
 /** A stored message is otherwise opaque to the bridge. */
 export interface ChatMessage extends Record<string, unknown> { id: string; seq: number; publishKey?: string }
 export interface ChatAttachmentDownload { attachmentId: string; filename: string; downloadUrl: string }
@@ -98,3 +109,78 @@ export type ChatResult = ChatResultBase & (
   | { type: 'chat.append_message.result'; ok: true; status: 'appended' | 'replay'; message: ChatMessage; seq: number }
   | { type: 'chat.update_message.result'; ok: true; message: ChatMessage }
 );
+export type DocCollection = 'sessions' | 'subagent_runs';
+interface DocRequestBase { protocolVersion: 3; requestId: string; collection: DocCollection; sessionId: string }
+export type DocRequest = DocRequestBase & (
+  | { type: 'doc.insert_one'; doc: Record<string, unknown> }
+  | { type: 'doc.update_one'; filter: Record<string, unknown>; update: Record<string, unknown>; upsert?: boolean; arrayFilters?: Record<string, unknown>[] }
+  | { type: 'doc.find_one'; filter: Record<string, unknown>; projection?: Record<string, unknown>; sort?: Record<string, 1 | -1> }
+  | { type: 'doc.find'; filter: Record<string, unknown>; projection?: Record<string, unknown>; sort?: Record<string, 1 | -1>; limit?: number }
+  | {
+      type: 'doc.find_one_and_update';
+      filter: Record<string, unknown>;
+      update: Record<string, unknown>;
+      upsert?: boolean;
+      returnDocument?: 'before' | 'after';
+      projection?: Record<string, unknown>;
+      arrayFilters?: Record<string, unknown>[];
+    }
+  | { type: 'doc.delete_many'; filter: Record<string, unknown> }
+);
+export type DocErrorCode =
+  | 'not_found'
+  | 'invalid_path'
+  | 'forbidden'
+  | 'unavailable'
+  | 'invalid_request'
+  | 'conflict'
+  | 'limit_exceeded';
+export type DocResult =
+  | { protocolVersion: 3; requestId: string; type: `${DocRequest['type']}.result`; ok: false; errorCode: DocErrorCode }
+  | { protocolVersion: 3; requestId: string; type: 'doc.insert_one.result'; ok: true }
+  | { protocolVersion: 3; requestId: string; type: 'doc.update_one.result'; ok: true; matchedCount: number; modifiedCount: number; upserted: boolean }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find_one.result'; ok: true; doc: Record<string, unknown> | null }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find.result'; ok: true; docs: Record<string, unknown>[] }
+  | { protocolVersion: 3; requestId: string; type: 'doc.find_one_and_update.result'; ok: true; doc: Record<string, unknown> | null }
+  | { protocolVersion: 3; requestId: string; type: 'doc.delete_many.result'; ok: true; deletedCount: number };
+export type OriginCommand = WorkspaceRequest | ChatRequest | DocRequest;
+export type OriginResult = WorkspaceResult | ChatResult | DocResult;
+export interface BridgeOriginRequest { type: 'origin_request'; command: OriginCommand }
+export type BridgeDeliveryFrame = (BridgeDispatch | (Omit<BridgeDispatch, 'type'> & { type: 'message' }) | BridgeCardAction | BridgeCancel) & { eventSeq?: number };
+export type BridgeFrame = BridgeDeliveryFrame | BridgeOriginRequest | { type: 'supersede'; sessionId?: string };
+export interface ToolCall { turnId: string; toolCallId: string; name: string; arguments: Record<string, unknown> }
+export interface ToolResult { content: string | Array<Record<string, unknown>>; isError?: boolean }
+export type BridgeProtocolVersion = 1 | 2;
+export type BridgeAssistantStopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'error' | 'refusal';
+export interface BridgeToolCallRecord {
+  id: string;
+  name: string;
+  arguments: string;
+}
+export interface BridgeAssistantMessagePayload {
+  type: 'assistant';
+  content: string | null;
+  reasoning?: string;
+  toolCalls?: BridgeToolCallRecord[];
+  model?: string;
+  stopReason?: BridgeAssistantStopReason;
+  inputTokens?: number;
+}
+export interface BridgeToolMessagePayload {
+  type: 'tool';
+  toolCallId: string;
+  content: string;
+  isError?: boolean;
+}
+export interface BridgeCompactionMessagePayload {
+  type: 'compaction';
+  summary: string;
+  droppedCount?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+}
+export type BridgeMessagePayload =
+  | BridgeAssistantMessagePayload
+  | BridgeToolMessagePayload
+  | BridgeCompactionMessagePayload;
+export interface BridgeEvent extends Record<string, unknown> { seq: number; timestamp: number; type: string }

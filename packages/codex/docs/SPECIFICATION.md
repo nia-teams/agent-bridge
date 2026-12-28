@@ -1,63 +1,30 @@
-# Codex app-server protocol contract
+# Codex adapter protocol
 
-The adapter loads `ready.systemPrompt` and dynamic tool definitions from `ready.tools` and the thread’s retained `thread.message.tools`. Replies require explicit `send_message`; terminal and turn-end text remain private. Persisted thread mappings carry `protocolVersion: 3`; only mappings with the current canonical dynamic-tool SHA-256 fingerprint resume. A missing or changed fingerprint starts a fresh thread; `thread/resume` cannot update tools. Turn completion reports `thread.activity` with `state: 'idle'` and the processed `deliveryId`. Silent-turn reminders arrive as server `thread.message` prompts.
+## Bridge transport
 
-## Source and reproduction
+The adapter uses [Agent Bridge HTTP/SSE](https://github.com/nia-teams/agent-bridge/blob/next/packages/core/docs/SPECIFICATION.md) for local Ed25519 pairing, token refresh, SSE delivery, event sequencing and tool calls. A mounted bearer token replaces pairing and refresh for a hosted session. The adapter does not define separate signing inputs or token claims.
 
-Verified against npm `@openai/codex@0.167.0-linux-x64` (the platform alias used by `@openai/codex@0.167.0`). Evidence in `protocol/` comes from the real binary:
+## Codex app-server
 
-```sh
-npm pack @openai/codex@0.167.0-linux-x64
-tar xzf openai-codex-0.167.0-linux-x64.tgz
-./package/vendor/x86_64-unknown-linux-musl/bin/codex app-server generate-ts --out ./schema --experimental
-```
+One resident process per Bridge session exchanges JSON-RPC over stdin/stdout, one JSON object per line. The adapter sends `initialize` with `clientInfo` (carrying the package version) and `capabilities.experimentalApi: true`, then sends `initialized`. When `<CODEX_HOME>/nia-chatgpt-auth-tokens.json` exists (`{ access_token, account_id, plan_type?, expiry? }`), the adapter injects the token via `account/login/start` (`type: "chatgptAuthTokens"`) after initialization and rotates it in memory before `turn/start` whenever the token fingerprint changes; on a Codex `account/chatgptAuthTokens/refresh` request, it rereads the file and returns the token only when the fingerprint is newer, otherwise replying with JSON-RPC error `-32000`. When the file is absent (`ENOENT`), Codex uses its local `~/.codex/auth.json`; if the file exists but is unreadable, malformed, or missing `access_token` or `account_id`, the adapter fails with `auth_invalid` without falling back.
 
-`protocol/*.ts` are unmodified generated excerpts for review, not compilable application modules; their imported supporting definitions are not vendored. Binary SHA256 is recorded in `protocol/binary-sha256.txt`. A live no-model smoke check also accepted `initialize`, `initialized`, and `thread/start` with both dynamic tools, read-only sandbox, on-request policy, and user reviewer.
+It opens with `thread/start` or `thread/resume`, supplying the working directory, contract model (if present), the contract’s `systemPrompt` verbatim as `developerInstructions`, and the permission opt-out if selected. The returned `thread.id` is saved per session. It starts work with `turn/start` and text input items, forwarding `contract.effort` as `effort` when non-empty; subsequent deliveries for the same active Bridge turn use `turn/steer` with `expectedTurnId` and acknowledge after Codex accepts the steer. If `turn/steer` fails because the active turn ended or is not steerable, the adapter waits for that turn to finish and runs the deliveries as a new `turn/start`. Cancellation uses `turn/interrupt` with both native IDs. Explicit cancellation or bridge shutdown closes the local process group. `modelNotFound` errors retire the app-server process, clear the in-memory thread ID, and remove the saved session thread cursor so the next turn opens a new thread. If the transport fails, the adapter reports the error; the next delivery opens the saved thread without replaying any prompt.
 
-## JSONL handshake
+- Delivery receipts use `turn_start` and `ack`; batched text is joined with `\n\n`. Message IDs supplied with deliveries are reported through `messages_consumed`. Live steering emits `interleave_start`. A submitted prompt is not replayed after an ambiguous Codex RPC failure.
+- `item/agentMessage/delta` and `item/reasoning/summaryTextDelta` become `text_delta` and `thinking_delta`. Command, file, MCP, search, sleep and image items contribute tool and activity events. `thread/tokenUsage/updated` contributes the increment since the previous cumulative snapshot for that native thread. Cached input is split from input and reasoning is split from output. A historical resume snapshot is a baseline, not a charge. `turn/completed` produces `turn_end` and `idle`; authentication or rate-limit failures use `errorCode` values `auth_invalid` or `quota_exhausted`.
 
-One JSON object per newline over stdin/stdout; requests/responses include numeric or string IDs. The bridge sends JSON-RPC 2.0 envelopes. Initialize clientInfo is `{ name: "nia-teams-codex-bridge", title: "Nia Teams Codex Bridge", version: "0.3.3" }` with `capabilities: { experimentalApi: true }`; wait for its response, then notify `initialized` with `{}`.
+## Permissions
 
-## Thread and turn shapes
+The adapter sets `approvalsReviewer: "user"` and otherwise uses Codex’s configured approval and sandbox policies. `nia-codex start --dangerously-skip-permissions` sets `sandbox: "danger-full-access"` and `approvalPolicy: "never"` and accepts native approval requests without cards. Use it only in a trusted, externally sandboxed environment.
 
-- `config/read`: `{ includeLayers: false, cwd }` resolves the effective `config.model_provider` before thread creation. `deferLoading: true` is passed only for provider `openai`; other providers receive normal dynamic tools (Codex #44984).
-- `thread/start`: `cwd`, `model`, `developerInstructions`, `approvalPolicy`, `approvalsReviewer`, `sandbox`, `dynamicTools`. Response is `{ thread: { id, ... }, ... }`; the adapter also accepts `threadId` for an external compatibility window requested by the integration contract.
-- Dynamic tool specs in 0.167.0: immediate tools use top-level **`type: "function"`**, `name`, `description`, `inputSchema`. Deferred tools (`deferLoading: true` for the OpenAI provider) must be grouped inside `{ type: "namespace", name: "nia", description, tools: [{ type: "function", name, description, inputSchema, deferLoading: true }, ...] }` because `codex app-server` rejects top-level deferred dynamic functions without a namespace. Flat specs without `type` are not this schema.
-- `thread/resume`: `threadId` and runtime overrides. **No `dynamicTools` parameter**; tools belong to the saved thread. Response contains `thread.id`.
-- `turn/start`: `threadId`, `input: [{ type: "text", text, text_elements: [] }]`. The generated text input includes **`text_elements`**. Response contains `turn.id`.
-- `turn/steer`: `threadId`, `input`, **`expectedTurnId` required**.
-- `turn/interrupt`: `{ threadId, turnId }`.
-- `item/completed`: `{ threadId, turnId, completedAtMs, item }`. Agent text is `item: { type: "agentMessage", id, text, phase, ... }`.
-- `item/agentMessage/delta`: `{ threadId, turnId, itemId, delta }`.
-- `turn/completed`: `{ threadId, turn: { id, status, items, error, ... } }` — not a top-level `turnId`.
+The adapter auto-accepts `mcpServer/elicitation/request` from the `nia` MCP server. Native command, file-change and permission prompts (including legacy command and patch requests) route to the linked child’s Bridge turn when available, or to the active root. A TaskBar `card_action` approval must carry an RS256 confirmation bound to the card and exact request arguments. Display descriptions are truncated to 20,000 characters; the signature still binds the full request. Approvals are denied on invalid confirmation, cancellation or a five-minute timeout. The adapter withdraws unapproved cards unless the user already canceled them.
 
-On `turn/completed`, a failed resumed turn with `error.codexErrorInfo: "contextWindowExceeded"` can discard its thread mapping, release the old thread using `thread/unsubscribe`, and replay the original batch once on a new thread. See generated `TurnError.ts` and `CodexErrorInfo.ts`. The bridge does not replay after tool activity or live steering, or for generic `badRequest` or authorization errors.
+## Native subagents
 
-## Bidirectional tools
+Codex app-server 0.167.0 streams notifications for child thread IDs on the same connection. A parent `collabAgentToolCall` spawn receipt or `subAgentActivity` start links the child to a parent `tool_call_start` named `subagent`. Child events carry the parent Bridge `turnId` and `subagentToolCallId` equal to that tool's ID. The child `turn_start` has an empty `deliveryIds` array and task, title and mode in `meta`. The parent tool starts immediately with the spawn prompt or the child activity title. The child session uses the spawn prompt when present, otherwise it waits for the child’s first text user message. If child transcript output or completion arrives first and there is no buffered prompt, the child session falls back to its title.
 
-Server request `item/tool/call`: `{ threadId, turnId, callId, namespace, tool, arguments }`. Response: `{ contentItems: [{ type: "inputText", text }], success: boolean }`. This is not MCP `content`/`isError`.
+Root completion emits `turn_end` and `idle` immediately. Linked children keep streaming under the originating Bridge turn and tool-call IDs while new root turns can run. A child’s parent tool receipt closes when that child finishes.
 
-Every advertised tool is callable by name through `tool.call`. Returned `content` is passed to `inputText` verbatim; `success` is false when `isError` is true. `send_message` retains publication queuing and idempotency.
+## MCP
 
-The schema in `ready.tools` defines `send_message` arguments. Codex forwards the full object, including `questions` without `content`. `chat_history` accepts `{ limit?: 1..100, offset?: integer >= 0 }`. The host supplies the active Nia session ID; models cannot choose another chat/session.
-
-## Approvals
-
-Omitted `fullAuto` sets `approvalPolicy: never` and defaults the sandbox to `workspace-write`. `--require-approval` sets `fullAuto: false`, selecting `on-request` and defaulting the sandbox to `read-only`. An explicit sandbox overrides either default.
-
-- v2 `item/commandExecution/requestApproval` includes `kind`, `threadId`, `turnId`, `itemId`, `startedAtMs`, `environmentId`, optional command/cwd/reason/approvalId/availableDecisions.
-- v2 `item/fileChange/requestApproval` includes `threadId`, `turnId`, `itemId`, `startedAtMs`, optional reason/grantRoot. **It does not carry the patch.** The adapter obtains file changes/preview from preceding item lifecycle notifications when available, and shows the request otherwise.
-- v2 responses are `{ decision: "accept" | "decline" | "cancel" | ... }`.
-- v1 `execCommandApproval` uses **`conversationId`**, `callId`, a **command array**, cwd and optional reason/approvalId.
-- v1 `applyPatchApproval` uses `conversationId`, `callId`, **`fileChanges`**, reason/grantRoot.
-- v1 responses use **`"approved"`** or **`{ denied: { rejection: string } }`**, not v2 `accept`/`decline`.
-
-TaskBar cards bind `verifyToolName: "codex.approval"`, request arguments and the card ID. `verifyCardApproval` delegates RS256 issuer/audience/signature/expiry and context validation to core's MCP SDK verifier. A UI decision alone grants nothing. Timeout, cancellation, failed verification, turn interruption and session rotation decline pending requests and cancel cards. Unknown server requests receive `-32601`; no implied approval.
-
-Agent Bridge v3 signing and wire shapes are specified in `../../core/docs/SPECIFICATION.md`.
-
-## GroupChat sender identity and mentions
-
-Incoming messages carry sender metadata, for example `[chat:<chatId>] Alice (<userId>): ...`, or `senderId` in structured channel payloads. This bridge's raw `thread.message` uses `messages[].authorId`; its formatted prompt lists `Alice (<userId>)` and member IDs. Use the received sender/member ID, not the display name.
-
-To notify a member with a native Nia Teams highlight, emit `<mention userId="<userId>" />` in the published reply. Plain `@Name` is text, not a real mention. Do not invent IDs; consult the member list/history if needed.
+An app-server `-c mcp_servers.nia=…` override supplies the Node executable, core MCP entry point and session environment. The catalog contains eager tools (such as `send_message` when included in the contract), `nia_search_tools` and `nia_call_tool`. Each invocation receives a Bridge turn ID through core's local context socket after the turn-start event is acknowledged. The shared MCP connection does not identify the native caller thread, so the adapter prefers the active root, falling back to a running detached child when there is no root. The MCP process reads the bearer token from disk when calling the Bridge tool endpoint. The argv configuration carries a token-file path, not the token or the pairing private key.

@@ -1,119 +1,77 @@
 # Antigravity ACP adapter contract
 
-Protocol evidence: user-supplied macOS captures from `agy 1.4.10` / `Antigravity ACP Server 1.5.4`. Agent Bridge transport, credential signing, and RS256 confirmation claims follow [core Agent Bridge v3](../../core/docs/SPECIFICATION.md). Example identifiers below are synthetic.
+AGY 1.5.20 is the minimum supported release. The bridge handles subagents that outlive the root `session/prompt`. Use the [CLI guide](../README.md) for startup modes and permission settings. The core package's `docs/SPECIFICATION.md` defines the HTTP/SSE side of this contract.
 
-Agent Bridge WebSocket uses `protocolVersion: 3`; ACP initialization uses `protocolVersion: 1`. The adapter supplies server instructions on session creation and resume, and server tool definitions to the scoped MCP relay. Core mappings store `v2:<ACP session ID>` (the adapter's explicit-tool ACP session namespace, avoiding unprefixed v1 legacy mappings); ACP requests use the unprefixed ID. Turn completion reports `thread.activity` with `state: 'idle'` and the processed `deliveryId`. Silent-turn reminders arrive as server `thread.message` prompts.
+## Process and framing
 
-## 1. Process and JSON-RPC framing
+`createAgyAdapter(options, agy)` returns a core `SessionAdapter`. The resident ACP child belongs to one Nia Teams session. It runs `agy acp` with AGY's default agent in the startup working directory or the embedding caller's `cwd`. It adds `--dangerously-skip-permissions` to ACP argv only when enabled by the operator. Before launching ACP, it merges a `nia-resolve-search-web-urls` `PostToolUse` hook for `search_web` into `<gemini-config>/hooks.json` (preserving existing entries) to replace Google grounding redirect URLs with their direct `Location` targets.
 
-Executable precedence: explicit `agyBin` / CLI `--agy-bin`, `AGY_BIN`, `agy` on PATH, `~/.local/bin/agy`, `~/.antigravity/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`.
+The adapter and AGY exchange LF-delimited JSON-RPC 2.0 on stdin/stdout. Replies are matched by request ID, and updates by ACP `sessionId` within the active child generation. Control requests use a 15-second deadline; `session/prompt` does not use that deadline. The adapter handles ACP `session/request_permission`; other unsupported client requests receive JSON-RPC `-32601`.
 
-```text
-<agy> acp [--dangerously-skip-permissions] [--sandbox]
-```
+## Local permissions
 
-stdin/stdout carry newline-delimited JSON-RPC 2.0. stderr is diagnostic output. The client uses numeric monotonically increasing IDs; server request IDs may be strings or numbers. An inbound `method` denotes a server request/notification even if its ID matches a pending client request. Replies preserve the server ID's type. Unknown server requests receive `-32601`.
+The adapter approves only exact Nia MCP identities from structured ACP `toolCall` data. The tool name must match the injected MCP session’s advertised catalog. All direct names, including `nia/<tool>` and flattened names, require ACP `serverName: "nia"`; a tool name alone does not establish its server. The AGY `call_mcp_tool` wrapper must target `ServerName: "nia"` and an advertised `ToolName`. Titles and native tool inputs are not authority.
 
-Client control requests default to 30 seconds; prompts have no default wall-clock timeout, including while streaming or awaiting approval. Constructor options `requestTimeoutMs` / `promptTimeoutMs` accept positive overrides; JavaScript watchdog delays are capped at 2,147,483,647 ms to avoid Node timer overflow. The optional `promptTimeoutMs` starts when the latest prompt is sent. On expiry, the host sends `session/cancel` for only that session and fails its turn with `ACP request timeout: session/prompt`, even if the child cooperatively returns `cancelled`. The child is terminated only if pending work does not settle within two seconds after cancellation. Control-request timeout, malformed framing, oversized frames, stdin error, or process exit reject all pending requests in that process generation. Raw ACP frames are limited to 4 MiB; assistant text chunks are ignored, not accumulated. A later turn may start a new child; a failed prompt is not replayed.
+Other requests create an `agent_bridge:<teamId>:<uuid>` card with verification tool `agy.approval` and arguments `{ agentThreadId, turnId, tool, input: { sessionId, toolCall, options } }`. `agentThreadId` is derived from the GroupChat and Team, `turnId` identifies the Bridge turn, and `input.sessionId` is the ACP conversation ID. Only a valid signed approval selects `allow_once`. Cancellation, absent or invalid proof, or a five-minute timeout selects `reject_once` (or `cancelled` if not offered). The adapter withdraws pending cards on rejection, turn end, child exit and shutdown. `--dangerously-skip-permissions` opts out of local review and is forwarded to ACP.
 
-## 2. Initialization
+## Initialization and session setup
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"nia-agy","version":"0.3.3"}}}
-```
-
-The response must contain `result.protocolVersion === 1`. `agentCapabilities`, `agentInfo`, and `authMethods` describe upstream capabilities; authentication remains local to agy. No Codex-style `initialized` notification is added.
-
-## 3. New and resumed sessions
+The first request is `initialize` with `protocolVersion: 1`, `clientCapabilities: {}`, and `clientInfo` naming `nia-agy`. `session/new` and `session/resume` use the working directory and the same stdio MCP descriptor. A nonempty contract prompt is passed to `session/new` using `_meta.antigravity.systemPrompt.append`. With `--session` and a mounted token, `session/resume` omits that append: AGY persists the opening prompt. Paired hosts keep their existing behavior.
 
 ```json
 {
-  "jsonrpc": "2.0", "id": 2, "method": "session/new",
+  "jsonrpc": "2.0",
+  "id": "request-1",
+  "method": "session/new",
   "params": {
     "cwd": "/path/to/workspace",
     "mcpServers": [{
-      "type": "http",
-      "name": "nia-teams",
-      "url": "http://127.0.0.1:<ephemeral-port>/mcp",
-      "headers": [{"name": "Authorization", "value": "Bearer <ephemeral session capability>"}]
+      "name": "nia",
+      "command": "node",
+      "args": ["/path/to/core/dist/mcp-bin.js"],
+      "env": [
+        {"name": "NIA_BRIDGE_MCP_SOCKET", "value": "/path/to/mcp.sock"},
+        {"name": "NIA_BRIDGE_SESSION_ID", "value": "0123456789abcdef01234567"},
+        {"name": "NIA_BRIDGE_SERVER_URL", "value": "https://nia-teams.com"},
+        {"name": "NIA_BRIDGE_TOKEN_FILE", "value": "/path/to/token"}
+      ]
     }],
-    "systemPromptAppend": "<ready.systemPrompt>"
+    "_meta": {"antigravity": {"systemPrompt": {"append": "<contract.systemPrompt>"}}}
   }
 }
 ```
 
-Both `session/new` and `session/resume` pass the HTTP MCP descriptor and include `systemPromptAppend` from `ready.systemPrompt`. The appended server instructions include native `<mention userId="member-id" />` syntax and publication/tool rules. A new result must include a nonblank `sessionId`:
+The actual MCP `command` is the running Node executable (`process.execPath`). `session/resume` adds the saved AGY `sessionId`, which is a UUID-shaped conversation ID. The adapter stores it in `<stateDir>/sessions/<Nia session ID>`; a resume response may omit the ID, in which case the saved one is reused. A `Session not found` error permits `session/new`; other resume errors fail setup. When the contract selects a model, or falls back to `AgyAdapterOptions.model` (`--model` / `NIA_AGY_DEFAULT_MODEL`) when the contract omits one, the adapter applies `session/set_model` with `{ sessionId, modelId }` after removing the `agy-sandbox/` prefix if present.
+
+## Hosted skill discovery
+
+For a scoped token-file session the CLI requests `nativeSkills=1` on the full session contract unless a saved conversation already uses an inline index. With a `nativeSkills` response, it atomically writes `~/.gemini/nia-<sessionId>/config/skills.json` before launching ACP. `managed` directory names select `/managed-skills` and `local` names select `<cwd>/skills`. Empty lists omit their roots: an empty `include_only` would expose every entry. AGY reads `AGENTS.md` from the working directory. No files are created in the workspace.
+
+`--gemini-dir .gemini/nia-<sessionId> --app-data-dir ../antigravity-cli` isolates the config for this session and retains the original app data, credentials and conversation IDs. The worker refreshes the manifest when it is recreated. A missing `nativeSkills` field on a new conversation selects the original inline contract. A previously negotiated conversation keeps its last local manifest if an older server omits the field on resume; explicitly empty arrays always clear the selection.
+
+## Prompts and event uplink
+
+The adapter joins accepted delivery texts with `\n\n` and sends:
 
 ```json
-{"jsonrpc":"2.0","id":2,"result":{"sessionId":"00000000-0000-4000-8000-000000000001","models":{"availableModels":[],"currentModelId":"<upstream-model-id>"},"modes":{"currentModeId":"default","availableModes":[]}}}
+{"jsonrpc":"2.0","id":"request-2","method":"session/prompt","params":{"sessionId":"00000000-0000-4000-8000-000000000001","prompt":[{"type":"text","text":"Review the project notes."}]}}
 ```
 
-A saved GroupChat mapping uses:
+A message for the current turn can add another `session/prompt`. ACP progress or a successful prompt response can confirm admission. A first-turn tool request can also confirm admission before native output. Admission emits `turn_start` and one `ack` per delivery; `messages_consumed` carries available message IDs. Repeated delivery IDs for the same turn are tracked in memory.
 
-```json
-{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"00000000-0000-4000-8000-000000000001","cwd":"/path/to/workspace","mcpServers":[{"type":"http","name":"nia-teams","url":"http://127.0.0.1:<ephemeral-port>/mcp","headers":[{"name":"Authorization","value":"Bearer <fresh session capability>"}]}],"systemPromptAppend":"<ready.systemPrompt>"}}
-```
+| ACP / adapter activity | Bridge events |
+| --- | --- |
+| `agent_message_chunk` and `agent_thought_chunk` | `text_delta`, `thinking_start`, `thinking_delta` and `thinking_end` |
+| `tool_call` and `tool_call_update` | `tool_call_start`, `activity` and `tool_call_end` |
+| Conversation usage, including subagents | `usage`; subagent events carry `subagentToolCallId` when attributed to an invocation |
+| Active or completed work | `heartbeat`, `turn_end`, `error` when applicable, and `idle` after pending activity settles |
 
-An explicit JSON-RPC error from resume revokes that attempt's capability before `session/new` receives a fresh one. Transport failure, timeout, malformed response, and returned identity mismatch do not trigger fallback. A successful resume may omit `sessionId`; if supplied it must equal the saved ID. Core `ThreadMapStore` persists the ACP ID under `agentThreadId` alongside the Nia session ID, GroupChat ID, cwd, and timestamp. No second durable mapping is maintained in this package.
+The adapter emits root `idle` once the root prompt ends and its final updates drain. It continues to subscribe to and poll subagent conversations with `session/load` and SQLite after root `idle`. Child events retain the child’s originating `turnId` and `subagentToolCallId`. Running children can still request TaskBar approvals and invoke MCP tools; when no root turn is busy, MCP uses a running child’s turn ID. Built-in `node:sqlite` (Node.js 22.13+, falling back to `sqlite3` CLI on older Node.js) reads AGY's local conversation databases in read-only mode for subagent state and per-request usage. Usage reports include `requestId`, `model`, `uncachedInput`, `cachedRead`, `output`, `thought` and `durationMs`. ACP text updates appear as session activity; chat publication is an explicit MCP action when the catalog supplies it.
 
-Optional configuration follows session setup and precedes the prompt:
+## Scoped MCP calls
 
-```json
-{"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":"<sid>","modeId":"plan"}}
-{"jsonrpc":"2.0","id":5,"method":"session/set_model","params":{"sessionId":"<sid>","modelId":"<available-model-id>"}}
-```
+The subprocess gets the tool catalog and current Nia Teams turn from the adapter's local socket. It calls Nia Teams over HTTP with the scoped session ID and the token read from the file. The adapter checks that the turn is still active and waits for `turn_start` to be acknowledged before returning the turn ID. AGY calls eager tools on server `nia`; `nia_search_tools` discovers deferred definitions and `nia_call_tool` invokes the catalog name with arguments.
 
-Modes: `default`, `accept-edits`, `auto`, `plan`. Omitted `fullAuto` adds the spawn flag `--dangerously-skip-permissions` and defaults an unspecified mode to `auto`; an explicit mode wins. `--require-approval` sets `fullAuto: false`. Model names are taken from upstream account availability.
+## Cancellation and shutdown
 
-## 4. Prompt and stream
-
-```json
-{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"<sid>","prompt":[{"type":"text","text":"<resolveThreadPrompt(frame) output>"}]}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}
-{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":1}}}
-```
-
-ACP assistant message chunks remain private and are not accumulated for publication. Thought/tool updates report activity. Only explicit `send_message` publishes, while `end_turn` reports idle with `deliveryId`.
-
-A configured ACP session and its scope are reused across turns until the Nia session rotates, the agent is removed, or the ACP generation closes. Before session setup finishes, waiting messages are joined with `\n\n` in one prompt. While a prompt is active, new messages send another `session/prompt` to the same session immediately. Only the latest request can settle the turn; earlier replies or errors are ignored. The final idle uses the latest processed `deliveryId` and follows queued publications.
-
-## 5. Server permission request
-
-```json
-{
-  "jsonrpc":"2.0", "id":"1", "method":"session/request_permission",
-  "params":{
-    "sessionId":"<sid>",
-    "toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_example","name":"run_command","args":{"CommandLine":"echo HELLO_AGY"},"rawInput":{"CommandLine":"echo HELLO_AGY"},"status":"pending","kind":"execute","title":"echo HELLO_AGY"},
-    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
-  }
-}
-```
-
-In opt-in approval mode, `AgyHost` requests a TaskBar card via `card.upsert` with verifier tool `agy.approval`, server `agent-bridge`. `verifyArguments` binds the `agentThreadId`, turn ID, `agy:<tool-name>`, and ACP permission input `{ sessionId, toolCall, options }`. A verdict, timeout or cancellation closes the card via `card.cancel`.
-
-Approval requires core `verifyCardApproval` to validate RS256 signature via `${issuer}/oauth2/jwks`, issuer, audience `nia-teams-workload`, service principal, human confirmation, lifetime, card ID, context tool, and canonical JSON argument SHA-256 digest. GroupChat membership alone is not Agent approval membership.
-
-```json
-{"jsonrpc":"2.0","id":"1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}
-{"jsonrpc":"2.0","id":"1","result":{"outcome":{"outcome":"selected","optionId":"deny"}}}
-{"jsonrpc":"2.0","id":"1","result":{"outcome":{"outcome":"cancelled"}}}
-```
-
-Use `allow_once` in full-auto or on verified opt-in approval and `reject_once` on denial. For entries without a kind, exact IDs `allow` / `deny` are accepted. Never upgrade a one-shot verdict to `allow_always`. Missing safe options return cancelled. Unknown/inactive sessions cannot be approved, including full-auto. Abort, dismissal, expiry, or invalid signatures deny. A result only applies while its original turn remains active in the same child generation.
-
-## 6. Scoped MCP transport
-
-The host serves Streamable HTTP MCP directly at `http://127.0.0.1:<ephemeral-port>/mcp`. Each ACP session receives a random 256-bit Bearer capability in its MCP descriptor. The relay creates no separate MCP transport session. It keeps the Bearer scope and its in-flight calls in memory for each ACP session, and revokes the scope and cancels its calls when the session is discarded. Missing, unknown, and revoked tokens receive HTTP `403`; the URL and token are not persisted. No MCP subprocess is needed.
-
-On `/mcp`, authenticated `POST` accepts JSON-RPC 2.0 up to 512 KiB. `initialize` advertises tools and echoes a supplied protocol version string (default `2025-03-26`); `ping` returns an empty result. A request ID must be a string or a finite number; request `params`, if present, must be an object. Notifications receive `202` with an empty body. `notifications/cancelled` aborts the in-flight tool call with the matching `params.requestId` in the same Bearer scope. `GET` with `Accept: text/event-stream` subscribes to `notifications/tools/list_changed` for that Bearer scope. `DELETE` acknowledges transport cleanup without revoking the Bearer scope. Other paths return `404`.
-
-`tools/list` returns the turn’s merged connection and session tool definitions with `name`, `description`, and `inputSchema`; `deferLoading` is omitted because Antigravity has no native ToolSearch. `tools/call` accepts only listed tools and routes them to the token's active turn, with no model-selected destination. Without an active turn it returns an MCP tool error (`isError: true`). `send_message` uses `PublicationQueue`; other tools go directly to `tool.call`. The content string is returned once and `isError` is preserved. Nia Teams MCP names (`mcp__nia-teams__`, `nia-teams___`, or server name `nia-teams`) bypass duplicate local permission cards.
-
-## 7. Cancellation and process ownership
-
-```json
-{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"<sid>"}}
-```
-
-Abort sends a notification without awaiting a separate reply. If the in-flight request does not settle within 2 seconds, terminate that child (SIGTERM, then SIGKILL after 500 ms if needed). Other active turns in that child fail rather than being replayed. Later turns initialize a new generation and resume saved sessions where supported. Adapter close reaps owned children and closes the MCP relay. CLI uses core `runBridgeDaemon` for process registration and `AgyHost` startup and shutdown. Removal also deletes the durable session binding.
+On cancellation the adapter sends `session/cancel` notifications for the active root and running subagents, including when the root is idle, and withdraws pending approvals. The worker acknowledges the Nia Teams cancellation delivery. Adapter shutdown closes its watcher, ACP child and MCP socket. A later worker can resume the saved conversation. AGY model authentication is separate from the HTTP bearer token; when credential rotation restarts ACP and interrupts subagents, the adapter resumes the existing conversation and includes its continuation hint with the incoming prompt. A background subagent credential or quota failure reports `errorCode: "auth_invalid"` or `"quota_exhausted"` on the child’s `error` event so Nia Teams can refresh credentials and resume work.

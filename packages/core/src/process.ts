@@ -31,18 +31,44 @@ async function unwrapShim(path: string, platform: NodeJS.Platform): Promise<stri
   } finally { await handle.close(); }
   // Quoted paths may contain spaces; unquoted paths must stop at whitespace.
   // Keep the forms separate so a partial unquoted match cannot win inside quotes.
+  const lookupEnv = (name: string) => {
+    const direct = process.env[name];
+    if (direct) return direct;
+    const upper = name.toUpperCase();
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v && k.toUpperCase() === upper) return v;
+    }
+    return undefined;
+  };
+  const resolveBatchTarget = (match: RegExpMatchArray): string | undefined => {
+    const raw = match.groups?.target;
+    if (!raw) return undefined;
+    const normalized = raw.replace(/\\/g, '/');
+    const envName = match.groups?.env;
+    if (envName) {
+      const base = lookupEnv(envName);
+      return base ? resolve(base, normalized) : undefined;
+    }
+    if (/^[a-zA-Z]:\//.test(normalized)) return resolve(normalized);
+    return resolve(dirname(path), normalized);
+  };
   const patterns = batch ? [
     /(["'])%(?:dp0%|~dp0%?)[\\/]*(?<target>[^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
     /(?:^|\s)%(?:dp0%|~dp0%?)[\\/]*(?<target>[^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
+    /(["'])%(?<env>[A-Za-z_][A-Za-z0-9_]*)%[\\/]*(?<target>[^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
+    /(?:^|\s)%(?<env>[A-Za-z_][A-Za-z0-9_]*)%[\\/]*(?<target>[^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
+    /(["'])(?<target>[a-zA-Z]:[\\/][^"'%\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
+    /(?:^|\s)(?<target>[a-zA-Z]:[\\/][^\s"'%\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
   ] : [
     /(["'])\$basedir[\\/](?<target>[^"'\r\n]+?\.(?:mjs|cjs|js|exe))\1/gi,
     /(?:^|\s)\$basedir[\\/](?<target>[^\s"'\r\n]+?\.(?:mjs|cjs|js|exe))(?=\s|$)/gi,
   ];
   if (batch || /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh)\b/.test(text)) {
     for (const match of patterns.flatMap(pattern => [...text.matchAll(pattern)])) {
-      const target = resolve(dirname(path), match.groups!.target!.replace(/\\/g, '/'));
-      // node.exe is the shim's interpreter, not its CLI entrypoint.
-      if (/(?:^|[/\\])node\.exe$/i.test(target)) continue;
+      const target = batch ? resolveBatchTarget(match) : resolve(dirname(path), match.groups!.target!.replace(/\\/g, '/'));
+      if (!target) continue;
+      // node.exe and cmd.exe are shim interpreters, not CLI entrypoints.
+      if (/(?:^|[/\\])(?:node|cmd)\.exe$/i.test(target)) continue;
       try { if ((await stat(target)).isFile()) return await realpath(target); } catch { /* Try the next literal target. */ }
     }
   }
@@ -135,13 +161,46 @@ export async function maybeRespawnDaemon(args: string[], defaultLogPath: string)
 
 export const chatStoreCliOptions = { 'chat-store-dir': { type: 'string' } } as const;
 
-/** Build a start command from parsed runtime options, never forwarding connection-only values. */
-export function connectDaemonArgs(values: Record<string, string | boolean | undefined>): string[] {
-  const args = ['start', '--daemon'];
-  for (const key of ['config-dir', 'chat-store-dir', 'cwd', 'log-file', 'model', 'sandbox', 'require-approval', 'full-auto', 'bypass-approvals', 'codex-bin', 'claude-bin', 'codebuddy-bin', 'doubao-bin', 'agy-bin', 'droid-bin', 'pi-bin', 'provider', 'thinking', 'effort', 'autonomy', 'platform', 'runtime', 'restart-app', 'mode']) {
-    const value = values[key];
-    if (value === true) args.push(`--${key}`);
-    else if (typeof value === 'string') args.push(`--${key}`, value);
+/** Validate and resolve --chat-store-dir or NIA_CHAT_STORE_DIR, refusing use with --session. */
+export function resolveChatStoreDir(
+  explicit: string | undefined,
+  scoped: boolean,
+  envValue = process.env.NIA_CHAT_STORE_DIR,
+): string | undefined {
+  if (scoped) {
+    if (explicit !== undefined) throw new Error('--chat-store-dir cannot be used with --session');
+    return undefined;
   }
-  return args;
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (!trimmed) throw new Error('--chat-store-dir requires a nonempty path');
+    return resolve(trimmed);
+  }
+  const trimmedEnv = envValue?.trim();
+  return trimmedEnv ? resolve(trimmedEnv) : undefined;
+}
+
+/** Rewrite any relative --chat-store-dir flag to an absolute path before daemon respawn. */
+export function normalizeChatStoreArgs(args: string[], resolvedDir?: string): string[] {
+  if (!resolvedDir) return args;
+  const normalized: string[] = [];
+  let replaced = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      if (!replaced) { normalized.push('--chat-store-dir', resolvedDir); replaced = true; }
+      normalized.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--chat-store-dir' && i + 1 < args.length) {
+      if (!replaced) { normalized.push('--chat-store-dir', resolvedDir); replaced = true; }
+      i++;
+    } else if (arg.startsWith('--chat-store-dir=')) {
+      if (!replaced) { normalized.push(`--chat-store-dir=${resolvedDir}`); replaced = true; }
+    } else {
+      normalized.push(arg);
+    }
+  }
+  if (!replaced) normalized.push('--chat-store-dir', resolvedDir);
+  return normalized;
 }

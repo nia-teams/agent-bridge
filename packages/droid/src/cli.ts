@@ -1,39 +1,183 @@
-import { runConnectCli, connectDaemonArgs } from '@nia-teams/agent-bridge-core';
-import { chatStoreCliOptions, maybeRespawnDaemon } from '@nia-teams/agent-bridge-core';
-import { clientBranding } from './branding.js';
+import { access } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { resolve } from 'node:path';
-import { defaultConfigDir, loadCredentials, runPairingCli, runSessionDaemon } from '@nia-teams/agent-bridge-core';
-import { createDroidRunner, resolveDroidBinary, validateDroidOptions } from './runner.js';
-export async function main(args = process.argv.slice(2)): Promise<void> {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    ...chatStoreCliOptions,
-    'group-link': { type: 'string' }, 'agent-name': { type: 'string' }, 'no-browser': { type: 'boolean' }, 'no-start': { type: 'boolean' },
-    daemon: { type: 'boolean' }, 'log-file': { type: 'string' },
-    'server-url': { type: 'string' }, 'config-dir': { type: 'string' }, name: { type: 'string' }, label: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, autonomy: { type: 'string' }, 'require-approval': { type: 'boolean' }, 'full-auto': { type: 'boolean' }, 'droid-bin': { type: 'string' }, help: { type: 'boolean', short: 'h' },
-  } });
-  if (values['require-approval'] && values['full-auto']) throw new Error('--require-approval cannot be combined with --full-auto');
-  const fullAuto = !values['require-approval'];
-  if (values.help || positionals.length === 0) { console.log('nia-droid connect [--group-link <url-or-token>] [--agent-name <name>] [--server-url <origin>] [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start] [--cwd <dir>] [--require-approval] [--daemon] [--log-file <path>]\nnia-droid pair [--server-url <url>] [--config-dir <dir>] [--name <label>]\nnia-droid status [--config-dir <dir>]\nnia-droid start [--chat-store-dir <dir>] [--daemon] [--log-file <path>] [--config-dir <dir>] [--cwd <dir>] [--model <model>] [--effort <level>] [--autonomy <off|low|medium|high>] [--require-approval] [--droid-bin <path>]\nFull-auto is the default; --full-auto is accepted for compatibility.'); return; }
-  if (positionals.length !== 1) throw new Error('Expected one command');
-  validateDroidOptions({ cwd: values.cwd ?? process.cwd(), effort: values.effort, autonomy: values.autonomy });
-  const configDir = resolve(values['config-dir'] ?? defaultConfigDir('nia-teams-droid', 'NIA_DROID_CONFIG_DIR'));
-  if (positionals[0] === 'connect') {
-    if (!values['no-start']) {
-      await resolveDroidBinary(values['droid-bin']);
-    }
-    await runConnectCli({ configDir, hostPrefix: 'droid', ...clientBranding,
-      groupLink: values['group-link'], agentName: values['agent-name'],
-      serverUrl: values['server-url'], hostLabel: values.name ?? values.label, openBrowser: !values['no-browser'] });
-    if (!values['no-start']) await maybeRespawnDaemon(connectDaemonArgs({ ...values, 'config-dir': configDir }), resolve(configDir, 'daemon.log'));
+import {
+  BridgeSupervisor,
+  Ed25519TokenRefresher,
+  bridgeDaemonPid,
+  chatStoreCliOptions,
+  configDirectory,
+  formatError,
+  isBridgeSessionId,
+  loadCredentials,
+  maybeRespawnDaemon,
+  normalizeChatStoreArgs,
+  normalizeServerUrl,
+  resolveChatStoreDir,
+  runBridgeDaemon,
+  runConnectCli,
+  runPairingCli,
+  stopBridgeDaemon,
+} from '@nia-teams/agent-bridge-core';
+import { createDroidAdapter, resolveDroidBinary, validateDroidOptions } from './adapter.js';
+import { clientBranding } from './branding.js';
+
+const usage = `Usage:
+  nia-droid connect [--server <url>] [--invite <url>] [--agent-name <name>]
+  nia-droid pair [--server <url>]
+  nia-droid start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+                  [--cwd <dir>] [--model <model>] [--effort <level>] [--autonomy <off|low|medium|high>]
+                  [--require-approval] [--droid-bin <path>]
+  nia-droid status
+  nia-droid stop
+
+By default, Factory Droid runs in full-auto mode (autonomy=high when --autonomy is omitted)
+and auto-allows nia MCP tools. Pass --require-approval to route non-nia tool permissions to
+signed Nia Teams TaskBar cards (5-minute timeout). AskUser questions also use signed cards.
+
+Droid executable override: --droid-bin, NIA_DROID_BIN, or DROID_BIN.`;
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const [command, ...args] = argv;
+  if (!command || command === '--help' || command === '-h' || args.includes('--help') || args.includes('-h')) {
+    console.log(usage);
     return;
   }
-  if (positionals[0] === 'pair') { await runPairingCli({ configDir, hostPrefix: 'droid', ...clientBranding, cliCommandName: 'nia-droid', serverUrl: values['server-url'], hostLabel: values.name }); return; }
-  if (positionals[0] === 'status') { const c = await loadCredentials(configDir); console.log(`Agent: ${c.agentName} (@${c.agentSlug})\nServer: ${c.serverUrl}\nConfig: ${configDir}`); return; }
-  if (positionals[0] !== 'start') throw new Error('Unknown command: use pair, status, or start');
-  if (await maybeRespawnDaemon(args, resolve(configDir, 'daemon.log'))) return;
-  await resolveDroidBinary(values['droid-bin']);
+  const configDir = resolve(process.env.NIA_DROID_CONFIG_DIR || join(homedir(), '.nia-droid'));
+  const string = { type: 'string' } as const;
+  const boolean = { type: 'boolean' } as const;
+  const onError = (error: Error) => console.error(formatError(error));
 
-  const cwd = resolve(values.cwd ?? process.cwd());
-  await runSessionDaemon(createDroidRunner({ cwd, model: values.model, effort: values.effort, autonomy: values.autonomy, fullAuto, droidBin: values['droid-bin'] }), { ...clientBranding, chatStoreDir: values['chat-store-dir'], configDir, cwd, runtime: 'Factory Droid', approvalTool: 'droid.approval', fullAuto });
+  switch (command) {
+    case 'connect': {
+      const { values } = parseArgs({ args, options: { server: string, invite: string, 'agent-name': string } });
+      await runConnectCli({
+        configDir,
+        serverUrl: values.server,
+        groupLink: values.invite,
+        agentName: values['agent-name'],
+        hostPrefix: 'droid',
+        ...clientBranding,
+      });
+      return;
+    }
+    case 'pair': {
+      const { values } = parseArgs({ args, options: { server: string } });
+      await runPairingCli({
+        configDir,
+        serverUrl: values.server,
+        hostPrefix: 'droid',
+        cliCommandName: 'nia-droid',
+        ...clientBranding,
+      });
+      return;
+    }
+    case 'status': {
+      parseArgs({ args });
+      const pid = await bridgeDaemonPid(configDir);
+      console.log(pid ? `Running (PID ${pid})` : 'Stopped');
+      return;
+    }
+    case 'stop': {
+      parseArgs({ args });
+      const pid = await stopBridgeDaemon(configDir);
+      console.log(pid ? `Stopped (PID ${pid})` : 'Stopped');
+      return;
+    }
+    case 'start': {
+      const { values } = parseArgs({
+        args,
+        options: {
+          server: string,
+          session: string,
+          'token-file': string,
+          foreground: boolean,
+          cwd: string,
+          model: string,
+          effort: string,
+          autonomy: string,
+          'require-approval': boolean,
+          'droid-bin': string,
+          ...chatStoreCliOptions,
+        },
+      });
+      const scoped = values.session !== undefined;
+      if (scoped && !isBridgeSessionId(values.session)) {
+        throw new Error('--session must be a 24-character hex session ID');
+      }
+      if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) {
+        throw new Error('--token-file requires a nonempty path and --session');
+      }
+      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      if (values['droid-bin'] === '') throw new Error('--droid-bin requires a nonempty value');
+      if (values.cwd === '') throw new Error('--cwd requires a nonempty path');
+      const fullAuto = !values['require-approval'];
+      const cwd = resolve(values.cwd ?? process.cwd());
+      validateDroidOptions({ cwd, model: values.model, effort: values.effort, autonomy: values.autonomy, fullAuto });
+      const droidBin = await resolveDroidBinary(values['droid-bin']);
+
+      let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
+      if (scoped && !scopedTokenFile) {
+        const injected = '/var/run/nia/mcp/token';
+        try {
+          await access(injected);
+          scopedTokenFile = injected;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+      const credentials = scopedTokenFile ? undefined : await loadCredentials(configDir);
+      const baseUrl = normalizeServerUrl(values.server ?? credentials?.serverUrl ?? process.env.NIA_TEAMS_URL ?? 'https://nia-teams.com');
+      if (credentials && baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
+        throw new Error('--server must match the saved pairing; pair with the new server first');
+      }
+      const dir = await configDirectory(configDir, true);
+      const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
+      if (await bridgeDaemonPid(dir)) throw new Error('Nia Factory Droid bridge is already running');
+      const daemonArgs = normalizeChatStoreArgs(args, chatStoreDir);
+      if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
+
+      await runBridgeDaemon(dir, async signal => {
+        const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
+        const supervisor = new BridgeSupervisor({
+          baseUrl,
+          tokenFile,
+          sessionId: values.session?.toLowerCase(),
+          chatStoreDir,
+          cwd,
+          onError,
+          refreshToken: refresher ? () => refresher.refresh() : undefined,
+          createAdapter: options => createDroidAdapter(options, {
+            stateDir: dir,
+            cwd,
+            droidBin,
+            model: values.model,
+            effort: values.effort,
+            autonomy: values.autonomy,
+            fullAuto,
+            credentials,
+            onError,
+          }),
+        });
+        const stop = () => {
+          void supervisor.close().catch(onError);
+          void refresher?.close().catch(onError);
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+          if (!signal.aborted) await refresher?.start();
+          if (!signal.aborted) await supervisor.start();
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        } finally {
+          signal.removeEventListener('abort', stop);
+          await Promise.all([supervisor.close(), refresher?.close()]);
+        }
+      });
+      return;
+    }
+    default:
+      throw new Error('Unknown command; run nia-droid --help');
+  }
 }

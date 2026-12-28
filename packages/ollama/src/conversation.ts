@@ -100,6 +100,8 @@ export class Conversation {
     } finally { this.busy = false; }
   }
 
+  get currentModel(): string { return this.model; }
+
   private clear(): void { this.turns.length = 0; this.size = 0; }
 }
 

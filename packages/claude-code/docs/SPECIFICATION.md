@@ -1,46 +1,23 @@
-# Claude Code SDK daemon runtime contract
+# Claude Code HTTP/SSE adapter specification
 
-The adapter supplies a Claude Code runner to core `SessionHost`. Pairing, credentials, signing, WebSocket delivery, state, confirmation verification, and publication retries follow [core Agent Bridge v3](../../core/docs/SPECIFICATION.md).
+`@nia-teams/claude-code-plugin` uses `@nia-teams/agent-bridge-core` 0.4.0-next.3 for Ed25519 pairing, scoped bearer authentication, SSE delivery, HTTP event sequencing and acknowledgements, signed TaskBar cards, and stdio MCP. The adapter uses `@anthropic-ai/claude-agent-sdk` 0.3.319 (bundled Claude Code 2.1.319). Executable overrides must support this SDK's stream-JSON input receipts and `session_state_changed` events.
 
-## SDK and executable contract
+## Sessions and turns
 
-Inspected npm `@anthropic-ai/claude-agent-sdk@0.3.319`; package metadata is retained in `upstream/`. SDK archive SHA256:
+The bridge opens one streaming SDK query per Bridge session. The query stays resident across idle turns until it exits, is explicitly cancelled, or the adapter closes. Dispatches for the same active turn use SDK priority `next`; different turn IDs run in order. Input receipts keep an idle event already in flight from settling an outstanding steer. The native idle event ends the root turn after the SDK finishes background work and any task-notification follow-ups. Until then, native MCP calls can use the original Bridge turn, including to send the follow-up to chat. The bridge does not send its own wake-up prompts.
 
-```text
-6bfb9ccb6a5d15686f5c7dd12d7a7da6d7b486ca6e1331ac8a7ab98a2d302001
-```
+The bridge ignores duplicate delivery IDs within its recent turn history. It stores the native session ID in `$stateDir/sessions/<bridge-session-id>.json`, while Claude Code owns its conversation storage. If a resumed query fails before any transcript or permission request, the adapter retries once without a saved ID. Cancellation closes the query and aborts outstanding permissions; closing the adapter also shuts down its MCP endpoint.
 
-`createClaudeRunner({ cwd, model?, fullAuto?, claudeBin? })` calls `query({ prompt, options })` with an open `AsyncIterable<SDKUserMessage>`. The SDK feeds that iterable through `Query.streamInput()` and closes CLI stdin when the iterable ends; `result` completes a Claude turn, not the multi-turn query. Claude Code CLI 2.1.319 was verified to echo `user_message_uuids` / `user_message_uuid` in stream-json results. Executable discovery searches `claude` on PATH and common installation paths; `claudeBin` or `CLAUDE_BIN` selects an explicit path. A locally authenticated Claude Code CLI is required; Nia Teams pairing does not provide model authentication.
+## Tools and permissions
 
-- `pathToClaudeCodeExecutable` selects the CLI; `cwd`, `model`, `resume`, and `abortController` configure each query.
-- The SDK launches stream-json input/output with `--verbose`, `--permission-prompt-tool=stdio`, and `--resume=<sessionId>` for resumed queries. Initialize negotiates SDK tool servers and manifests.
-- The SDK recognizes `.js` / `.mjs` entries. For Windows `.cmd` / `.bat` wrappers and `.cjs` entries, the adapter supplies `spawnClaudeCodeProcess`, using core `executableCommand` and Node `spawn` with piped stdio. Prompts stay on SDK stdin, not shell command lines.
-- `settingSources: ['user', 'project', 'local']` retains local settings. `systemPrompt: { type: 'preset', preset: 'claude_code', append: context.systemPrompt }` preserves the Claude Code preset and adds server collaboration instructions.
-- `strictMcpConfig: true` loads only the supplied scoped `nia` tool server. A low-level MCP `Server` serves every `ready.tools` entry with its raw JSON Schema. The SDK connects its `instance` through `.connect(transport)`. Tools without `deferLoading: true` carry `_meta: { "anthropic/alwaysLoad": true }`; deferred entries omit that metadata and use Claude Code native ToolSearch, including its model-dependent full-loading behavior. No custom search or meta-tool is registered. Calls delegate to `context.callTool` and the unified `tool.call` RPC; MCP text uses `result.content` verbatim and preserves `isError`.
-- Omitted `fullAuto` selects `bypassPermissions` and `allowDangerouslySkipPermissions: true`. `--require-approval` sets `fullAuto: false`, selecting `default` and `allowDangerouslySkipPermissions: false`. Existing allow rules and hooks may resolve requests before the SDK callback.
+The SDK receives `contract.systemPrompt` verbatim, loads its normal local settings, and mounts the `nia` stdio MCP server. The child gets a socket path and bearer-file path. The stdio MCP protocol uses the acknowledged Bridge turn ID for tool calls.
 
-## Sessions, publications, and cancellation
+The adapter allows `nia` MCP tools directly. Other native permission prompts open a signed TaskBar card bound to the turn, tool and invocation arguments. A valid approval grants only that invocation. Card descriptions over 20,000 characters are truncated for display; the signature binds the full arguments. Denial, invalid signature, timeout or cancellation ends the request and withdraws the card. The default timeout is five minutes. `--dangerously-skip-permissions` is the sole CLI permission override and enables native bypass.
 
-`SessionHost` owns queues, live-input admission, and a lifetime signal per GroupChat/Nia session. Claude binds one query and one `nia` MCP server to that lifetime. The query remains open while idle; MCP calls and permission callbacks require the current active turn. Chats have separate model contexts but share the workspace and local tools.
+## Transcript and usage
 
-The host batches waiting deliveries into a starting input. Live deliveries enter the same iterable with `priority: 'next'`, which lets Claude fold the input in at a tool boundary or process it in an immediately following SDK turn. Each input has a UUID. The host waits for results identifying every admitted UUID (including coalesced inputs) before publishing idle with the most recent accepted delivery ID; `queued_turn_count: 0` alone can race a just-sent prompt. `AskUserQuestion` replies are consumed by the permission handler rather than sent as steering input.
+Partial thinking and text are streamed live. Completed assistant envelopes fill in unstreamed content without repeating deltas. Native tool-use and tool-result frames bracket tool activity. Errors surface with their original text.
 
-`threads.json` stores the Claude `session_id` and its GroupChat/Nia session binding. A replacement query resumes that session for the same workspace. An explicit missing-conversation startup rejection or the CLI’s `invalid_request` assistant diagnostic followed by a failed `Prompt is too long` result permits one fresh attempt before any tools or steering. Other failures report error activity without replaying the turn. Credentials live separately in `credentials.json`.
+Native `Agent` and `Task` calls appear as subagent cards. Child frames use the native `parent_tool_use_id`; frames that precede the parent tool envelope are held only for that turn and forwarded when the parent tool appears. A final tool result or task notification ends the child. Linked child approvals are scoped to that child; unlinked requests follow ordinary turn approval handling.
 
-SDK system, assistant, and result events update session state and activity. Success has `type: "result"`, `subtype: "success"`, and `result: string`; errors carry `is_error` and `errors`. Subagent assistant messages and result text are not published as GroupChat replies. Every reply uses explicit `send_message({ content })`; `chat_history({ limit?, offset? })` reads the active chat. The host supplies destination and session context.
-
-User cancellation aborts the current query and permissions but retains the resume mapping. Session rotation and `removed_from_group` revoke the old scope, discard queued input, and forget its binding. Shutdown revokes both active and idle scopes. Teardown calls `Query.close()` to end the process, releases the local prompt iterator, and awaits SDK and MCP cleanup. `interrupt()` affects a turn and may leave queued work, so it is not used for revocation. Core owns publication retries, atomic state persistence, connection recovery, and macOS sleep prevention. Server prompts own reminders for turns without a publication.
-
-## Questions and signed TaskBar permissions
-
-`canUseTool(name, input, detail)` returns `{ behavior: 'allow', updatedInput }` or `{ behavior: 'deny', message }`. All `mcp__nia__` collaboration tools bypass local approval because Nia Teams owns their ACLs and human-confirmation cards; human questions and opt-in tool requests call the active `SessionHost` permission handler.
-
-`AskUserQuestion` posts questions to GroupChat and waits for the invoking human. A single question accepts text; multiple questions accept a JSON object keyed by question text. Answers return in `updatedInput.answers`. Timeout or cancellation denies the request.
-
-In opt-in approval mode, tool requests open signed TaskBar cards using tool `claude_code.permission` and server `agent-bridge`. Core verifies RS256 using `${issuer}/oauth2/jwks`, issuer, audience `nia-teams-workload`, lifetime, service identity, and `human_confirmed: true`. It matches `context_server`, `context_tool`, canonical-JSON argument SHA-256 digest, and `confirmation_card_id` to the locally pending card and turn. Missing/invalid tokens, dismissal, expiry, and cancellation deny the request. Chat text is not approval. Nia Teams checks the clicker's active Agent membership (`owner`, `admin`, or `member`) before signing.
-
-## GroupChat sender identity and mentions
-
-Incoming prompts include chat title, URL, members, sender IDs, messages, reply references, and attachment transcripts. Raw `thread.message` frames use `messages[].authorId`; formatted prompts list `Alice (<userId>)` and member IDs. Generic headers may use `[chat:<chatId>] Alice (<userId>): ...`; structured message payloads may expose `senderId`.
-
-Publish `<mention userId="<userId>" />` using a received sender/member ID for a native Nia Teams notification. Plain `@Name` is text, not a native mention.
+Usage is reported once per API message ID with a stable request ID scoped to the Bridge session. Counts distinguish cache reads, uncached input (including cache writes), output, and thinking when supplied by the SDK.

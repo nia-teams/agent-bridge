@@ -41,7 +41,7 @@ function windowsComponent(part: string): boolean {
   return !/[<>:"|?*\x00-\x1f]|[. ]$/u.test(part)
     && !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/iu.test(part.split('.')[0]!.trimEnd());
 }
-function windowsAbsolute(path: string): string | undefined {
+export function windowsAbsolute(path: string): string | undefined {
   // Keep '..' components for workspaceTarget to walk in order; normalizing them
   // lexically here could skip a link before that component.
   const plain = path.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/iu, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/iu, '');
@@ -156,8 +156,17 @@ async function openWorkspaceFile(root: string, target: string, candidate: BigInt
   }
 }
 
-async function upload(file: FileHandle, url: URL, size: number, mtimeMs: number, signal: AbortSignal, closeEarly: () => void): Promise<void> {
-  let offset = 0;
+async function upload(
+  file: FileHandle,
+  url: URL,
+  size: number,
+  mtimeMs: number,
+  signal: AbortSignal,
+  closeEarly: () => void,
+  fetchImpl?: typeof fetch,
+  startOffset = 0,
+): Promise<void> {
+  let bytesSent = 0;
   let stopped = false;
   let stop: ((reason: unknown) => void) | undefined;
   const body = size === 0 ? Buffer.alloc(0) : new ReadableStream<Uint8Array>({
@@ -170,14 +179,14 @@ async function upload(file: FileHandle, url: URL, size: number, mtimeMs: number,
     },
     async pull(controller) {
       signal.throwIfAborted();
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size - offset));
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, offset);
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size - bytesSent));
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, startOffset + bytesSent);
       if (stopped) return;
       signal.throwIfAborted();
       if (!bytesRead) throw new Error('File changed size');
-      offset += bytesRead;
+      bytesSent += bytesRead;
       controller.enqueue(chunk.subarray(0, bytesRead));
-      if (offset === size) { stopped = true; controller.close(); }
+      if (bytesSent === size) { stopped = true; controller.close(); }
     },
     cancel() { stopped = true; closeEarly(); },
   }, { highWaterMark: 0 });
@@ -190,9 +199,9 @@ async function upload(file: FileHandle, url: URL, size: number, mtimeMs: number,
   signal.addEventListener('abort', abort, { once: true });
   try {
     signal.throwIfAborted();
-    const response = await fetch(url, init);
+    const response = await (fetchImpl ?? fetch)(url, init);
     await response.body?.cancel().catch(() => {});
-    if (!response.ok || offset !== size) throw new WorkspaceError('unavailable');
+    if (!response.ok || bytesSent !== size) throw new WorkspaceError('unavailable');
   } finally {
     signal.removeEventListener('abort', abort);
     stop?.(new WorkspaceError('unavailable'));
@@ -243,14 +252,38 @@ export function originLimiter() {
   };
 }
 
-export async function streamOriginFile(file: FileHandle, url: URL, maxBytes: number, signal: AbortSignal, closeEarly: () => void): Promise<void> {
-  const info = await file.stat();
-  if (!info.isFile()) throw new WorkspaceError('forbidden');
-  if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > maxBytes) throw new WorkspaceError('limit_exceeded');
-  await upload(file, url, info.size, info.mtimeMs, signal, closeEarly);
+export interface OriginReadRange {
+  offset: number;
+  length: number;
 }
 
-export function workspaceHandler(cwd: string, serverUrl: string, exclude?: (target: string) => Promise<boolean>): WorkspaceHandler {
+export async function streamOriginFile(
+  file: FileHandle,
+  url: URL,
+  maxBytes: number,
+  signal: AbortSignal,
+  closeEarly: () => void,
+  fetchImpl?: typeof fetch,
+  range?: OriginReadRange,
+): Promise<void> {
+  const info = await file.stat();
+  if (!info.isFile()) throw new WorkspaceError('forbidden');
+  if (!Number.isSafeInteger(info.size) || info.size < 0) throw new WorkspaceError('limit_exceeded');
+  if (!range) {
+    if (info.size > maxBytes) throw new WorkspaceError('limit_exceeded');
+    await upload(file, url, info.size, info.mtimeMs, signal, closeEarly, fetchImpl);
+    return;
+  }
+  const { offset, length } = range;
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > maxBytes) {
+    throw new WorkspaceError('limit_exceeded');
+  }
+  const available = Math.max(0, info.size - offset);
+  const sliceLength = Math.min(length, available);
+  await upload(file, url, sliceLength, info.mtimeMs, signal, closeEarly, fetchImpl, offset);
+}
+
+export function workspaceHandler(cwd: string, serverUrl: string, exclude?: (target: string) => Promise<boolean>, fetchImpl?: typeof fetch): WorkspaceHandler {
   const stat = originLimiter(), read = originLimiter();
   // Pin the canonical root at registration; replacing cwd with a symlink cannot move the boundary.
   const rootPath = workspaceRoot(cwd).catch(() => undefined);
@@ -301,7 +334,13 @@ export function workspaceHandler(cwd: string, serverUrl: string, exclude?: (targ
             signal.throwIfAborted();
             return { ...base, type: 'workspace.stat.result', ok: true, isFile, size: isFile ? info.size : 0, modifiedAt: Math.trunc(info.mtimeMs) };
           }
-          await streamOriginFile(file, url!, request.maxBytes, signal, closeEarly);
+          const hasRange = request.offset !== undefined || request.length !== undefined;
+          let range: OriginReadRange | undefined;
+          if (hasRange) {
+            if (request.offset === undefined || request.length === undefined) throw new WorkspaceError('unavailable');
+            range = { offset: request.offset, length: request.length };
+          }
+          await streamOriginFile(file, url!, request.maxBytes, signal, closeEarly, fetchImpl, range);
         } finally {
           signal.removeEventListener('abort', closeEarly);
           await close();

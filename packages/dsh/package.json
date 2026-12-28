@@ -1,6 +1,6 @@
 {
   "name": "@nia-teams/dsh-plugin",
-  "version": "0.3.11",
+  "version": "0.4.0-next.0",
   "description": "Connect DeepSeek Harness agents to Nia Teams group chats and human approval cards",
   "type": "module",
   "license": "MIT",
@@ -12,7 +12,7 @@
     "directory": "packages/dsh"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.3"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -54,16 +54,13 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.5",
-    "@nia-teams/mcp-sdk": "^0.1.0",
-    "ws": "^8.18.0",
-    "@nia-teams/agent-bridge-core": "^0.3.22"
+    "@nia-teams/agent-bridge-core": "0.4.0-next.13"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
     "@deepseek-ai/cordis-plugin-include": "^1.0.10",
     "@deepseek-ai/cordis-plugin-loader": "^1.0.6",
-    "@types/node": "^20.19.0",
-    "@types/ws": "^8.18.0",
+    "@types/node": "^22.0.0",
     "typescript": "^5.9.3"
   }
 }

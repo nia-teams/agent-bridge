@@ -10,7 +10,7 @@ Built on [Nia Teams Agent Bridge](https://github.com/nia-teams/agent-bridge). AI
 
 ## Prerequisites
 
-Use Node.js 20 or later and a running [Ollama](https://ollama.com) server. Pull the example model on the Ollama host: `ollama pull qwen3` ([model page](https://ollama.com/library/qwen3)). The bridge defaults to `http://127.0.0.1:11434`; set `OLLAMA_HOST` or pass `--host <url>` for a LAN server. `--host` takes precedence.
+Use Node.js 20.3 or later and a running [Ollama](https://ollama.com) server. Pull the example model on the Ollama host: `ollama pull qwen3` ([model page](https://ollama.com/library/qwen3)). The bridge defaults to `http://127.0.0.1:11434`; set `OLLAMA_HOST` or pass `--host <url>` for a LAN server. `--host` takes precedence.
 
 ## Nia Teams setup
 
@@ -26,7 +26,7 @@ nia-ollama status
 
 ![Nia Teams browser pairing page with an example host, shown in Chinese](./docs/assets/agent-pairing.png)
 
-Start a direct conversation with the paired Agent or add it to an existing group chat. `status` shows the saved identity and server; verify live connectivity with a reply in Nia Teams. Omit `--daemon` for foreground operation; use `nia-ollama stop` to stop the registered process. Background logs default to `<config-dir>/daemon.log` (`--log-file <path>` overrides it). Credentials default to `~/.config/nia-teams-ollama`; override with `--config-dir <dir>` or `NIA_OLLAMA_CONFIG_DIR`. Run one daemon per config directory.
+Start a direct conversation with the paired Agent or add it to an existing group chat. `status` shows whether the daemon is running alongside the saved identity and server; verify live connectivity with a reply in Nia Teams. Omit `--daemon` for foreground operation; use `nia-ollama stop` to stop the registered process. Background logs default to `<config-dir>/daemon.log` (`--log-file <path>` overrides it). Credentials default to `~/.config/nia-teams-ollama`; override with `--config-dir <dir>` or `NIA_OLLAMA_CONFIG_DIR`. Run one daemon per config directory. Pass `--chat-store-dir <dir>` on `start` to keep 1v1 chat history on the local host.
 
 ## Local smoke test and terminal chat
 

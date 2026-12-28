@@ -10,6 +10,7 @@ export function normalizeServerUrl(value: string): string {
 }
 /** Validate a server-issued transfer URL. Callers must disable redirects. */
 export function assertAllowedTransferUrl(input: string, serverUrl: string, { sameOrigin = false } = {}): URL {
+  if (!input.trim()) throw new Error('Invalid file transfer URL');
   const origin = new URL(serverUrl).origin;
   let url: URL;
   try { url = new URL(input, origin); } catch { throw new Error('Invalid file transfer URL'); }

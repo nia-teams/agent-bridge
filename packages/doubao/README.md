@@ -27,7 +27,7 @@ Desktop mode reads signed-in cookies through local CDP and runs tasks through an
 | Concern | Local host | This package | Nia Teams |
 | --- | --- | --- | --- |
 | Agent runtime | Models, tools, workspace, Doubao sign-in | Chat-to-runtime sessions, queries, cancellation | External Agent identity and scope |
-| Connection and auth | Local Node process and Doubao desktop client or Doubao CLI | Ed25519 credentials, WebSocket, reconnection | Browser pairing, challenge/lease, delivery |
+| Connection and auth | Local Node process and Doubao desktop client or Doubao CLI | Ed25519 credentials, HTTP/SSE bridge, reconnection | Browser pairing, bearer token exchange, delivery |
 | Conversation | Inference turns and local tasks | Prompt formatting, session resume, publication | Timeline, members, activity |
 | Approval and safety | Doubao tool permissions and execution scope | Preserve Doubao permission modes and auth source | Chat identity and message access checks |
 
@@ -112,9 +112,9 @@ cat /tmp/nia-doubao.log
 pgrep -af '[n]ia-doubao.*start'
 ```
 
-Startup opens an authenticated connection to `wss://nia-teams.com/ws/agent-bridge`. Network interruptions reconnect with exponential backoff. Run one bridge per paired config directory. On macOS, `caffeinate` prevents system sleep while a task runs and is released when the task finishes.
+Startup exchanges the Ed25519 pairing credentials for a rotating Bearer token and opens an HTTP/SSE downlink to `/api/bridge/stream`. Network interruptions reconnect with exponential backoff. Run one bridge per paired config directory.
 
-GroupChats have separate model contexts but share the files, repository, and local tools under `--cwd`. Credentials and session records are stored separately in `credentials.json` and `threads.json`.
+GroupChats have separate model contexts but share the files, repository, and local tools under `--cwd`. Credentials and per-session mappings are stored separately in `credentials.json` and `sessions/<sessionId>.json`.
 
 #### Local runtime, session resume, and cancellation
 
@@ -122,7 +122,7 @@ Desktop mode defaults to `--runtime local` and passes absolute `--cwd` as the lo
 
 Full-auto is the default: the official CLI uses `always_allow`, and the local HTTP runtime uses `FullAccess` for local shell and file operations. With `--require-approval`, unattended tasks deny operations that need interactive consent. Doubao does not issue TaskBar tool approval cards; neither mode provides OS isolation.
 
-`threads.json` stores backend-prefixed IDs: `work:<conversationId>`, `doubao:<conversationId>`, `cli:<sessionId>`, and `headless:<conversationId>`. Only matching backend IDs resume. Switching backend starts a new conversation while retaining Nia pairing. Desktop cookies refresh before each turn; stopping a run uses the same cookie snapshot captured for that turn.
+`sessions/<sessionId>.json` stores backend-prefixed IDs: `work:<conversationId>`, `doubao:<conversationId>`, `cli:<sessionId>`, and `headless:<conversationId>`. Only matching backend IDs resume. Switching backend starts a new conversation while retaining Nia pairing. Desktop cookies refresh before each turn; stopping a run uses the same cookie snapshot captured for that turn.
 
 An HTTP task runs in one local worker that waits for completion. Accepted conversation/run IDs are recorded as soon as available. GroupChat cancellation stops the accepted remote run before ending the worker. Publication requires matching conversation/run IDs, completed status, and nonempty reply text. Official CLI cancellation targets its local process group; its sessions are separate from HTTP tasks.
 
@@ -142,31 +142,40 @@ Watch the activity strip above the composer: red **Disconnected** changes to **I
 
 Type `@` in the composer and select the external Agent. Its activity becomes executing while the task runs, and replies appear in GroupChat when the turn finishes. Incoming prompts include title, URL, members, sender, messages, and attachment transcripts. Notify a person with their ID: `<mention userId="24-hex-id" />`, rather than plain `@Name`.
 
-- **Temporary offline**: Press `Ctrl+C` in the foreground terminal or send SIGTERM to the recorded background PID. Presence becomes **Disconnected**. Restart loads existing credentials and session mappings.
-- **Move or unpair a host**: An Agent `owner` / `admin` pairs the new host and selects **Rebind existing external Agent**. To unpair only, use **Apps → Agent Settings → Unpair host** in a shared chat’s upper-right header. Rebind/unpair increments `keyGeneration` to invalidate old host credentials and disconnects the old host with `4401`. A competing connection taking over the same identity closes the old connection with `4409`, stopping reconnects.
+- **Temporary offline**: Press `Ctrl+C` in the foreground terminal or run `nia-doubao stop` for a background daemon. Presence becomes **Disconnected**. Restart loads existing credentials and session mappings.
+- **Move or unpair a host**: An Agent `owner` / `admin` pairs the new host and selects **Rebind existing external Agent**. To unpair only, use **Apps → Agent Settings → Unpair host** in a shared chat’s upper-right header. Rebind/unpair increments `keyGeneration` to invalidate old host credentials and rejects old token exchanges. A competing connection taking over the same identity receives a `supersede` SSE event and stops reconnecting.
 - **Deactivate and archive**: When no other contacts remain and you are the sole `owner`, use **Agent Settings → Deactivate “Agent name” → Confirm**. Archiving revokes the Agent’s online connections.
 
 ### Troubleshooting
 
 - **Pairing request expired**: Links last 10 minutes. Run `nia-doubao pair` again on the host and open the new URL.
 - **status fails**: Check OS user, config directory, file permissions, and completed pairing. A locally operated re-pair may be needed after rebind/unpair; diagnose network and origin failures before replacing credentials.
-- **Chat stays red Disconnected**: Inspect the daemon, `/tmp/nia-doubao.log`, saved Server, and chat Agent identity. Check for another process using the credentials. Close code `4409` means another connection took over.
+- **Chat stays red Disconnected**: Inspect the daemon with `nia-doubao status`, check `<config-dir>/bridge.log`, saved Server, and chat Agent identity. Check for another process using the credentials (a `supersede` event means another connection took over).
 - **Doubao login or startup fails**: Run the Doubao desktop client or Doubao CLI under the same OS user, sign in, and verify Node version and binary selection. Doubao sign-in and Nia pairing are separate.
 - **Execution without a reply**: Check the daemon log for runtime or publication errors, and verify the turn was not canceled or interrupted by session rotation.
 
 ## 3. CLI, Environment & Package Exports
 
 ```text
-nia-doubao pair [--server-url <origin>] [--config-dir <dir>] [--name <label>]
+nia-doubao connect [--server <url>] [--invite <url>] [--agent-name <name>]
+                   [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start]
+                   [--cwd <dir>] [--model <model>] [--platform auto|work|doubao|cli|headless]
+                   [--runtime local|cloud] [--require-approval] [--restart-app]
+                   [--doubao-bin <official-binary>] [--chat-store-dir <dir>]
+                   [--daemon] [--log-file <path>]
+nia-doubao pair [--server <origin>] [--config-dir <dir>] [--name <label>]
 nia-doubao status [--config-dir <dir>]
-nia-doubao start [--cwd <dir>] [--config-dir <dir>] [--model <model>]
-                [--platform auto|work|doubao|cli|headless]
-                [--runtime local|cloud] [--require-approval] [--restart-app]
-                [--doubao-bin <official-binary>]
+nia-doubao stop [--config-dir <dir>]
+nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>]
+                 [--config-dir <dir>] [--model <model>]
+                 [--platform auto|work|doubao|cli|headless]
+                 [--runtime local|cloud] [--require-approval] [--restart-app]
+                 [--doubao-bin <official-binary>] [--server <url>]
+                 [--session <id>] [--token-file <path>] [--log-file <path>]
 nia-doubao --help
 ```
 
-- `--server-url`: Pairing origin; precedence is flag, `NIA_TEAMS_URL`, then `https://nia-teams.com`. Later commands use the saved origin.
+- `--server` (alias `--server-url`): Pairing origin; precedence is flag, `NIA_TEAMS_URL`, then `https://nia-teams.com`. Later commands use the saved origin.
 - `--config-dir`: Explicit path overrides `NIA_DOUBAO_CONFIG_DIR` and defaults to `~/.config/nia-teams-doubao`. Use the same directory for pair, status, and start.
 - `--name`: Pairing host label shown in browser and handshake; omission generates a host-prefixed machine label. The Agent display name can be changed in the browser.
 - `--cwd`: Project working directory; defaults to the current directory and resolves to an absolute path. It does not move credentials.
@@ -186,16 +195,17 @@ For compatibility, `--full-auto` matches the default and cannot be combined with
 
 | Entrypoint | Purpose |
 | --- | --- |
-| `nia-doubao` | Pairing, identity inspection, and daemon |
-| `createDoubaoRunner` | Create a runner; ready() checks authentication and runtime |
+| `nia-doubao` | Pairing, identity inspection, and daemon (`start`/`status`/`stop`) |
+| `createDoubaoRuntime` | Create a Doubao runtime; `ready()` checks authentication and environment |
+| `createDoubaoAdapter` | Create a v2 `SessionAdapter` for `BridgeSupervisor` |
 | `resolveDoubaoPlatform / resolveDoubaoBinary` | Select the backend and HTTP driver |
 | `resolveNativeDoubaoBinary` | Locate the official CLI |
-| `resumeForBackend / SessionHost` | Resume backend-specific GroupChat sessions and manage turns |
+| `resumeForBackend / sessionState` | Resume backend-specific sessions and persist per-session state |
 | `dist/**/*.d.ts` | Exported functions, options, and runtime interfaces |
 
-The root module provides named exports; public export-map paths are `.` and `./package.json`. Read declarations for exact signatures and [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) for runtime and Doubao contracts.
+The root module provides named exports; public export-map path is `.`. Read declarations for exact signatures and [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) for runtime and Doubao contracts.
 
-For embedding, create `createDoubaoRunner(options)`, await `runner.ready()` for Doubao authentication, then pass it to core `runSessionDaemon`. `resumeForBackend` accepts only the selected backend prefix; Nia `sessionId` is not an Doubao conversation ID.
+For embedding, create `createDoubaoRuntime(options)`, await `runtime.ready()` for Doubao authentication, then wire `createDoubaoAdapter(adapterOptions, { stateDir, runtime })` into `BridgeSupervisor` from `@nia-teams/agent-bridge-core`. `resumeForBackend` accepts only the selected backend prefix; Nia `sessionId` is not a Doubao conversation ID.
 
 ## 4. Approvals, GroupChat Tools & Security Boundaries
 
@@ -210,8 +220,8 @@ Incoming prompts list `Members: Alice (<userId>), ...`; each message includes se
 - Chat members may invoke an Agent; rebinding/unpairing requires its `owner` / `admin`, and archiving follows the sole-owner rule.
 - Human membership is distinct from workload `sub`, `org:*`, and `role:*` claims. Text saying “approved” creates neither a signed confirmation nor local execution permission.
 - Ed25519 private keys stay in the config directory. Loading validates permissions, symlinks, and keypair consistency; keep credential files out of project repositories and logs.
-- Publications retain idempotency keys in a process-local FIFO during transient outages, with 256 entries / 16 MiB admission and a 512 KiB frame limit. Process exit does not persist unsent queue entries.
-- Connections use 20-second heartbeat, 60-second inbound idle timeout, and jittered backoff reconnects; `4409` terminates a superseded connection. Model session isolation is not filesystem or OS isolation.
+- Replies are published via HTTP `POST /api/bridge/tool-call` (`send_message`) after `turn_start` is acknowledged; turn lifecycle events (`turn_start`, `ack`, `messages_consumed`, `heartbeat`, `turn_end`, `idle`, `error`) travel over `POST /api/bridge/events` with protocolVersion 2.
+- SSE downlink (`/api/bridge/stream`) uses a 45-second idle watchdog and exponential backoff reconnects; `supersede` terminates a superseded connection. Model session isolation is not filesystem or OS isolation.
 
 ## 5. Development, Trademark & License
 

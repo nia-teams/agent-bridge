@@ -37,14 +37,14 @@ export function transferSignal(timeout: number, signal?: AbortSignal): AbortSign
   const deadline = AbortSignal.timeout(timeout);
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
-export async function downloadFile(url: URL, path: string, signal?: AbortSignal, expectedSize?: number): Promise<number> {
+export async function downloadFile(url: URL, path: string, signal?: AbortSignal, expectedSize?: number, fetchImpl?: typeof fetch): Promise<number> {
   const maxBytes = expectedSize === undefined ? MAX_ATTACHMENT_BYTES : MAX_FETCH_BYTES;
   const active = transferSignal(expectedSize === undefined ? ATTACHMENT_TIMEOUT_MS : HTTP_TIMEOUT_MS, signal);
   if (expectedSize !== undefined && expectedSize > maxBytes) throw new Error('Download exceeds size limit');
   const current = await inspect(path);
   if (current && !current.isFile()) throw new Error('Download destination must be a regular file');
   let response: Response;
-  try { response = await fetch(url, { redirect: 'error', signal: active }); }
+  try { response = await (fetchImpl ?? fetch)(url, { redirect: 'error', signal: active }); }
   catch { throw new Error('HTTP file download failed'); }
   if (!response.ok || !response.body) {
     await response.body?.cancel();

@@ -1,10 +1,10 @@
 {
   "name": "@nia-teams/droid-bridge",
-  "version": "0.3.11",
+  "version": "0.4.0-next.1",
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.3"
   },
   "bin": {
     "nia-droid": "./bin/nia-droid.mjs"
@@ -14,7 +14,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     }
   },
   "files": [
@@ -27,13 +27,13 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@nia-teams/agent-bridge-core": "^0.3.19",
+    "@nia-teams/agent-bridge-core": "0.4.0-next.16",
     "@factory/droid-sdk": "^0.10.0"
   },
   "author": "Nia Teams",

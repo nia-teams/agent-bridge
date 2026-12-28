@@ -1,383 +1,723 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BridgeClient, NiaTeamsHost, stableExternalAgentThreadId } from '../dist/index.js';
-import { fixture, hostContext, message, until, agentThreadId, groupChatId, sessionId, teamId, userId, contract } from './helpers.mjs';
-import { parseQuestionReply } from '../dist/questions.js';
+import { BridgeSupervisor } from '@nia-teams/agent-bridge-core';
+import { NiaTeamsHost, UserQuestionError } from '../dist/index.js';
+import {
+  bridgeFixture,
+  createMockHost,
+  groupChatId,
+  sessionId1,
+  sessionId2,
+  until,
+} from './helpers.mjs';
 
-async function setup(t, hostOptions, config) {
-  const f = await fixture(t); const ctx = hostContext(hostOptions);
-  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 10, onError: error => ctx.calls.warnings.push(error.message) });
-  const host = new NiaTeamsHost(ctx, bridge, config);
-  t.after(async () => { await host.close(); bridge.close(); });
-  await bridge.start();
-  f.send(message()); await until(() => ctx.calls.followup.length === 1);
-  return { f, ctx, bridge, host, agent: ctx.agents.get(agentThreadId) };
+function startSupervisor(f, host, extra = {}) {
+  const supervisor = new BridgeSupervisor({
+    baseUrl: f.url,
+    tokenFile: f.tokenFile,
+    cwd: f.dir,
+    idleMs: 60_000,
+    createAdapter: options => host.createAdapter(options),
+    ...extra,
+  });
+  const running = supervisor.start();
+  return {
+    supervisor,
+    async close() {
+      await supervisor.close();
+      await running;
+      await host.close();
+    },
+  };
 }
-function event(ctx, type, data, id = agentThreadId) { return ctx.emit('session/event', { id }, { type, data }); }
-async function cardAfter(f, before = 0) { await until(() => f.rpcs.filter(rpc => rpc.method === 'card.upsert').length > before); return f.rpcs.filter(rpc => rpc.method === 'card.upsert').at(-1); }
-const approvalQuestion = { id: 'perm', question: 'May I write the file?', intent: { kind: 'approval', approve: 'Allow once', reject: 'Deny' }, options: [{ label: 'Allow once' }, { label: 'Allow for this session' }, { label: 'Deny' }] };
 
-test('thread drives deterministic fresh/resumed sessions, formats roster and keeps final text private', async t => {
-  const { f, ctx, host, agent } = await setup(t);
-  assert.equal(ctx.calls.resume[0].resumeSessionId, agentThreadId); assert.equal(ctx.calls.create.length, 1);
-  assert.ok(host.ownsAgent(agent)); assert.match(ctx.calls.followup[0].message.content[0].text, /Alex \(3456789/);
-  assert.equal(ctx.calls.followup[0].message.role, 'user'); assert.ok(Object.isFrozen(ctx.calls.followup[0].message));
-  f.send(message('Second')); f.send(message('Third'));
-  await until(() => ctx.calls.followup.length === 3); assert.equal(ctx.calls.create.length, 1);
-  await event(ctx, 'turn/start', { turn: 1 });
-  await event(ctx, 'tool/call', { turn: 1, name: 'read_file', args: { file_path: '/tmp/example.md' } });
-  assert.deepEqual(f.rpcs.filter(r => r.method === 'thread.activity').map(r => r.params.label), ['Thinking…', 'Reading file · example.md…']);
-  await event(ctx, 'assistant/message', { turn: 1, message: { content: [{ type: 'thinking', text: 'private reasoning' }, { type: 'text', text: 'Final answer' }] } });
-  await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
-  const sent = f.rpcs.find(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message'));
-  assert.equal(sent, undefined);
-  assert.equal(f.rpcs.at(-1).params.state, 'idle');
-  assert.equal(ctx.options.get('session/event').global, true);
-  await host.close(); assert.equal(ctx.toolDefinitions.size, 0); assert.equal(ctx.listeners.get('approval/request').length, 0);
-});
-test('resume success never creates a new session; permission errors never fall back to create', async t => {
-  const { ctx } = await setup(t, { resume: true }); assert.equal(ctx.calls.create.length, 0);
-  const f = await fixture(t); const deniedCtx = hostContext({ resumeError: Object.assign(new Error('access denied'), { code: 'EACCES' }) });
-  const bridge = new BridgeClient(f.credentials); const host = new NiaTeamsHost(deniedCtx, bridge); t.after(() => host.close());
-  await bridge.start(); f.send(message()); await until(() => deniedCtx.calls.resume.length === 1);
-  assert.equal(deniedCtx.calls.create.length, 0); assert.equal(deniedCtx.calls.followup.length, 0);
-  assert.equal(f.frames.filter(frame => frame.type === 'ack').length, 0);
-});
-test('DSH forwards send_message questions with omitted or empty content', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const tool = ctx.toolDefinitions.get('send_message');
-  const questions = [{ question: 'Which color?', options: ['Blue'] }];
-  const payloads = [{ questions }, { content: '', questions }];
-  for (const [index, args] of payloads.entries()) {
-    assert.equal(await tool.definition.execute(args, { agent, callId: `question-${index}` }), '消息已发布到聊天');
-  }
-  assert.deepEqual(f.rpcs.filter(r => r.method === 'tool.call').map(r => r.params.arguments), payloads);
-});
+test('maps each Nia 24-hex sessionId 1:1 to a distinct DSH session and injects systemPrompt, preset, and model options', async t => {
+  const f = await bridgeFixture(t, {
+    contract: {
+      systemPrompt: 'Custom Nia System Prompt',
+      effort: 'high',
+      tools: [
+        {
+          name: 'send_message',
+          description: 'Send message',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          namespace: 'nia',
+          deferLoading: false,
+        },
+      ],
+      eventSeq: 0,
+      teamId: 'a'.repeat(24),
+      groupChatId,
+    },
+  });
+  const mounted = [];
+  const mock = createMockHost({
+    agentPresets: {
+      resolve: async id => ({ id: id ?? 'default-preset' }),
+      mount: async (_ctx, id) => {
+        mounted.push(id);
+      },
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-reasoner' }),
+    },
+    onFollowup(agent) {
+      mock.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    },
+  });
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir, agentPreset: 'ops' }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
 
-test('explicit send_message publishes while final assistant recap, aborted turns and child output stay private', async t => {
-  const { f, ctx, agent } = await setup(t);
-  await event(ctx, 'turn/start', { turn: 2 });
-  await event(ctx, 'assistant/message', { turn: 2, message: { content: [{ type: 'text', text: 'Working' }] } });
-  const tool = ctx.toolDefinitions.get('send_message');
-  await tool.definition.execute({ content: 'Published via tool' }, { agent, callId: 'progress:1', signal: new AbortController().signal });
-  await event(ctx, 'assistant/message', { turn: 2, message: { content: [{ type: 'text', text: 'Recap that should stay private' }] } });
-  await event(ctx, 'turn/end', { turn: 2, reason: { kind: 'completed' } });
-  assert.deepEqual(f.rpcs.filter(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')).map(rpc => rpc.params.arguments.content), ['Published via tool']);
-  // Post-tool EMPTY_RESPONSE (e.g. Gemini silent stop after send_message) lands cleanly on idle without false error badge.
-  await event(ctx, 'turn/start', { turn: 21 });
-  await tool.definition.execute({ content: 'Already delivered via tool' }, { agent, callId: 'progress:2', signal: new AbortController().signal });
-  await event(ctx, 'turn/end', { turn: 21, reason: { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'model returned no content' } } });
-  assert.deepEqual(f.rpcs.filter(rpc => rpc.method === 'thread.activity').at(-1).params, { sessionId, state: 'idle', deliveryId: f.frames.find(frame => frame.type === 'ack').deliveryId });
-  // Genuine post-tool errors and EMPTY_RESPONSE when nothing was published still surface errorMessage.
-  await event(ctx, 'turn/start', { turn: 22 });
-  await tool.definition.execute({ content: 'Partial update before failure' }, { agent, callId: 'progress:3', signal: new AbortController().signal });
-  await event(ctx, 'turn/end', { turn: 22, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'upstream timed out' } } });
-  assert.equal(f.rpcs.filter(rpc => rpc.method === 'thread.activity').at(-1).params.errorMessage, 'upstream timed out');
-  await event(ctx, 'turn/start', { turn: 23 });
-  await event(ctx, 'turn/end', { turn: 23, reason: { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'empty with nothing sent' } } });
-  assert.equal(f.rpcs.filter(rpc => rpc.method === 'thread.activity').at(-1).params.errorMessage, 'empty with nothing sent');
-  await event(ctx, 'turn/start', { turn: 3 });
-  await event(ctx, 'assistant/message', { turn: 3, message: { content: [{ type: 'text', text: 'Interrupted' }] } });
-  await event(ctx, 'turn/end', { turn: 3, reason: { kind: 'aborted' } });
-  const child = ctx.addChild('child', agent); await event(ctx, 'turn/start', { turn: 1 }, child.id);
-  await event(ctx, 'assistant/message', { turn: 1, message: { content: [{ type: 'text', text: 'Child private result' }] } }, child.id);
-  await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } }, child.id);
-  assert.equal(f.rpcs.filter(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')).length, 3);
-  const stranger = ctx.addChild('stranger');
-  assert.equal(tool.config.when({ agent: stranger }), false);
-  await assert.rejects(tool.definition.execute({ content: 'spoof' }, { agent: stranger }), /does not own/);
-});
-test('real RS256 approval allows once, tampered argument hash fails closed, descendants are owned and strangers delegate', async t => {
-  const { f, ctx, host, agent } = await setup(t);
-  assert.deepEqual(ctx.options.get('approval/request'), { global: true, prepend: true });
-  const child = ctx.addChild('child', agent); const grandchild = ctx.addChild('grandchild', child);
-  assert.ok(host.ownsAgent(grandchild));
-  const req = { agent: grandchild, toolName: 'shell', callId: 'call-1', reason: 'Run tests' };
-  const granted = ctx.emit('approval/request', req, () => assert.fail('must intercept'));
-  const card = await cardAfter(f); assert.equal(card.params.cardId, `agent_bridge:${teamId}:${agentThreadId}:call-1`);
-  assert.deepEqual(card.params.verifyArguments, { agentThreadId, toolName: 'shell', callId: 'call-1', reason: 'Run tests' });
-  await f.confirm(card); assert.equal(await granted, 'allowed-once');
-  const denied = ctx.emit('approval/request', { ...req, callId: 'call-2' }, () => assert.fail('must intercept'));
-  const tampered = await cardAfter(f, 1); await f.confirm(tampered, { tamper: true }); assert.equal(await denied, 'rejected');
-  const noToken = ctx.emit('approval/request', { ...req, callId: 'call-3' }, () => assert.fail('must intercept'));
-  const unsigned = await cardAfter(f, 2);
-  f.send({ type: 'card.action', protocolVersion: 3, deliveryId: 'unsigned', sessionId, groupChatId, agentThreadId, cardId: unsigned.params.cardId, decision: 'approved', clickedBy: { userId, name: 'Alex' } });
-  assert.equal(await noToken, 'rejected');
-  const stranger = ctx.addChild('stranger');
-  assert.equal(await ctx.emit('approval/request', { ...req, agent: stranger }, async () => 'fallback'), 'fallback');
-});
-test('abort cancels TaskBar cards; dismissed card rejects; optional session preauthorization is scoped', async t => {
-  const { f, ctx, agent } = await setup(t, undefined, { sessionAllowTools: ['read_file'] });
-  assert.equal(await ctx.emit('approval/request', { agent, toolName: 'read_file' }), 'allowed-once');
-  assert.equal(f.rpcs.filter(rpc => rpc.method === 'card.upsert').length, 0);
-  const abort = new AbortController();
-  const result = ctx.emit('approval/request', { agent, toolName: 'shell', callId: 'abort', signal: abort.signal });
-  const card = await cardAfter(f); abort.abort(); assert.equal(await result, 'cancelled');
-  await until(() => f.rpcs.some(rpc => rpc.method === 'card.cancel' && rpc.params.cardId === card.params.cardId));
-  const dismissed = ctx.emit('approval/request', { agent, toolName: 'shell', callId: 'dismiss' });
-  await f.confirm(await cardAfter(f, 1), { decision: 'canceled' }); assert.equal(await dismissed, 'rejected');
-});
-test('ordinary questions consume next human reply without duplicate followup, parse multiple choices, and abort cleanly', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const request = { agent, questions: [{ id: 'color', question: 'Choose colors', options: [{ label: 'Red' }, { label: 'Blue' }], multiSelect: true }, { id: 'name', question: 'Project name?' }] };
-  const answer = ctx.emit('user-questions/request', request);
-  await until(() => f.rpcs.some(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')));
-  const prompt = f.rpcs.find(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')).params.arguments.content;
-  assert.match(prompt, new RegExp(`<mention userId="${userId}" />`)); assert.match(prompt, /1\. Red/);
-  f.send(message('Q1=1,2\nQ2=New project'));
-  assert.deepEqual(await answer, { answers: [{ id: 'color', selected: ['Red', 'Blue'] }, { id: 'name', selected: [], custom: 'New project' }] });
-  assert.equal(ctx.calls.followup.length, 1);
-  const abort = new AbortController(); const cancelled = ctx.emit('user-questions/request', { ...request, signal: abort.signal });
-  const rejection = assert.rejects(cancelled, error => error.name === 'UserQuestionError' && error.code === 'ASK_ABORTED');
-  await until(() => f.rpcs.filter(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')).length === 2); abort.abort(); await rejection;
-  f.send(message('Resume normal chat')); await until(() => ctx.calls.followup.length === 2);
-});
-test('approval-intent questions use signed cards, choose exact intent labels, and map dismissal to deny', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const req = { agent, questions: [approvalQuestion] };
-  const approved = ctx.emit('user-questions/request', req); const card = await cardAfter(f);
-  assert.equal(card.params.verifyToolName, 'dsh.question_approval'); assert.deepEqual(card.params.verifyArguments, { agentThreadId, questionIds: ['perm'] });
-  await f.confirm(card); assert.deepEqual(await approved, { answers: [{ id: 'perm', selected: ['Allow once'] }] });
-  const canceled = ctx.emit('user-questions/request', req); await f.confirm(await cardAfter(f, 1), { decision: 'canceled' });
-  assert.deepEqual(await canceled, { answers: [{ id: 'perm', selected: ['Deny'] }] });
-  const tampered = ctx.emit('user-questions/request', req); await f.confirm(await cardAfter(f, 2), { tamper: true });
-  assert.deepEqual(await tampered, { answers: [{ id: 'perm', selected: ['Deny'] }] });
-});
-test('thread cancellation stops Agent and pending questions; group removal disposes the owned root', async t => {
-  const { f, ctx, host, agent } = await setup(t);
-  const answer = ctx.emit('user-questions/request', { agent, questions: [{ id: 'q', question: 'Continue?' }] });
-  const rejected = assert.rejects(answer, error => error.code === 'ASK_ABORTED');
-  await until(() => f.rpcs.some(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')));
-  f.send({ type: 'thread.cancel', protocolVersion: 3, deliveryId: 'stop', sessionId, groupChatId, agentThreadId, reason: 'removed_from_group' });
-  await rejected; await until(() => ctx.calls.disposed.includes(agentThreadId));
-  assert.equal(ctx.calls.cancelled.length, 1); assert.equal(host.ownsAgent(agent), false);
-});
-test('question parser supports exact labels, numbered multi-question lines, custom input and rejects incomplete batches', () => {
-  const questions = [{ id: 'a', options: [{ label: 'One' }, { label: 'Two' }] }, { id: 'b', options: [{ label: 'Yes' }] }];
-  assert.deepEqual(parseQuestionReply(questions, '2\nYes'), { answers: [{ id: 'a', selected: ['Two'] }, { id: 'b', selected: ['Yes'] }] });
-  assert.equal(parseQuestionReply(questions, '1'), undefined);
+  await until(() => f.sseClients.size === 1, 'SSE open');
+
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-s1',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'First session' }],
+  });
+  await until(() => f.events.some(e => e.sessionId === sessionId1 && e.type === 'idle'), 'session 1 idle');
+
+  f.pushSse('dispatch', {
+    sessionId: sessionId2,
+    turnId: 'turn-s2',
+    eventSeq: 0,
+    deliveries: [{ id: 'd2', messageId: 'm2', text: 'Second session' }],
+  });
+  await until(() => f.events.some(e => e.sessionId === sessionId2 && e.type === 'idle'), 'session 2 idle');
+
+  assert.deepEqual(
+    mock.createdSessions.map(s => s.sessionId),
+    [sessionId1, sessionId2],
+  );
+  assert.deepEqual(mounted, ['ops', 'ops']);
+
+  // Verify system-prompt/assemble injects contract.systemPrompt and agent/request applies model + effort
+  const assembled = await mock.runScopedHook(sessionId1, 'system-prompt/assemble', {}, {});
+  assert.ok(assembled.sections.some(s => s.name === 'nia-teams:group-chat' && s.text === 'Custom Nia System Prompt'));
+  assert.equal(assembled.variables.provider, 'deepseek');
+  assert.equal(assembled.variables.model, 'deepseek-reasoner');
+
+  const reqCfg = await mock.runScopedHook(sessionId1, 'agent/request', {});
+  assert.equal(reqCfg.provider, 'deepseek');
+  assert.equal(reqCfg.model, 'deepseek-reasoner');
+  assert.equal(reqCfg.reasoningEffort, 'high');
 });
 
-test('thread message while approval card is pending cancels the card on its original session and steers immediately', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const pending = ctx.emit('approval/request', { agent, toolName: 'shell', callId: 'rotate' });
-  const card = await cardAfter(f);
-  const nextFrame = message('Why are you running this command?');
-  nextFrame.sessionId = '456789abcdef0123456789ab';
-  f.send(nextFrame);
-  assert.equal(await pending, 'cancelled');
-  await until(() => f.rpcs.some(rpc => rpc.method === 'card.cancel' && rpc.params.cardId === card.params.cardId && rpc.params.sessionId === sessionId));
-  await until(() => ctx.calls.steer.length === 1);
-  assert.match(ctx.calls.steer[0].message.content[0].text, /Why are you running this command\?/);
-});
-test('abort before card upsert response cancels again after upsert; already-aborted requests create no card', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const cancelled = new AbortController(); cancelled.abort();
-  assert.equal(await ctx.emit('approval/request', { agent, toolName: 'shell', signal: cancelled.signal }), 'cancelled');
-  assert.equal(f.rpcs.filter(rpc => rpc.method === 'card.upsert').length, 0);
-  f.holdRpc.add('card.upsert'); const abort = new AbortController();
-  const pending = ctx.emit('approval/request', { agent, toolName: 'shell', callId: 'slow-upsert', signal: abort.signal });
-  const card = await cardAfter(f); abort.abort();
-  await until(() => f.rpcs.some(rpc => rpc.method === 'card.cancel'));
-  f.send({ type: 'rpc.response', protocolVersion: 3, requestId: card.requestId, ok: true, result: { cardId: card.params.cardId } });
-  assert.equal(await pending, 'cancelled');
-  assert.equal(f.rpcs.filter(rpc => rpc.method === 'card.cancel').length, 2);
-});
-test('a question answer is consumed once; a following message starts the next turn even while answer cleanup is in flight', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const pending = ctx.emit('user-questions/request', { agent, questions: [{ id: 'q', question: 'Pick one', options: [{ label: 'Yes' }] }] });
-  await until(() => f.rpcs.some(rpc => (rpc.method === 'tool.call' && rpc.params.name === 'send_message')));
-  f.send(message('1')); f.send(message('Next task'));
-  assert.deepEqual(await pending, { answers: [{ id: 'q', selected: ['Yes'] }] });
-  await until(() => ctx.calls.followup.length === 2);
-  assert.match(ctx.calls.followup[1].message.content[0].text, /Next task/);
-});
-test('mixed permission and ordinary question batches fail closed instead of permitting text-only approval', async t => {
-  const { ctx, agent } = await setup(t);
-  await assert.rejects(ctx.emit('user-questions/request', { agent, questions: [approvalQuestion, { id: 'ordinary', question: 'What name?' }] }), /separately/);
-});
-test('plugin shutdown cancels pending approvals and disposes all its resources', async t => {
-  const { f, ctx, host, agent } = await setup(t);
-  const pending = ctx.emit('approval/request', { agent, toolName: 'shell', callId: 'shutdown' });
-  await cardAfter(f); await host.close(); assert.equal(await pending, 'cancelled');
-  assert.equal(ctx.toolDefinitions.size, 0); assert.deepEqual(ctx.calls.disposed, [agentThreadId]);
-});
-test('agent setup injects exact server policy into system-prompt/assemble without mutating host files', async t => {
-  const { ctx, agent } = await setup(t);
-  const setupFn = ctx.calls.create[0].setup;
-  assert.equal(typeof setupFn, 'function');
-  const scopedListeners = new Map();
-  await setupFn({ on: (name, fn) => scopedListeners.set(name, fn) }, agent);
-  const assemble = scopedListeners.get('system-prompt/assemble');
-  assert.equal(typeof assemble, 'function');
-  const assembled = await assemble({}, {}, async () => ({ sections: [{ name: 'base', text: 'Base prompt' }], variables: {} }));
-  const groupChatSection = assembled.sections.find(section => section.name === 'nia-teams:group-chat');
-  assert.ok(groupChatSection);
-  assert.equal(groupChatSection.interpolate, false);
-  assert.equal(groupChatSection.text, contract.systemPrompt);
+test('in-process tools expose eager tools plus nia_search_tools / nia_call_tool when deferred tools exist, and waitForAck before tool-call', async t => {
+  const f = await bridgeFixture(t, {
+    contract: {
+      systemPrompt: 'Prompt',
+      tools: [
+        {
+          name: 'send_message',
+          description: 'Send message',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          namespace: 'nia',
+          deferLoading: false,
+        },
+        {
+          name: 'mac_read',
+          description: 'Read a file on the paired Mac\nSecond line details',
+          inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+          namespace: 'mac-bridge',
+          deferLoading: true,
+        },
+      ],
+      eventSeq: 0,
+      teamId: 'a'.repeat(24),
+      groupChatId,
+    },
+    toolHandler: async call => ({ content: [{ type: 'text', text: `called:${call.name}:${JSON.stringify(call.arguments)}` }] }),
+  });
+
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-tools',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Use deferred tool' }],
+  });
+
+  await until(() => mock.agents.has(sessionId1), 'agent created');
+  const agent = mock.agents.get(sessionId1);
+  const scopedTools = mock.agentTools.get(sessionId1);
+
+  assert.equal(scopedTools.has('send_message'), true);
+  assert.equal(scopedTools.has('mac_read'), false);
+  assert.equal(scopedTools.has('nia_search_tools'), true);
+  assert.equal(scopedTools.has('nia_call_tool'), true);
+  assert.equal(mock.globalTools.size, 0);
+
+  // List all deferred tools (summaries)
+  const listRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({}, { agent, callId: 'search-1', signal: new AbortController().signal });
+  const list = JSON.parse(listRaw);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].name, 'mac_read');
+  assert.equal(list[0].description, 'Read a file on the paired Mac');
+
+  // Search with query returns full schema
+  const queryRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({ query: 'mac' }, { agent, callId: 'search-2', signal: new AbortController().signal });
+  const queryRes = JSON.parse(queryRaw);
+  assert.equal(queryRes[0].inputSchema.required[0], 'path');
+
+  // Invoke deferred tool via nia_call_tool
+  const callRes = await mock
+    .resolveTool(agent, 'nia_call_tool')
+    .execute(
+      { name: 'mac_read', arguments: { path: '/tmp/foo' } },
+      { agent, callId: 'call-mac-1', signal: new AbortController().signal },
+    );
+  assert.equal(callRes, 'called:mac_read:{"path":"/tmp/foo"}');
+
+  // Verify turn_start was already acked before /api/bridge/tool-call was sent
+  const eventsIdx = f.requests.findIndex(r => r.path === '/api/bridge/events');
+  const toolIdx = f.requests.findIndex(r => r.path === '/api/bridge/tool-call');
+  assert.ok(eventsIdx >= 0 && toolIdx > eventsIdx);
+
+  mock.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  await until(() => f.events.some(e => e.type === 'idle'), 'idle');
 });
 
-test('server reminder reuses local DSH session and tools expose the ready contract', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const send = ctx.toolDefinitions.get('send_message').definition;
-  assert.equal(send.description, contract.tools[0].description);
-  assert.deepEqual(send.parameters, contract.tools[0].inputSchema);
-  await event(ctx, 'turn/start', { turn: 1 });
-  await event(ctx, 'assistant/message', { turn: 1, content: 'Private result' });
-  await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
-  assert.equal(f.rpcs.filter(r => (r.method === 'tool.call' && r.params.name === 'send_message')).length, 0);
-  const reminder = { ...message(), prompt: '<system-reminder>Send a reply.</system-reminder>' };
-  f.send(reminder); await until(() => ctx.calls.followup.length === 2);
-  assert.equal(ctx.calls.followup[1].message.content[0].text, reminder.prompt);
-  assert.equal(ctx.calls.create.length, 1);
-  await event(ctx, 'turn/start', { turn: 2 });
-  const result = await send.execute({ content: 'Explicit reply' }, { agent, callId: 'reminder-send' });
-  assert.equal(result, '消息已发布到聊天');
-  await ctx.toolDefinitions.get('chat_history').definition.execute({ limit: 5 }, { agent });
-  await event(ctx, 'turn/end', { turn: 2, reason: { kind: 'completed' } });
-  assert.equal(f.rpcs.filter(r => r.method === 'thread.activity').at(-1).params.deliveryId, reminder.deliveryId);
+test('approval cards verify RS256 confirmation token, reject tampered/canceled/timed-out cards, and auto-allow preauthorized tools', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(
+    mock.ctx,
+    { cwd: f.dir, sessionAllowTools: ['preapproved_tool'], approvalTimeoutMs: 120 },
+    f.credentials,
+  );
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-approve',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Run tools' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+
+  // 1. Pre-authorized & Nia platform tools auto-allow without creating cards
+  assert.equal(
+    await mock.waterfall('approval/request', { agent, toolName: 'send_message' }, async () => 'unavailable'),
+    'allowed-once',
+  );
+  assert.equal(
+    await mock.waterfall('approval/request', { agent, toolName: 'preapproved_tool' }, async () => 'unavailable'),
+    'allowed-once',
+  );
+  assert.equal(f.cardUpserts.length, 0);
+
+  // 2. Valid RS256 confirmation approves the tool
+  const approvedPromise = mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-approve', reason: 'Run tests' },
+    async () => 'unavailable',
+  );
+  await until(() => f.cardUpserts.length === 1, 'card upsert 1');
+  const card1 = f.cardUpserts[0];
+  f.pushSse('card_action', {
+    sessionId: sessionId1,
+    cardId: card1.cardId,
+    deliveryId: 'ca-1',
+    decision: 'approved',
+    _meta: { 'nia/confirmationToken': f.signCardConfirmation(card1) },
+  });
+  assert.equal(await approvedPromise, 'allowed-once');
+
+  // 3. Tampered confirmation token fails closed and cancels the card
+  const tamperedPromise = mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-tamper', reason: 'Danger' },
+    async () => 'unavailable',
+  );
+  await until(() => f.cardUpserts.length === 2, 'card upsert 2');
+  const card2 = f.cardUpserts[1];
+  f.pushSse('card_action', {
+    sessionId: sessionId1,
+    cardId: card2.cardId,
+    deliveryId: 'ca-2',
+    decision: 'approved',
+    _meta: { 'nia/confirmationToken': f.signCardConfirmation(card2, { context_tool: 'wrong.tool' }) },
+  });
+  assert.equal(await tamperedPromise, 'rejected');
+  await until(() => f.cardCancels.some(c => c.cardId === card2.cardId), 'tampered card withdrawn');
+
+  // 4. User rejection returns rejected and withdraws card
+  const rejectedPromise = mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-reject' },
+    async () => 'unavailable',
+  );
+  await until(() => f.cardUpserts.length === 3, 'card upsert 3');
+  const card3 = f.cardUpserts[2];
+  f.pushSse('card_action', {
+    sessionId: sessionId1,
+    cardId: card3.cardId,
+    deliveryId: 'ca-3',
+    decision: 'canceled',
+  });
+  assert.equal(await rejectedPromise, 'rejected');
+  await until(() => f.cardCancels.some(c => c.cardId === card3.cardId), 'rejected card withdrawn');
+
+  // 5. Timeout cancels the card and returns cancelled
+  const timedOut = await mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-timeout' },
+    async () => 'unavailable',
+  );
+  assert.equal(timedOut, 'cancelled');
+  await until(() => f.cardCancels.length >= 3, 'timed-out card withdrawn');
+
+  // 6. Approval-intent user-questions/request uses dsh.question_approval card
+  const qApprovePromise = mock.waterfall(
+    'user-questions/request',
+    {
+      agent,
+      intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+      questions: [
+        {
+          id: 'q1',
+          question: 'Allow write?',
+          options: [{ label: 'Allow' }, { label: 'Deny' }],
+        },
+      ],
+    },
+    async () => ({ answers: [] }),
+  );
+  await until(() => f.cardUpserts.some(c => c.verifyToolName === 'dsh.question_approval'), 'question approval card');
+  const qCard = f.cardUpserts.find(c => c.verifyToolName === 'dsh.question_approval');
+  f.pushSse('card_action', {
+    sessionId: sessionId1,
+    cardId: qCard.cardId,
+    deliveryId: 'ca-4',
+    decision: 'approved',
+    _meta: { 'nia/confirmationToken': f.signCardConfirmation(qCard) },
+  });
+  const qAns = await qApprovePromise;
+  assert.deepEqual(qAns, { answers: [{ id: 'q1', selected: ['Allow'] }] });
 });
 
-for (const injectAfterReady of [false, true]) test(`dynamic DSH tool-service injection after ready=${injectAfterReady} and reconnect reconciliation`, async t => {
-  const f = await fixture(t), ctx = hostContext();
-  const bridge = new BridgeClient(f.credentials, { reconnectBaseMs: 10 });
-  let inject; if (injectAfterReady) ctx.inject = (_names, callback) => { inject = callback; };
-  const host = new NiaTeamsHost(ctx, bridge); t.after(() => host.close());
-  const tool = { name: 'future_tool', description: 'Future tool', inputSchema: { type: 'object', properties: { value: { type: 'string' } } }, deferLoading: true };
-  f.readyOverrides = { tools: [...contract.tools, tool] };
-  await bridge.start(); if (inject) inject(ctx);
-  assert.ok(ctx.toolDefinitions.has(tool.name));
-  const definition = ctx.toolDefinitions.get(tool.name).definition;
-  assert.deepEqual(definition.parameters, tool.inputSchema);
-  f.send(message()); await until(() => ctx.calls.followup.length === 1);
-  const agent = ctx.agents.get(agentThreadId), stop = new AbortController();
-  f.handleRpc = (frame, ws) => {
-    if (frame.method !== 'tool.call' || frame.params.name !== tool.name) return false;
-    ws.send(JSON.stringify({ type: 'rpc.response', protocolVersion: 3, requestId: frame.requestId, ok: true, result: { content: '{"ready":true}' } })); return true;
+test('non-approval user-questions/request sends numbered options and parses human reply', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-q',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Ask me' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+
+  const qPromise = mock.waterfall(
+    'user-questions/request',
+    {
+      agent,
+      questions: [
+        {
+          id: 'env',
+          question: 'Which environment?',
+          options: [{ label: 'staging' }, { label: 'production' }],
+        },
+      ],
+    },
+    async () => ({ answers: [] }),
+  );
+
+  await until(
+    () => f.toolCalls.some(c => c.name === 'send_message' && c.arguments.content.includes('Which environment?')),
+    'question posted via send_message',
+  );
+
+  const formattedReply = [
+    '# GroupChat: Ops',
+    'URL: https://nia-teams.com/group-chats/b',
+    'Members: Alice',
+    '',
+    'Alice [m2] 2026-12-18T00:00:00.000Z:\n2',
+  ].join('\n');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-q',
+    eventSeq: 1,
+    deliveries: [{ id: 'd2', messageId: 'm2', text: formattedReply }],
+  });
+
+  const answer = await qPromise;
+  assert.deepEqual(answer, { answers: [{ id: 'env', selected: ['production'] }] });
+});
+
+test('incoming human message cancels pending approval card and steers agent; EMPTY_RESPONSE after send_message ends cleanly', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-card-steer',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Do work' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+
+  const approvalPromise = mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-steer' },
+    async () => 'unavailable',
+  );
+  await until(() => f.cardUpserts.length === 1, 'card upserted');
+
+  // Human steers instead of clicking card
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-card-steer',
+    eventSeq: 1,
+    deliveries: [{ id: 'd2', messageId: 'm2', text: 'Skip bash, just reply' }],
+  });
+  assert.equal(await approvalPromise, 'cancelled');
+  await until(() => f.cardCancels.length === 1, 'card withdrawn');
+  await until(() => agent.steers.length === 1, 'agent steered');
+
+  // Agent sends message via send_message then terminates with EMPTY_RESPONSE -> silentPostToolStop
+  await mock
+    .resolveTool(agent, 'send_message')
+    .execute({ content: 'Done!' }, { agent, callId: 'send-1', signal: new AbortController().signal });
+  mock.emit('session/event', agent.session, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'empty' } } },
+  });
+  await until(() => f.events.some(e => e.type === 'idle'), 'idle');
+  assert.equal(f.events.some(e => e.type === 'error'), false);
+  assert.ok(f.events.some(e => e.type === 'turn_end' && e.stopReason === 'end_turn'));
+});
+
+test('steer, cancel, and child agent ownership work end-to-end', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-steer',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Initial task' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const root = mock.agents.get(sessionId1);
+
+  // Child agent owned by root can invoke platform tools, but child turn/end stays private
+  const child = mock.addChild('child-agent-1', root);
+  assert.equal(host.ownsAgent(child), true);
+  await mock
+    .resolveTool(child, 'chat_history')
+    .execute({ limit: 5 }, { agent: child, callId: 'child-hist', signal: new AbortController().signal });
+  assert.ok(f.toolCalls.some(c => c.name === 'chat_history' && c.toolCallId === 'child-hist'));
+
+  mock.emit('session/event', child.session, {
+    type: 'assistant/message',
+    data: { turn: 1, message: { content: [{ type: 'text', text: 'child private output' }] } },
+  });
+  mock.emit('session/event', child.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  // Root turn must still be active and child text must not be emitted
+  assert.equal(f.events.some(e => e.type === 'idle'), false);
+  assert.equal(f.events.some(e => e.type === 'text_delta' && e.delta === 'child private output'), false);
+
+  // Same-turn dispatch steers the active DSH agent
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-steer',
+    eventSeq: 1,
+    deliveries: [{ id: 'd2', messageId: 'm2', text: 'Change direction' }],
+  });
+  await until(() => root.steers.length === 1, 'agent steered');
+  assert.equal(root.steers[0].content[0].text, 'Change direction');
+  await until(() => f.events.some(e => e.type === 'interleave_start'), 'interleave_start emitted');
+
+  // Pending question rejects with ASK_ABORTED when session is canceled
+  const abortedQuestion = mock.waterfall(
+    'user-questions/request',
+    { agent: root, questions: [{ id: 'q', question: 'Confirm?' }] },
+    async () => ({ answers: [] }),
+  );
+  await until(() => f.toolCalls.some(c => c.name === 'send_message'), 'question sent');
+
+  f.pushSse('cancel', { sessionId: sessionId1, deliveryId: 'cancel-1', eventSeq: 2 });
+  await assert.rejects(
+    abortedQuestion,
+    err => err instanceof UserQuestionError && err.code === 'ASK_ABORTED',
+  );
+  await until(() => root.cancels.length === 1, 'agent canceled');
+  await until(() => f.events.some(e => e.type === 'turn_end' && e.stopReason === 'cancelled'), 'turn_end cancelled');
+  await until(() => f.events.some(e => e.type === 'idle'), 'idle after cancel');
+});
+
+test('DSH 0.2.x without steer() queues same-turn message into a fresh turn after active turn ends', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost({ disableSteer: true });
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-nosteer',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'First prompt' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+  assert.equal(agent.follows.length, 1);
+
+  // Mid-turn same-turn dispatch when steer() is absent
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-nosteer',
+    eventSeq: 1,
+    deliveries: [{ id: 'd2', messageId: 'm2', text: 'Second prompt' }],
+  });
+
+  // Finish first turn; second prompt must fall through and start a fresh turn via followup()
+  mock.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  await until(() => agent.follows.length === 2, 'second prompt delivered via followup');
+  assert.equal(agent.follows[1].content[0].text, 'Second prompt');
+
+  mock.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+  await until(() => f.events.filter(e => e.type === 'idle').length === 2, 'two complete turns');
+});
+
+test('question_approval prefers Allow once over Allow for this session, and adapter.close() awaits card withdrawal', async t => {
+  const f = await bridgeFixture(t);
+  const mock = createMockHost();
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-qscope',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Ask approval' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+
+  // No explicit intent.approve -> must pick "Allow once" instead of "Allow for this session"
+  const qPromise = mock.waterfall(
+    'user-questions/request',
+    {
+      agent,
+      intent: { kind: 'approval' },
+      questions: [
+        {
+          id: 'q1',
+          question: 'Run command?',
+          options: [
+            { label: 'Allow for this session' },
+            { label: 'Allow once' },
+            { label: 'Deny' },
+          ],
+        },
+      ],
+    },
+    async () => ({ answers: [] }),
+  );
+  await until(() => f.cardUpserts.length === 1, 'card upserted');
+  const card1 = f.cardUpserts[0];
+  f.pushSse('card_action', {
+    sessionId: sessionId1,
+    cardId: card1.cardId,
+    deliveryId: 'ca-1',
+    decision: 'approved',
+    _meta: { 'nia/confirmationToken': f.signCardConfirmation(card1) },
+  });
+  assert.deepEqual(await qPromise, { answers: [{ id: 'q1', selected: ['Allow once'] }] });
+
+  // Open a second card and close host -> close() must await card withdrawal
+  const pendingApproval = mock.waterfall(
+    'approval/request',
+    { agent, toolName: 'bash', callId: 'c-close' },
+    async () => 'unavailable',
+  );
+  await until(() => f.cardUpserts.length === 2, 'second card upserted');
+  await sup.close();
+  assert.equal(await pendingApproval, 'cancelled');
+  assert.ok(f.cardCancels.some(c => c.cardId === f.cardUpserts[1].cardId));
+});
+
+test('invalid approvalTimeoutMs throws RangeError and nia_search_tools discovers dynamically attached tools', async t => {
+  const f = await bridgeFixture(t); // default contract has 0 deferred tools
+  const mock = createMockHost();
+  const badHost = new NiaTeamsHost(mock.ctx, { cwd: f.dir, approvalTimeoutMs: 0 }, f.credentials);
+  assert.throws(
+    () =>
+      badHost.createAdapter({
+        sessionId: sessionId1,
+        baseUrl: f.url,
+        tokenFile: f.tokenFile,
+        contract: f.contract,
+        uplink: { emit: () => 1, waitForAck: async () => {} },
+      }),
+    RangeError,
+  );
+  await badHost.close();
+
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-dyn',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Check dynamic tools' }],
+  });
+  await until(() => mock.agents.has(sessionId1), 'agent ready');
+  const agent = mock.agents.get(sessionId1);
+
+  // Even with 0 initial deferred tools, nia_search_tools and nia_call_tool are registered
+  assert.equal(mock.agentTools.get(sessionId1).has('nia_search_tools'), true);
+  assert.equal(mock.agentTools.get(sessionId1).has('nia_call_tool'), true);
+
+  // Server dynamically attaches a deferred tool mid-session
+  f.contract = {
+    ...f.contract,
+    tools: [
+      ...f.contract.tools,
+      {
+        name: 'dynamic_device_ping',
+        description: 'Ping newly attached device',
+        inputSchema: { type: 'object', properties: {} },
+        namespace: 'device',
+        deferLoading: true,
+      },
+    ],
   };
-  const result = await definition.execute({ value: 'x' }, { agent, callId: 'future-call', signal: stop.signal });
-  assert.equal(result, '{"ready":true}'); assert.deepEqual(definition.output.render({}, result), [{ type: 'text', text: '{"ready":true}' }]);
-  assert.equal(await ctx.emit('approval/request', { agent, toolName: tool.name, signal: stop.signal }, async () => 'fallback'), 'allowed-once');
-  assert.equal(f.rpcs.filter(r => r.method === 'card.upsert').length, 0);
-  const rpc = f.rpcs.find(r => r.params.name === tool.name); assert.equal(rpc.params.toolCallId, 'future-call'); assert.deepEqual(rpc.params.arguments, { value: 'x' });
-  f.readyOverrides = { tools: [{ ...tool, name: 'replacement' }] }; f.socket.close();
-  await until(() => ctx.toolDefinitions.has('replacement') && !ctx.toolDefinitions.has(tool.name));
-  assert.equal(ctx.toolDefinitions.has('send_message'), false);
-  await host.close(); assert.equal(ctx.toolDefinitions.size, 0);
+
+  const foundRaw = await mock
+    .resolveTool(agent, 'nia_search_tools')
+    .execute({}, { agent, callId: 'dyn-search', signal: new AbortController().signal });
+  const found = JSON.parse(foundRaw);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].name, 'dynamic_device_ping');
 });
 
-test('shared lease renews DSH executing and question waiting, reconnects, and stops before idle', async t => {
-  const { f, ctx, agent } = await setup(t, undefined, { activityRefreshMs: 40 });
-  const activities = state => f.rpcs.filter(r => r.method === 'thread.activity' && r.params.state === state);
-  await event(ctx, 'turn/start', { turn: 1 });
-  await until(() => activities('executing').length >= 3);
-  const question = ctx.emit('user-questions/request', { agent, questions: [{ id: 'q', question: 'Continue?', options: [{ label: 'Yes' }] }] });
-  await until(() => activities('waiting').length >= 3);
-  const connections = f.connections;
-  f.socket.terminate(); await until(() => f.connections > connections);
-  await until(() => activities('waiting').length >= 4);
-  f.send(message('1')); await question;
-  await event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
-  const count = f.rpcs.filter(r => r.method === 'thread.activity').length;
-  f.socket.terminate();
-  await new Promise(resolve => setTimeout(resolve, 160));
-  assert.equal(f.rpcs.filter(r => r.method === 'thread.activity').length, count);
-  assert.equal(activities('idle').length, 1);
-});
+test('per-agent agent.ctx.tools shadows global send_message, syncs dynamic tools, and releases disposers on close', async t => {
+  const f = await bridgeFixture(t, {
+    toolHandler: async call => ({ content: `nia:${call.name}:${call.arguments.content ?? ''}` }),
+  });
 
-for (const newer of ['idle', 'command']) test(`pending DSH send cannot overwrite newer ${newer} activity or revive its lease`, async t => {
-  const { f, ctx, agent } = await setup(t, undefined, { activityRefreshMs: 40 });
-  await event(ctx, 'turn/start', { turn: 1 });
-  f.holdRpc.add('tool.call');
-  const sending = ctx.toolDefinitions.get('send_message').definition.execute({ content: 'Progress' }, { agent, callId: 'held-send', signal: new AbortController().signal });
-  await until(() => f.rpcs.some(r => r.params.toolCallId === 'held-send'));
-  const held = f.rpcs.find(r => r.params.toolCallId === 'held-send');
-  // Renewal stays active throughout a slow publication acknowledgment.
-  const before = f.rpcs.filter(r => r.method === 'thread.activity').length;
-  await until(() => f.rpcs.filter(r => r.method === 'thread.activity').length > before);
-  const ending = newer === 'idle'
-    ? event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    : event(ctx, 'tool/call', { turn: 1, name: 'new-command' });
-  await new Promise(setImmediate);
-  const offset = f.rpcs.length;
-  f.socket.send(JSON.stringify({ type: 'rpc.response', protocolVersion: 3, requestId: held.requestId, ok: true, result: { published: true } }));
-  await Promise.all([sending, ending]);
-  await new Promise(resolve => setTimeout(resolve, 120));
-  const later = f.rpcs.slice(offset).filter(r => r.method === 'thread.activity');
-  assert.ok(later.every(r => newer === 'idle' ? r.params.state === 'idle' : r.params.label === 'Working…'));
-  assert.equal(f.rpcs.filter(r => r.method === 'thread.activity').at(-1).params.state, newer === 'idle' ? 'idle' : 'executing');
-});
-
-test('question answer after turn/end cannot restore waiting or executing over idle', async t => {
-  const { f, ctx, agent } = await setup(t, undefined, { activityRefreshMs: 40 });
-  await event(ctx, 'turn/start', { turn: 1 });
-  f.holdRpc.add('tool.call');
-  const answer = ctx.emit('user-questions/request', { agent, wait: { callId: 'held-question' }, questions: [{ id: 'q', question: 'Continue?', options: [{ label: 'Yes' }] }] });
-  await until(() => f.rpcs.some(r => r.params.toolCallId === 'held-question'));
-  const ending = event(ctx, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
-  await new Promise(setImmediate);
-  const offset = f.rpcs.length;
-  f.send(message('1'));
-  await Promise.all([answer, ending]);
-  await until(() => f.rpcs.some(r => r.method === 'thread.activity' && r.params.state === 'idle'));
-  await new Promise(resolve => setTimeout(resolve, 120));
-  assert.ok(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').every(r => r.params.state === 'idle'));
-});
-
-test('DSH session rotation immediately clears old activity until the next turn starts', async t => {
-  const { f, ctx, host } = await setup(t, undefined, { activityRefreshMs: 40 });
-  await event(ctx, 'turn/start', { turn: 1 });
-  await until(() => f.rpcs.filter(r => r.method === 'thread.activity').length >= 2);
-  const thread = host.threads.get(agentThreadId), revision = thread.activityRevision;
-  const nextSessionId = 'abcdef0123456789abcdef01';
-  await host.message({ ...message('New session'), sessionId: nextSessionId });
-  assert.ok(thread.activityRevision > revision);
-  assert.equal(thread.activity.state, 'idle');
-  const offset = f.rpcs.length;
-  f.socket.terminate();
-  await new Promise(resolve => setTimeout(resolve, 160));
-  assert.equal(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').length, 0);
-  await event(ctx, 'turn/start', { turn: 2 });
-  await until(() => f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').length >= 2);
-  assert.ok(f.rpcs.slice(offset).filter(r => r.method === 'thread.activity').every(r => r.params.sessionId === nextSessionId));
-});
-
-test('DSH exposes session tools and distinct schemas only to their owning Agent', async t => {
-  const { f, ctx, agent } = await setup(t);
-  const tool = { name: 'routine_lookup', description: 'First chat', inputSchema: { type: 'object' } };
-  const groupChatId = 'abcdef123456abcdef123456';
-  const otherId = stableExternalAgentThreadId(groupChatId, teamId);
-  const otherSession = 'abcdefabcdefabcdefabcdef';
-  const other = { groupChatId, agentThreadId: otherId, sessionId: otherSession };
-  let followups = 1;
-  const send = async (frame = message()) => {
-    f.send(frame);
-    followups++;
-    await until(() => ctx.calls.followup.length === followups);
+  const globalSendCalls = [];
+  const globalSendMessage = {
+    name: 'send_message',
+    description: 'DSH built-in @deepseek-ai/dsh-tool-subagent-control send_message',
+    parameters: {
+      type: 'object',
+      properties: { agent_id: { type: 'string' }, message: { type: 'string' } },
+      required: ['agent_id', 'message'],
+    },
+    output: { schema: {}, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute(args) {
+      globalSendCalls.push(args);
+      return 'global-subagent-send';
+    },
   };
-  await send({ ...message(), tools: [{ ...tool, name: 'send_message' }, tool] });
-  await send({ ...message(), ...other, tools: [{ ...tool, description: 'Second chat', inputSchema: { type: 'object', required: ['id'] } }] });
-  const scoped = ctx.scopedTools.get(agent.id), otherScoped = ctx.scopedTools.get(otherId);
-  const first = scoped.get(tool.name), second = otherScoped.get(tool.name), otherAgent = ctx.agents.get(otherId);
-  assert.deepEqual([...scoped.keys()], [tool.name]);
-  assert.equal(ctx.toolDefinitions.get('send_message').definition.description, contract.tools[0].description);
-  assert.equal(first.definition.description, 'First chat');
-  assert.equal(second.definition.description, 'Second chat');
-  assert.deepEqual(second.definition.parameters.required, ['id']);
-  assert.equal(first.config.when({ agent: otherAgent }), false);
-  await assert.rejects(first.definition.execute({}, { agent: otherAgent }), /does not own/);
-  await send();
-  assert.equal(scoped.get(tool.name), first);
-  await second.definition.execute({ id: 1 }, { agent: otherAgent, callId: 'other-call' });
-  assert.deepEqual(f.rpcs.find(r => r.params.name === tool.name).params, { sessionId: otherSession, toolCallId: 'other-call', name: tool.name, arguments: { id: 1 } });
-  await send({ ...message(), tools: [] });
-  assert.equal(scoped.size, 0);
-  await assert.rejects(first.definition.execute({}, { agent }), /Unknown collaboration tool/);
-  await send({ ...message(), tools: [tool] });
-  const cancel = { ...message(), type: 'thread.cancel', reason: 'user_aborted' };
-  f.send(cancel);
-  await until(() => f.frames.some(r => r.type === 'ack' && r.deliveryId === cancel.deliveryId));
-  await send();
-  assert.equal(scoped.size, 0);
-  assert.equal(otherScoped.get(tool.name), second);
+
+  const mock = createMockHost({ globalTools: [globalSendMessage] });
+  const host = new NiaTeamsHost(mock.ctx, { cwd: f.dir }, f.credentials);
+  const sup = startSupervisor(f, host);
+  t.after(() => sup.close());
+
+  await until(() => f.sseClients.size === 1, 'SSE open');
+  f.pushSse('dispatch', {
+    sessionId: sessionId1,
+    turnId: 'turn-shadow',
+    eventSeq: 0,
+    deliveries: [{ id: 'd1', messageId: 'm1', text: 'Send to GroupChat' }],
+  });
+
+  await until(() => mock.agents.has(sessionId1), 'Nia agent created');
+  const niaAgent = mock.agents.get(sessionId1);
+
+  // Global send_message remains untouched for non-Nia DSH agents
+  assert.equal(mock.globalTools.get('send_message'), globalSendMessage);
+  const nonNiaAgent = { id: 'other-dsh-agent', session: { id: 'other-dsh-agent' } };
+  const nonNiaRes = await mock
+    .resolveTool(nonNiaAgent, 'send_message')
+    .execute({ agent_id: 'sub-1', message: 'ping' }, { agent: nonNiaAgent, callId: 'g-1', signal: new AbortController().signal });
+  assert.equal(nonNiaRes, 'global-subagent-send');
+  assert.equal(globalSendCalls.length, 1);
+
+  // Nia agent resolves its scoped send_message (shadowing global) and invokes /api/bridge/tool-call
+  const niaSendTool = mock.resolveTool(niaAgent, 'send_message');
+  assert.notEqual(niaSendTool, globalSendMessage);
+  const niaRes = await niaSendTool.execute(
+    { content: 'Hello Nia GroupChat' },
+    { agent: niaAgent, callId: 'nia-send-1', signal: new AbortController().signal },
+  );
+  assert.equal(niaRes, 'nia:send_message:Hello Nia GroupChat');
+  assert.equal(globalSendCalls.length, 1);
+  assert.ok(
+    f.toolCalls.some(
+      c => c.sessionId === sessionId1 && c.name === 'send_message' && c.arguments.content === 'Hello Nia GroupChat',
+    ),
+  );
+
+  // Dynamic catalog refresh adds new eager tool and removes dropped eager tool in this agent's scope
+  f.contract = {
+    ...f.contract,
+    tools: [
+      f.contract.tools[0], // keep send_message, drop chat_history
+      {
+        name: 'update_group_chat_title',
+        description: 'Update GroupChat title',
+        inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+        namespace: 'nia',
+        deferLoading: false,
+      },
+    ],
+  };
+  await mock
+    .resolveTool(niaAgent, 'nia_search_tools')
+    .execute({}, { agent: niaAgent, callId: 'refresh-1', signal: new AbortController().signal });
+  const scopedTools = mock.agentTools.get(sessionId1);
+  assert.equal(scopedTools.has('send_message'), true);
+  assert.equal(scopedTools.has('update_group_chat_title'), true);
+  assert.equal(scopedTools.has('chat_history'), false);
+
+  // Closing supervisor + host releases all per-agent tool & hook disposers while keeping global send_message intact
+  await sup.close();
+  assert.equal(scopedTools.size, 0);
+  assert.equal(mock.agentHooks.get(sessionId1).get('system-prompt/assemble')?.length ?? 0, 0);
+  assert.equal(mock.globalTools.get('send_message'), globalSendMessage);
+  assert.equal(mock.warnings.length, 0);
 });

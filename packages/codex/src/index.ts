@@ -1,3 +1,2 @@
-export * from './host.js';
-export * from './app-server.js';
-export * from './threads.js';
+export { createCodexAdapter } from './adapter.js';
+export type { CodexAdapterOptions } from './adapter.js';

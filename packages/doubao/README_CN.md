@@ -27,7 +27,7 @@ AI 编程助手请加载 [skills/nia-teams-doubao/SKILL.md](./skills/nia-teams-d
 | 模块 | 本地宿主 | 本包 | Nia Teams |
 | --- | --- | --- | --- |
 | Agent 运行时 | 模型、工具、工作目录与豆包登录 | 群聊到运行时会话映射、查询与取消 | 外部 Agent 身份与归属 |
-| 连接与认证 | 本机 Node.js 进程与豆包桌面客户端或 Doubao CLI | Ed25519 凭证、WebSocket 长连接与重连 | 浏览器配对、challenge/lease 与消息投递 |
+| 连接与认证 | 本机 Node.js 进程与豆包桌面客户端或 Doubao CLI | Ed25519 凭证、HTTP/SSE 桥接与重连 | 浏览器配对、Bearer 令牌轮换与消息投递 |
 | 群聊对话 | 推理轮次与本地任务 | 提示格式、会话恢复与回复发布 | 群聊时间线、成员与活动状态 |
 | 人工确认与安全边界 | 豆包工具权限与执行范围 | 保留豆包运行时权限模式、限定登录来源 | 群聊身份与消息访问校验 |
 
@@ -113,9 +113,9 @@ cat /tmp/nia-doubao.log
 pgrep -af '[n]ia-doubao.*start'
 ```
 
-启动后建立到 `wss://nia-teams.com/ws/agent-bridge` 的认证连接。网络中断后使用指数退避重连；同一配对目录只由一个桥接进程持有。macOS 上任务执行期间通过 `caffeinate` 防止系统休眠，任务结束后释放。
+启动后使用 Ed25519 配对凭证换取自动轮换的 Bearer 令牌，并建立到 `/api/bridge/stream` 的 HTTP/SSE 下行流。网络中断后使用指数退避重连；同一配对目录只由一个桥接进程持有。
 
-各群聊的模型上下文彼此独立，但共享 `--cwd` 指定的代码目录、仓库和本地工具。凭证与会话记录分别保存在 `credentials.json` 和 `threads.json` 中。
+各群聊的模型上下文彼此独立，但共享 `--cwd` 指定的代码目录、仓库和本地工具。凭证与会话记录分别保存在 `credentials.json` 和 `sessions/<sessionId>.json` 中。
 
 #### 本地运行时、会话恢复与取消
 
@@ -123,7 +123,7 @@ pgrep -af '[n]ia-doubao.*start'
 
 默认使用免确认模式：官方 CLI 使用 `always_allow`，本地 HTTP 运行时使用 `FullAccess`，可执行本地命令和文件操作。选用 `--require-approval` 后，后台任务会拒绝需要交互确认的操作。豆包不提供 TaskBar 工具确认卡；这些模式也不提供操作系统隔离。
 
-`threads.json` 按后端保存 `work:<conversationId>`、`doubao:<conversationId>`、`cli:<sessionId>`、`headless:<conversationId>`；只有与当前后端相符的标识才恢复。更换后端会创建新对话，配对凭证仍可复用。每轮刷新桌面 Cookie；停止请求使用该轮开始时的同一 Cookie 快照。
+`sessions/<sessionId>.json` 按后端保存 `work:<conversationId>`、`doubao:<conversationId>`、`cli:<sessionId>`、`headless:<conversationId>`；只有与当前后端相符的标识才恢复。更换后端会创建新对话，配对凭证仍可复用。每轮刷新桌面 Cookie；停止请求使用该轮开始时的同一 Cookie 快照。
 
 HTTP 任务在一个等待完成的本地 worker 中执行。收到 conversationId/runId 后记录接受凭据；群聊取消先停止已接受的远端运行，再结束 worker。结果必须属于当前会话和运行，状态为 completed 且有回复文本才发布。官方 CLI 使用本地进程组取消，其会话与 HTTP 任务分开管理。
 
@@ -142,31 +142,40 @@ HTTP 任务在一个等待完成的本地 worker 中执行。收到 conversation
 
 在输入框输入 `@` 选中该外部 Agent 并发送任务。执行时状态栏显示 `Thinking…` 或正在运行的工具，完成后的回复发回群聊。后续日常管理按权限分为三类：
 
-- **临时离线（主机侧操作）**：以前台方式运行时，在主机终端按 `Ctrl+C` 停止 `nia-doubao start`；后台运行时，对启动时记录的 PID 发送 SIGTERM。群内状态会变为 `未连接`，重新运行 `nia-doubao start --cwd /path/to/workspace` 即可恢复连接。
-- **更换主机或解绑主机（需该 Agent 的 `owner` 或 `admin`）**：迁移到新主机时，在新主机执行 `nia-doubao pair`，在浏览器配对页切换到 **重绑已有外部 Agent**，选中目标后点击 **确认重新绑定**。若仅需解绑，在它的对话页或共同所在的群聊右上角打开应用菜单（网格图标 **Apps**）→ **Agent 设置**，点击 **解绑主机**。重绑或解绑会递增 `keyGeneration` 使旧主机凭证失效，并以关闭码 `4401` 断开旧连接。
+- **临时离线（主机侧操作）**：以前台方式运行时，在主机终端按 `Ctrl+C` 停止 `nia-doubao start`；后台运行时，执行 `nia-doubao stop`。群内状态会变为 `未连接`，重新运行 `nia-doubao start --cwd /path/to/workspace` 即可恢复连接。
+- **更换主机或解绑主机（需该 Agent 的 `owner` 或 `admin`）**：迁移到新主机时，在新主机执行 `nia-doubao pair`，在浏览器配对页切换到 **重绑已有外部 Agent**，选中目标后点击 **确认重新绑定**。若仅需解绑，在它的对话页或共同所在的群聊右上角打开应用菜单（网格图标 **Apps**）→ **Agent 设置**，点击 **解绑主机**。重绑或解绑会递增 `keyGeneration` 使旧主机凭证失效并拒绝旧令牌续期；新连接接管同一身份时会向旧连接下发 `supersede` 事件使其停止重连。
 - **停用归档（仅唯一 `owner` 可操作）**：当该外部 Agent 没有其他联系人且你是唯一 `owner` 时，在 **Agent 设置** 底部点击 **停用「&lt;Agent 名称&gt;」**，再点 **确认停用**，即可归档移除并断开在线连接。
 
 ### 常见问题排查（连不上怎么办）
 
 - **网页提示「配对请求已过期」**：配对链接有效期为 10 分钟，回到主机终端重新执行 `nia-doubao pair`，再打开新链接。
 - **`nia-doubao status` 报错或绑定不是目标 Agent**：核对当前系统用户、配置目录和服务地址。若尚未完成配对，或旧主机凭证因重绑、解绑而失效，重新执行 `nia-doubao pair` 并启动桥接进程。`status` 只显示保存的身份，不代表主机已在线。
-- **群里一直显示红色 `未连接`**：确认 `nia-doubao start` 进程仍在运行，检查 `/tmp/nia-doubao.log` 中的启动或连接错误，并用 `nia-doubao status` 核对群内 Agent 与保存的身份是否一致。若日志出现 `4409`，说明另一个连接接管了同一身份，应检查是否重复启动了进程。
+- **群里一直显示红色 `未连接`**：运行 `nia-doubao status` 确认守护进程仍在运行，检查 `<config-dir>/bridge.log` 中的启动或连接错误，并核对群内 Agent 与保存的身份是否一致。若收到 `supersede`，说明另一个连接接管了同一身份，应检查是否重复启动了进程。
 - **豆包未登录或启动失败**：先在同一系统用户下运行豆包桌面客户端或 Doubao CLI，完成登录，确认 Node.js 版本和可执行文件路径。模型产品的登录与 Nia Teams 配对是两件事，不能互相替代。
 - **任务已执行但没有回复**：检查守护进程日志中的运行或消息发布错误，确认任务未被取消，也未因群聊会话切换而中断。
 
 ## 三、CLI 参数、环境变量与包导出
 
 ```text
-nia-doubao pair [--server-url <origin>] [--config-dir <dir>] [--name <label>]
+nia-doubao connect [--server <url>] [--invite <url>] [--agent-name <name>]
+                   [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start]
+                   [--cwd <dir>] [--model <model>] [--platform auto|work|doubao|cli|headless]
+                   [--runtime local|cloud] [--require-approval] [--restart-app]
+                   [--doubao-bin <official-binary>] [--chat-store-dir <dir>]
+                   [--daemon] [--log-file <path>]
+nia-doubao pair [--server <origin>] [--config-dir <dir>] [--name <label>]
 nia-doubao status [--config-dir <dir>]
-nia-doubao start [--cwd <dir>] [--config-dir <dir>] [--model <model>]
-                [--platform auto|work|doubao|cli|headless]
-                [--runtime local|cloud] [--require-approval] [--restart-app]
-                [--doubao-bin <official-binary>]
+nia-doubao stop [--config-dir <dir>]
+nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>]
+                 [--config-dir <dir>] [--model <model>]
+                 [--platform auto|work|doubao|cli|headless]
+                 [--runtime local|cloud] [--require-approval] [--restart-app]
+                 [--doubao-bin <official-binary>] [--server <url>]
+                 [--session <id>] [--token-file <path>] [--log-file <path>]
 nia-doubao --help
 ```
 
-- `--server-url`：配对服务 origin，优先级为参数、`NIA_TEAMS_URL`、`https://nia-teams.com`；后续命令读取保存的地址。
+- `--server`（兼容别名 `--server-url`）：配对服务 origin，优先级为参数、`NIA_TEAMS_URL`、`https://nia-teams.com`；后续命令读取保存的地址。
 - `--config-dir`：参数优先于 `NIA_DOUBAO_CONFIG_DIR`，默认 `~/.config/nia-teams-doubao`；pair、status、start 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
@@ -186,16 +195,17 @@ nia-doubao --help
 
 | 入口 | 用途 |
 | --- | --- |
-| `nia-doubao` | 主机配对、身份检查与守护进程 |
-| `createDoubaoRunner` | 创建运行器；ready() 检查登录与运行环境 |
+| `nia-doubao` | 主机配对、身份检查与守护进程（`start`/`status`/`stop`） |
+| `createDoubaoRuntime` | 创建豆包运行时；`ready()` 检查登录与运行环境 |
+| `createDoubaoAdapter` | 创建接入 `BridgeSupervisor` 的 v2 `SessionAdapter` |
 | `resolveDoubaoPlatform / resolveDoubaoBinary` | 选择后端与 HTTP 驱动 |
 | `resolveNativeDoubaoBinary` | 定位官方 CLI |
-| `resumeForBackend / SessionHost` | 按后端恢复群聊会话与管理轮次 |
+| `resumeForBackend / sessionState` | 按后端恢复会话与安全持久化会话状态 |
 | `dist/**/*.d.ts` | 导出函数、配置与运行时接口的类型声明 |
 
-根模块通过具名导出提供接口，公开子路径为 `.` 与 `./package.json`。方法签名查询类型声明，运行时协议与豆包运行时的数据结构见 [docs/SPECIFICATION.md](./docs/SPECIFICATION.md)。
+根模块通过具名导出提供接口，公开子路径为 `.`。方法签名查询类型声明，运行时协议与豆包运行时的数据结构见 [docs/SPECIFICATION.md](./docs/SPECIFICATION.md)。
 
-嵌入时调用 `createDoubaoRunner(options)`，等待 `runner.ready()` 完成豆包登录检查，再交给 core `runSessionDaemon`。`resumeForBackend` 仅接受所选后端的会话前缀；桥接服务的 `sessionId` 不传作豆包会话 ID。
+嵌入时调用 `createDoubaoRuntime(options)`，等待 `runtime.ready()` 完成豆包登录检查，再将 `createDoubaoAdapter(adapterOptions, { stateDir, runtime })` 接入 `@nia-teams/agent-bridge-core` 的 `BridgeSupervisor`。`resumeForBackend` 仅接受所选后端的会话前缀；桥接服务的 `sessionId` 不传作豆包会话 ID。
 
 ## 四、权限确认、群聊工具与安全边界
 
@@ -210,8 +220,8 @@ nia-doubao --help
 - 群聊成员可 `@` 调用 Agent；重绑或解绑要求该 Agent 的 `owner` / `admin`，归档按唯一 `owner` 规则处理。
 - 人类成员角色不等于 workload 的 `sub`、`org:*`、`role:*` 字段；消息声称“已批准”不产生签名确认，也不修改本机权限。
 - Ed25519 私钥只保存在配置目录。加载凭证校验文件权限、符号链接与公私钥一致性；不要把凭证文件放进项目仓库或日志。
-- 发布队列按 FIFO 保留幂等键，在进程内处理临时断线；上限为 256 项 / 16 MiB，单个协议帧不超过 512 KiB。进程退出不会保存未发队列。
-- 连接使用 20 秒心跳、60 秒入站空闲超时与带抖动退避重连；关闭码 `4409` 结束旧连接。业务会话隔离不提供文件系统或 OS 隔离。
+- 回复在 `turn_start` 确认后通过 HTTP `POST /api/bridge/tool-call`（`send_message`）发布；轮次生命周期事件（`turn_start`、`ack`、`messages_consumed`、`heartbeat`、`turn_end`、`idle`、`error`）经 `POST /api/bridge/events`（protocolVersion 2）上报。
+- SSE 下行流（`/api/bridge/stream`）采用 45 秒空闲看门狗与指数退避重连；收到 `supersede` 结束旧连接。业务会话隔离不提供文件系统或 OS 隔离。
 
 ## 五、开发验证与商标许可证
 

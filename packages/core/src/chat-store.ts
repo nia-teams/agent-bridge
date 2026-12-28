@@ -1,15 +1,18 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applyPatch, jsonObject, matches, nonempty, unsigned, validPaths } from './chat-patch.js';
 import { downloadFile, inspect, safeName } from './file-transfer.js';
 import { assertAllowedTransferUrl } from './http.js';
-import { MAX_FRAME_BYTES } from './rpc-frame.js';
 import type { ChatErrorCode, ChatMessage, ChatRequest, ChatResult } from './types.js';
-import { ORIGIN_DEADLINE_MS, originFailure, originLimiter, streamOriginFile, untilAbort } from './workspace.js';
+import { ORIGIN_DEADLINE_MS, originFailure, originLimiter, streamOriginFile, untilAbort, windowsAbsolute } from './workspace.js';
 
+const hostPlatform = process.platform;
+const { dirname, isAbsolute, join, relative, resolve, sep } = hostPlatform === 'win32' ? win32 : posix;
+
+const MAX_FRAME_BYTES = 512 * 1024;
 const DOWNLOAD_DEADLINE_MS = 90_000;
 const DOWNLOAD_ATTEMPT_MS = 25_000;
 const DOWNLOAD_RETRY_DELAYS_MS = [500, 2_000];
@@ -104,7 +107,7 @@ function parseRequest(value: Record<string, unknown>, serverUrl: string): Prepar
       break;
     case 'chat.read_attachment':
       pathId(value.attachmentId);
-      requireValue(nonempty(value.uploadUrl) && unsigned(value.maxBytes));
+      requireValue(nonempty(value.uploadUrl) && value.uploadUrl.trim().length > 0 && unsigned(value.maxBytes));
       break;
   }
   return value as unknown as PreparedRequest;
@@ -113,7 +116,7 @@ function parseRequest(value: Record<string, unknown>, serverUrl: string): Prepar
 type LogRecord = { op: 'append'; seq: number; message: ChatMessage }
   | { op: 'patch'; id: string; patch: Record<string, unknown>; updatedAt: string };
 interface Index { messages: ChatMessage[]; ids: Map<string, number>; keys: Map<string, number> }
-interface WakeupSlice {
+export interface WakeupSlice {
   afterSeq?: number;
   throughSeq?: number;
   triggerMessageId?: string;
@@ -206,7 +209,7 @@ async function loadIndex(file: FileHandle): Promise<Index> {
   if (truncateAt !== undefined) { await file.truncate(truncateAt); await file.sync(); }
   return index;
 }
-// Reserve room for the WS result envelope (including the validated requestId).
+// Reserve room for the result envelope (including the validated requestId).
 const MESSAGE_BUDGET = MAX_FRAME_BYTES - 4096;
 function messageSize(message: ChatMessage): number { return Buffer.byteLength(JSON.stringify(message)); }
 async function appendRecord(path: string, entry: LogRecord): Promise<void> {
@@ -233,7 +236,8 @@ export class ChatStore {
   private readonly runRead = originLimiter();
   private readonly runDownload = originLimiter();
   constructor(private readonly configuredDir: string, private readonly serverUrl: string,
-    private readonly shutdown: AbortSignal, private readonly report: (error: Error) => void) {
+    private readonly shutdown: AbortSignal, private readonly report: (error: Error) => void,
+    private readonly fetchImpl?: typeof fetch) {
     this.configuredDir = resolve(configuredDir);
   }
   initialize(): Promise<string> {
@@ -245,9 +249,13 @@ export class ChatStore {
   }
   async excludesWorkspaceTarget(path: string): Promise<boolean> {
     const root = await this.initialize();
-    const comparable = (name: string) => process.platform === 'linux' ? name : name.toLowerCase();
-    const fromRoot = relative(comparable(root), comparable(path));
-    return fromRoot === '' || (!fromRoot.startsWith('..' + sep) && fromRoot !== '..' && !fromRoot.startsWith(sep));
+    const base = hostPlatform === 'win32' ? windowsAbsolute(root) : root;
+    const target = hostPlatform === 'win32' ? windowsAbsolute(path) : path;
+    if (target === undefined) return true;
+    if (base === undefined) return false;
+    const comparable = (name: string) => hostPlatform === 'linux' ? name : name.toLowerCase();
+    const fromRoot = relative(comparable(base), comparable(target));
+    return fromRoot === '' || (!fromRoot.startsWith('..' + sep) && fromRoot !== '..' && !isAbsolute(fromRoot));
   }
   private async groupPath(id: string, create: boolean): Promise<string> {
     const root = await this.initialize();
@@ -335,7 +343,7 @@ export class ChatStore {
     const close = () => closed ??= file.close();
     const closeEarly = () => { void close().catch(() => {}); };
     signal.addEventListener('abort', closeEarly, { once: true });
-    try { signal.throwIfAborted(); await streamOriginFile(file, url, request.maxBytes, signal, closeEarly); }
+    try { signal.throwIfAborted(); await streamOriginFile(file, url, request.maxBytes, signal, closeEarly, this.fetchImpl); }
     finally { signal.removeEventListener('abort', closeEarly); await close(); }
   }
   private async downloadAttachment(groupChatId: string, { attachmentId, name, url }: DownloadPlan, signal: AbortSignal): Promise<void> {
@@ -351,7 +359,7 @@ export class ChatStore {
       } else {
         signal.throwIfAborted();
         // downloadFile owns its temporary file. Never roll back a published destination.
-        await downloadFile(url, path, signal);
+        await downloadFile(url, path, signal, undefined, this.fetchImpl);
       }
     } catch (error) {
       if (createdDir) {

@@ -1,190 +1,585 @@
-import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { generateKeyPairSync, verify, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WebSocketServer } from 'ws';
-import { createWorkloadOidcProvider, generateTestRsaKeyPair, signTestConfirmationToken } from '@nia-teams/mcp-sdk/testing';
-import { stableExternalAgentThreadId, saveCredentials } from '../dist/index.js';
+import { verify } from 'node:crypto';
+import {
+  challengeMessage,
+  generateEd25519KeyPair,
+  registrationMessage,
+  saveCredentials,
+} from '@nia-teams/agent-bridge-core';
+import { confirmationFixture } from '../../core/test/confirmation-fixture.mjs';
 
-export const contract = { systemPrompt: 'Server collaboration policy: publish replies using send_message. Silent turns receive server reminders.', tools: [{ name: 'send_message', description: 'Server send description', inputSchema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] } }, { name: 'chat_history', description: 'Server history description', inputSchema: { type: 'object', properties: { limit: { type: 'integer' }, offset: { type: 'integer' } } } }] };
-export const teamId = '0123456789abcdef01234567';
-export const sessionId = '123456789abcdef012345678';
-export const groupChatId = '23456789abcdef0123456789';
-export const userId = '3456789abcdef0123456789a';
-export const agentThreadId = stableExternalAgentThreadId(groupChatId, teamId);
-export async function until(predicate, label = 'condition', timeout = 4000) {
-  const end = Date.now() + timeout;
-  while (!predicate()) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`);
-    await new Promise(resolve => setTimeout(resolve, 5));
+export const teamId = 'a'.repeat(24);
+export const groupChatId = 'b'.repeat(24);
+export const sessionId1 = '1'.repeat(24);
+export const sessionId2 = '2'.repeat(24);
+
+export async function until(check, label, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 15));
   }
-}
-export function message(content = 'Hello', deliveryId = randomUUID()) {
-  const id = randomUUID();
-  return { type: 'thread.message', protocolVersion: 3, deliveryId, groupChatId, sessionId, agentThreadId, reason: 'message',
-    groupChat: { title: 'Project chat', url: 'https://nia-teams.com/chat/example', members: [{ kind: 'human', id: userId, name: 'Alex' }] },
-    invokedBy: { userId, userName: 'Alex' }, triggerMessageId: id,
-    messages: [{ id, kind: 'human', authorId: userId, authorName: 'Alex', content, createdAt: new Date().toISOString() }],
-  };
-}
-// SDK 0.1.0 exports a provider factory, not a createMockOidcProvider convenience function.
-export async function createMockOidcProvider(issuer) {
-  return createWorkloadOidcProvider({ issuer, audience: 'nia-teams-workload', tokenTtlSeconds: 120, activeKey: await generateTestRsaKeyPair() });
-}
-export async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'nia-dsh-test-'));
-  const sockets = new Set();
-  const wss = new WebSocketServer({ noServer: true });
-  const challenges = new Map(); const leases = new Set();
-  const fixture = { dir, sockets, rpcs: [], frames: [], requests: [], starts: [], connections: 0, pendingPolls: 1, holdRpc: new Set(), credentials: undefined };
-  const server = createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url, fixture.url);
-      let body;
-      if (req.method === 'POST') {
-        const parts = []; for await (const part of req) parts.push(part);
-        body = JSON.parse(Buffer.concat(parts).toString());
-      }
-      fixture.requests.push({ path: url.pathname, body });
-      const reply = value => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
-      if (url.pathname === '/oauth2/jwks') return reply(await fixture.provider.getJwks());
-      if (url.pathname === '/api/agent-bridge/pairing/start') {
-        assert.match(body.publicKey, /^-----BEGIN PUBLIC KEY-----/);
-        assert.ok(body.registrationNonce.length >= 16);
-        fixture.registration = body; fixture.starts.push(body);
-        return reply({ pairingId: 'pair-id', pairingCode: 'A1B2C3D4', expiresInSeconds: 600, verificationUrl: `${fixture.url}/api/agent-bridge/pair?code=A1B2C3D4` });
-      }
-      if (url.pathname === '/api/agent-bridge/pairing/status') {
-        assert.equal(url.searchParams.get('reference'), 'pair-id');
-        if (fixture.pairStatus) return reply({ status: fixture.pairStatus });
-        if (fixture.pendingPolls-- > 0) return reply({ status: 'pending', pairingId: 'pair-id', pairingCode: 'A1B2C3D4' });
-        return reply({ status: 'approved', pairingId: 'pair-id', teamId, approvedByUserId: userId, agentSlug: 'helper', agentName: 'Helper', issuer: fixture.url });
-      }
-      if (url.pathname === '/api/agent-bridge/pairing/complete') {
-        assert.equal(body.pairingReference, 'pair-id');
-        const bytes = `nia-agent-bridge-register-v1\npair-id\n${teamId}\n${fixture.registration.registrationNonce}\n${userId}`;
-        assert.ok(verify(null, Buffer.from(bytes), fixture.registration.publicKey, Buffer.from(body.signature, 'base64')));
-        return reply({ ok: true, teamId, agentSlug: 'helper', agentName: 'Helper', keyGeneration: 1, issuer: fixture.url });
-      }
-      if (url.pathname === '/api/agent-bridge/challenge') {
-        assert.deepEqual(body, { teamId });
-        const challenge = { challengeId: randomUUID(), teamId, keyGeneration: fixture.keyGeneration ?? 1, nonce: randomUUID(), expiresInSeconds: 120 };
-        challenges.set(challenge.challengeId, challenge); return reply(challenge);
-      }
-      if (url.pathname === '/api/agent-bridge/lease') {
-        assert.equal(body.teamId, teamId);
-        const challenge = challenges.get(body.challengeId); assert.ok(challenge);
-        const bytes = `nia-agent-bridge-auth-v1\n${challenge.challengeId}\n${teamId}\n${challenge.keyGeneration}\n${challenge.nonce}`;
-        assert.ok(verify(null, Buffer.from(bytes), fixture.credentials.publicKeyPem, Buffer.from(body.signature, 'base64')));
-        challenges.delete(body.challengeId);
-        const lease = randomUUID(); leases.add(lease);
-        return reply({ lease, expiresInSeconds: 60, gatewayUrl: `${fixture.url.replace('http:', 'ws:')}/ws/agent-bridge`, issuer: fixture.url });
-      }
-      res.statusCode = 404; res.end();
-    } catch (error) { fixture.serverError = error; res.statusCode = 500; res.end('test server failed'); }
-  });
-  server.on('upgrade', (req, socket, head) => {
-    if (req.url !== '/ws/agent-bridge') { socket.destroy(); return; }
-    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
-  });
-  await new Promise(resolve => server.listen(0, 'localhost', resolve));
-  fixture.url = `http://localhost:${server.address().port}`;
-  fixture.provider = await createMockOidcProvider(fixture.url);
-  const keys = generateKeyPairSync('ed25519');
-  fixture.credentials = { serverUrl: fixture.url, teamId, agentSlug: 'helper', agentName: 'Helper', issuer: fixture.url, keyGeneration: 1, hostLabel: 'test host', publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString().trim(), privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), pairedAt: new Date().toISOString() };
-  await saveCredentials(fixture.credentials, dir);
-  fixture.send = frame => { assert.ok(fixture.socket); fixture.socket.send(JSON.stringify(frame)); };
-  fixture.confirm = async (card, { tamper = false, decision = 'approved', claims } = {}) => {
-    const token = await signTestConfirmationToken(fixture.provider, { server: 'agent-bridge', tool: card.params.verifyToolName,
-      arguments: tamper ? { ...card.params.verifyArguments, altered: true } : card.params.verifyArguments, cardId: card.params.cardId, claims,
-    });
-    fixture.send({ type: 'card.action', protocolVersion: 3, deliveryId: randomUUID(), sessionId: card.params.sessionId, groupChatId, agentThreadId,
-      cardId: card.params.cardId, decision, clickedBy: { userId, name: 'Alex', teamRole: 'member' }, _meta: { 'nia/confirmationToken': token } });
-  };
-  wss.on('connection', ws => {
-    sockets.add(ws); fixture.connections++;
-    ws.on('close', () => sockets.delete(ws));
-    ws.on('message', async bytes => {
-      const frame = JSON.parse(bytes.toString()); fixture.frames.push(frame);
-      if (frame.type === 'hello') {
-        assert.equal(frame.protocolVersion, 3); assert.equal(frame.teamId, teamId); assert.ok(leases.delete(frame.lease));
-        fixture.socket = ws;
-        const ready = () => {
-          ws.send(JSON.stringify({ type: 'ready', ...contract, protocolVersion: 3, connectionGeneration: randomUUID(), agent: { teamId, slug: 'helper', name: 'Helper' }, issuer: fixture.url, ...fixture.readyOverrides }));
-          fixture.onReady?.(ws);
-        };
-        if (fixture.holdReady) fixture.waitingReady = ready; else ready();
-      } else if (frame.type === 'rpc.request') {
-        fixture.rpcs.push(frame);
-        if (fixture.handleRpc?.(frame, ws)) return;
-        if (fixture.holdRpc.has(frame.method)) return;
-        const result = frame.method === 'group_chat.history' ? { text: 'Earlier chat' } : (frame.method === 'tool.call' && frame.params.name === 'chat_history') ? { content: 'Earlier chat' } : frame.method === 'card.upsert' ? { cardId: frame.params.cardId, status: 'pending' } : { ok: true, published: true };
-        ws.send(JSON.stringify({ type: 'rpc.response', protocolVersion: 3, requestId: frame.requestId, ok: true, result }));
-        fixture.onRpc?.(frame);
-      } else if (frame.type === 'heartbeat') ws.send(JSON.stringify({ type: 'heartbeat', protocolVersion: 3, at: Date.now() }));
-    });
-  });
-  t.after(async () => {
-    for (const ws of sockets) ws.terminate();
-    await new Promise(resolve => wss.close(resolve));
-    server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    if (fixture.serverError) throw fixture.serverError;
-  });
-  return fixture;
+  throw new Error(`Timed out waiting for ${label}`);
 }
 
-export function hostContext({ resume = false, resumeError } = {}) {
-  const listeners = new Map(); const registry = new Map(); const parents = new Map();
-  const tools = new Map(), scopedTools = new Map(); const options = new Map(); const calls = { create: [], resume: [], followup: [], steer: [], cancelled: [], disposed: [], warnings: [] };
-  const makeHandle = id => {
-    const agent = { id, session: { id }, followup: message => calls.followup.push({ id, message }), steer: message => calls.steer.push({ id, message }), cancel: () => calls.cancelled.push(id) };
-    registry.set(id, agent);
-    return { agent, dispose: async () => { registry.delete(id); calls.disposed.push(id); } };
+export async function readJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+}
+
+export async function bridgeFixture(t, options = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'nia-dsh-v2-'));
+  const keys = generateEd25519KeyPair();
+  const oidc = confirmationFixture();
+  const requests = [];
+  const sseClients = new Set();
+  const events = [];
+  const toolCalls = [];
+  const cardUpserts = [];
+  const cardCancels = [];
+  const challenges = new Map();
+  const pairings = new Map();
+  let pairStatus = 'approved';
+  let eventSeq = 0;
+  let failChallengesRemaining = options.failChallenges ?? 0;
+  let contract = options.contract ?? {
+    systemPrompt: 'Follow Nia Teams GroupChat rules.',
+    tools: [
+      {
+        name: 'send_message',
+        description: 'Send a message to the GroupChat.',
+        inputSchema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] },
+        namespace: 'nia',
+        deferLoading: false,
+      },
+      {
+        name: 'chat_history',
+        description: 'Read recent GroupChat messages.',
+        inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
+        namespace: 'nia',
+        deferLoading: false,
+      },
+    ],
+    eventSeq: 0,
+    teamId,
+    groupChatId,
   };
-  const setupHandle = async (id, setup) => {
-    const handle = makeHandle(id), effects = [], localTools = new Map();
-    scopedTools.set(id, localTools);
-    const agentCtx = {
-      inject: (_names, callback) => callback(agentCtx),
-      effect: body => effects.push(body()),
-      tools: {
-        register(definition, config) {
-          assert.ok(!localTools.has(definition.name));
-          localTools.set(definition.name, { definition, config });
-          return () => localTools.delete(definition.name);
+  let toolHandler = options.toolHandler ?? (async call => ({ content: `ok:${call.name}` }));
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = url.pathname;
+
+    if (req.method === 'GET' && path === '/api/bridge/stream') {
+      requests.push({ method: req.method, path, query: url.search });
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      res.write(': connected\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    const body = req.method === 'POST' ? await readJson(req) : undefined;
+    requests.push({ method: req.method, path, query: url.search, body });
+
+    const json = (status, payload) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+
+    if (path === '/oauth2/jwks') {
+      return json(200, { keys: [oidc.key] });
+    }
+
+    if (path === '/api/agent-bridge/pairing/start') {
+      const pairingId = 'pair-1';
+      pairings.set(pairingId, { publicKey: body.publicKey, registrationNonce: body.registrationNonce });
+      return json(200, {
+        pairingId,
+        pairingCode: 'A1B2C3D4',
+        verificationUrl: `${fixtureObj.url}/bridge/agent-pair/A1B2C3D4`,
+      });
+    }
+
+    if (path === '/api/agent-bridge/pairing/status') {
+      return json(200, {
+        status: fixtureObj.pairStatus,
+        teamId,
+        approvedByUserId: 'c'.repeat(24),
+        pairingId: url.searchParams.get('reference'),
+      });
+    }
+
+    if (path === '/api/agent-bridge/pairing/complete') {
+      const pair = pairings.get(body.pairingReference);
+      const expected = registrationMessage(body.pairingReference, teamId, pair.registrationNonce, 'c'.repeat(24));
+      const ok = verify(null, Buffer.from(expected, 'utf8'), pair.publicKey, Buffer.from(body.signature, 'base64'));
+      if (!ok) return json(401, { error: 'bad signature' });
+      return json(200, {
+        ok: true,
+        teamId,
+        agentSlug: 'helper',
+        agentName: 'Helper',
+        issuer: fixtureObj.url,
+        keyGeneration: 1,
+      });
+    }
+
+    if (path === '/api/agent-bridge/challenge') {
+      if (failChallengesRemaining > 0) {
+        failChallengesRemaining--;
+        return json(503, { error: 'transient outage' });
+      }
+      const challenge = {
+        challengeId: `ch-${challenges.size + 1}`,
+        teamId: body.teamId,
+        keyGeneration: fixtureObj.credentials.keyGeneration,
+        nonce: `nonce-${challenges.size + 1}`,
+        expiresAt: Date.now() + 60_000,
+      };
+      challenges.set(challenge.challengeId, challenge);
+      return json(200, challenge);
+    }
+
+    if (path === '/api/bridge/token') {
+      const ch = challenges.get(body.challengeId);
+      if (!ch) return json(401, { error: 'unknown challenge' });
+      const msg = challengeMessage(ch);
+      const ok = verify(
+        null,
+        Buffer.from(msg, 'utf8'),
+        fixtureObj.credentials.publicKeyPem,
+        Buffer.from(body.signature, 'base64'),
+      );
+      if (!ok) return json(401, { error: 'bad signature' });
+      return json(200, {
+        token: 'bridge-bearer-token-1',
+        expiresAt: Date.now() + 3_600_000,
+      });
+    }
+
+    if (path === '/api/bridge/contract') {
+      return json(200, { ...fixtureObj.contract, issuer: fixtureObj.url });
+    }
+
+    if (path === '/api/bridge/events') {
+      for (const evt of body.events) {
+        events.push({ sessionId: body.sessionId, protocolVersion: body.protocolVersion, ...evt });
+        eventSeq = Math.max(eventSeq, evt.seq);
+      }
+      const lastSeq = body.events.at(-1)?.seq ?? eventSeq;
+      return json(200, { ok: true, ackSeq: lastSeq });
+    }
+
+    if (path === '/api/bridge/tool-call') {
+      toolCalls.push(body);
+      const result = await fixtureObj.toolHandler(body);
+      return json(200, result);
+    }
+
+    if (path === '/api/bridge/cards/upsert') {
+      cardUpserts.push(body);
+      return json(200, { ok: true, cardId: body.cardId, status: 'pending' });
+    }
+
+    if (path === '/api/bridge/cards/cancel') {
+      cardCancels.push(body);
+      return json(200, { ok: true, canceled: true });
+    }
+
+    if (path === '/api/agent-bridge/connect/start') {
+      return json(200, {
+        flowId: 'flow-1',
+        pollSecret: 'secret-poll-token',
+        qrUrl: 'https://open.weixin.qq.com/qr/test',
+        expiresInSeconds: 120,
+      });
+    }
+
+    if (path === '/api/agent-bridge/connect/status') {
+      return json(200, {
+        status: 'complete',
+        userId: 'd'.repeat(24),
+        teamId,
+        agentSlug: 'external-helper',
+        agentName: 'DeepSeek Harness',
+        groupChatId,
+        groupChatTitle: 'Local Chat',
+        handoffUrl: `${fixtureObj.url}/api/agent-bridge/handoff?code=abc`,
+        issuer: fixtureObj.url,
+        keyGeneration: 1,
+      });
+    }
+
+    if (path === '/api/agent-bridge/connect/join-group') {
+      return json(200, {
+        ok: true,
+        userId: 'd'.repeat(24),
+        teamId,
+        agentSlug: 'external-helper',
+        agentName: 'DeepSeek Harness',
+        groupChatId,
+        groupChatTitle: 'Local Chat',
+        handoffUrl: `${fixtureObj.url}/api/agent-bridge/handoff?code=xyz`,
+      });
+    }
+
+    return json(404, { error: 'not found' });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const credentials = {
+    serverUrl: baseUrl,
+    teamId,
+    agentSlug: 'helper',
+    agentName: 'Helper',
+    issuer: baseUrl,
+    keyGeneration: 1,
+    hostLabel: 'test-host',
+    publicKeyPem: keys.publicKeyPem,
+    privateKeyPem: keys.privateKeyPem,
+    pairedAt: new Date().toISOString(),
+  };
+
+  if (options.saveCredentials !== false) {
+    await saveCredentials(credentials, dir);
+  }
+  const tokenFile = join(dir, 'token');
+  await writeFile(tokenFile, 'bridge-bearer-token-1\n', { mode: 0o600 });
+
+  const fixtureObj = {
+    dir,
+    url: baseUrl,
+    tokenFile,
+    credentials,
+    oidc,
+    requests,
+    events,
+    toolCalls,
+    cardUpserts,
+    cardCancels,
+    sseClients,
+    get pairStatus() {
+      return pairStatus;
+    },
+    set pairStatus(v) {
+      pairStatus = v;
+    },
+    get contract() {
+      return contract;
+    },
+    set contract(v) {
+      contract = v;
+    },
+    get toolHandler() {
+      return toolHandler;
+    },
+    set toolHandler(v) {
+      toolHandler = v;
+    },
+    pushSse(eventName, payload) {
+      const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+      for (const client of sseClients) client.write(frame);
+    },
+    signCardConfirmation(cardUpsert, overrides = {}) {
+      return oidc.token(
+        {
+          issuer: baseUrl,
+          cardId: cardUpsert.cardId,
+          tool: cardUpsert.verifyToolName,
+          arguments: cardUpsert.verifyArguments,
         },
+        overrides,
+      );
+    },
+  };
+
+  t.after(async () => {
+    for (const client of sseClients) client.end();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  return fixtureObj;
+}
+
+export function createMockHost(options = {}) {
+  const listeners = new Map();
+  const agents = new Map();
+  const children = new Map();
+  const globalTools = new Map();
+  const agentTools = new Map();
+  const warnings = [];
+  const createdSessions = [];
+  const resumedSessions = [];
+  const disposedSessions = [];
+  const mountedPresets = [];
+  const agentHooks = new Map();
+
+  for (const def of options.globalTools ?? []) {
+    globalTools.set(def.name, def);
+  }
+
+  const on = (event, handler, opts = {}) => {
+    let list = listeners.get(event);
+    if (!list) listeners.set(event, (list = []));
+    if (opts.prepend) list.unshift(handler);
+    else list.push(handler);
+    return () => {
+      const idx = list.indexOf(handler);
+      if (idx >= 0) list.splice(idx, 1);
+    };
+  };
+
+  const emit = (event, ...args) => {
+    for (const handler of [...(listeners.get(event) ?? [])]) {
+      handler(...args);
+    }
+  };
+
+  const waterfall = async (event, arg, fallback) => {
+    const list = [...(listeners.get(event) ?? [])];
+    let idx = 0;
+    const next = async () => {
+      if (idx < list.length) return list[idx++](arg, next);
+      return fallback();
+    };
+    return next();
+  };
+
+  const effects = [];
+
+  const ctx = {
+    agents: {
+      get: id => agents.get(id),
+      list: () => [...agents.values()],
+      isOwnedBy: (id, parent) => children.get(id) === parent.id,
+      async resume({ resumeSessionId, agentOptions, setup }) {
+        resumedSessions.push({ resumeSessionId, agentOptions });
+        if (!options.existingSessions?.has(resumeSessionId)) {
+          throw new Error(`session "${resumeSessionId}" not found`);
+        }
+        return makeAgent(resumeSessionId, { cwd: '/tmp', agentOptions, setup });
+      },
+      async create({ sessionId, meta, agentOptions, setup }) {
+        createdSessions.push({ sessionId, meta, agentOptions });
+        return makeAgent(sessionId, { cwd: meta.cwd, agentOptions, setup });
+      },
+    },
+    get(serviceName) {
+      if (serviceName === 'agentDefaultModel') return options.agentDefaultModel;
+      if (serviceName === 'agentPresets') return options.agentPresets;
+      return undefined;
+    },
+    on,
+    effect(fn) {
+      const dispose = fn();
+      effects.push(dispose);
+      return () => {
+        const idx = effects.indexOf(dispose);
+        if (idx >= 0) effects.splice(idx, 1);
+      };
+    },
+    inject(services, callback) {
+      if (services.includes('tools')) {
+        callback({
+          tools: {
+            register(definition) {
+              if (globalTools.has(definition.name)) {
+                throw new Error(
+                  `tool "${definition.name}" is already registered (for a per-agent variant, register through that agent's agent.ctx instead)`,
+                );
+              }
+              globalTools.set(definition.name, definition);
+              return () => {
+                if (globalTools.get(definition.name) === definition) {
+                  globalTools.delete(definition.name);
+                }
+              };
+            },
+          },
+          effect(fn) {
+            const dispose = fn();
+            effects.push(dispose);
+            return () => {};
+          },
+        });
+      }
+    },
+    logger: {
+      warn(msg) {
+        warnings.push(msg);
+      },
+    },
+  };
+
+  async function makeAgent(sessionId, { agentOptions, setup }) {
+    const follows = [];
+    const steers = [];
+    const cancels = [];
+    const selections = [];
+    const scopedListeners = new Map();
+    const scopedTools = new Map();
+    const scopedEffects = [];
+
+    const scopedToolRegistry = {
+      register(definition) {
+        if (scopedTools.has(definition.name)) {
+          throw new Error(`tool "${definition.name}" is already registered in this agent scope`);
+        }
+        scopedTools.set(definition.name, definition);
+        return () => {
+          if (scopedTools.get(definition.name) === definition) {
+            scopedTools.delete(definition.name);
+          }
+        };
       },
     };
-    await setup?.(agentCtx, handle.agent);
-    return { agent: handle.agent, dispose: async () => {
-      for (const dispose of effects) dispose();
-      scopedTools.delete(id);
-      await handle.dispose();
-    } };
-  };
-  const ctx = {
-    calls, tools, listeners, registry, parents, options,
-    agents: {
-      resume: async options => { calls.resume.push(options); if (resumeError) throw resumeError; if (!resume) throw new Error(`session "${options.resumeSessionId}" not found`); return setupHandle(options.resumeSessionId, options.setup); },
-      create: async options => { calls.create.push(options); return setupHandle(options.sessionId, options.setup); },
-      get: id => registry.get(id), list: () => [...registry.values()], isOwnedBy: (id, owner) => parents.get(id) === owner,
+
+    const agentCtx = {
+      tools: scopedToolRegistry,
+      on(event, fn) {
+        let list = scopedListeners.get(event);
+        if (!list) scopedListeners.set(event, (list = []));
+        list.push(fn);
+        return () => {
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        };
+      },
+      effect(fn) {
+        const dispose = fn();
+        scopedEffects.push(dispose);
+        return () => {
+          const idx = scopedEffects.indexOf(dispose);
+          if (idx >= 0) scopedEffects.splice(idx, 1);
+        };
+      },
+      inject(services, callback) {
+        if (!services.includes('tools')) return { dispose() {} };
+        const forkEffects = [];
+        callback({
+          tools: scopedToolRegistry,
+          effect(fn) {
+            const dispose = fn();
+            forkEffects.push(dispose);
+            return () => {
+              const idx = forkEffects.indexOf(dispose);
+              if (idx >= 0) forkEffects.splice(idx, 1);
+            };
+          },
+        });
+        return {
+          dispose() {
+            for (const fn of forkEffects.splice(0).reverse()) fn();
+          },
+        };
+      },
+    };
+
+    const agent = {
+      id: sessionId,
+      session: { id: sessionId },
+      ctx: agentCtx,
+      follows,
+      steers,
+      cancels,
+      selections,
+      model: {
+        current: () => selections.at(-1) ?? (agentOptions?.model ? agentOptions : undefined),
+        select: sel => selections.push(sel),
+      },
+      followup(msg) {
+        follows.push(msg);
+        options.onFollowup?.(agent, msg);
+      },
+      steer:
+        options.disableSteer === true
+          ? undefined
+          : msg => {
+              steers.push(msg);
+              options.onSteer?.(agent, msg);
+            },
+      cancel(reason) {
+        cancels.push(reason);
+        options.onCancel?.(agent, reason);
+      },
+    };
+    agents.set(sessionId, agent);
+    agentHooks.set(sessionId, scopedListeners);
+    agentTools.set(sessionId, scopedTools);
+    if (setup) await setup(agentCtx, agent);
+    return {
+      agent,
+      async dispose() {
+        for (const fn of scopedEffects.splice(0).reverse()) await fn();
+        agents.delete(sessionId);
+        disposedSessions.push(sessionId);
+      },
+    };
+  }
+
+  function resolveTool(agent, name) {
+    let cursor = agent?.id;
+    const seen = new Set();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const found = agentTools.get(cursor)?.get(name);
+      if (found) return found;
+      cursor = children.get(cursor);
+    }
+    return globalTools.get(name);
+  }
+
+  return {
+    ctx,
+    agents,
+    children,
+    globalTools,
+    agentTools,
+    resolveTool,
+    warnings,
+    createdSessions,
+    resumedSessions,
+    disposedSessions,
+    mountedPresets,
+    agentHooks,
+    emit,
+    waterfall,
+    addChild(childId, parentAgent) {
+      const child = {
+        id: childId,
+        session: { id: childId },
+        followup() {},
+      };
+      agents.set(childId, child);
+      children.set(childId, parentAgent.id);
+      return child;
     },
-    on: (event, handler, config) => {
-      const list = listeners.get(event) ?? []; list.push(handler); listeners.set(event, list); options.set(event, config);
-      return () => { const index = list.indexOf(handler); if (index >= 0) list.splice(index, 1); };
+    async runScopedHook(sessionId, event, ...args) {
+      const list = agentHooks.get(sessionId)?.get(event) ?? [];
+      let idx = 0;
+      const next = async () => {
+        if (idx < list.length) return list[idx++](...args, next);
+        return event === 'system-prompt/assemble'
+          ? { sections: [{ name: 'base', text: 'base prompt' }], variables: {} }
+          : { provider: 'orig', model: 'orig-model', reasoningEffort: 'low', maxTokens: 4096 };
+      };
+      return next();
     },
-    inject: (_names, callback) => callback(ctx),
-    effect: body => ctx.on('dispose', body()),
-    logger: { warn: text => calls.warnings.push(text) },
-    toolsService: undefined,
-    emit: async (event, ...args) => { let result; for (const handler of [...(listeners.get(event) ?? [])]) result = await handler(...args); return result; },
+    async disposeAllEffects() {
+      for (const fn of effects.splice(0).reverse()) await fn();
+    },
   };
-  ctx.tools = { register: (definition, config) => { tools.set(definition.name, { definition, config }); return () => tools.delete(definition.name); } };
-  ctx.toolDefinitions = tools;
-  ctx.scopedTools = scopedTools;
-  ctx.addChild = (id, parent) => { const handle = makeHandle(id); parents.set(id, parent); return handle.agent; };
-  return ctx;
 }
