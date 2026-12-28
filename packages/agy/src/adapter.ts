@@ -5,7 +5,7 @@ import { createMcpSession, executableCommand, mcpEntry } from '@nia-teams/agent-
 import type { Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { createAgyApprovals } from './approval.mjs';
 import { createLocalMcpProxy } from './mcp-proxy.js';
-import type { LocalMcpProxyConfig, LocalMcpProxyHandle } from './mcp-proxy.js';
+import type { LocalMcpCardManager, LocalMcpProxyConfig, LocalMcpProxyHandle } from './mcp-proxy.js';
 import { createResidentRunner } from './resident.mjs';
 import { prepareNativeSkills } from './native-skills.js';
 import { ensureSearchWebHook } from './search-web-hook.js';
@@ -22,6 +22,7 @@ export interface AgyAdapterOptions {
   hosted?: boolean;
   credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
   mcpProxy?: LocalMcpProxyConfig;
+  mcpCardManager?: LocalMcpCardManager;
 }
 export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyAdapterOptions): Promise<SessionAdapter> {
   const { sessionId, baseUrl, tokenFile, fetchImpl, contract, uplink } = options;
@@ -42,8 +43,8 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
   try {
     if (agy.mcpProxy && Object.keys(agy.mcpProxy).length > 0) {
       localProxy = await createLocalMcpProxy({
-        servers: agy.mcpProxy, sessionId, baseUrl, tokenFile, fetchImpl, contract,
-        credentials: agy.credentials, warn: (message: string) => console.warn(message),
+        servers: agy.mcpProxy, sessionId, baseUrl, tokenFile, stateDir: agy.stateDir, fetchImpl, contract,
+        credentials: agy.credentials, manager: agy.mcpCardManager, warn: (message: string) => console.warn(message),
       });
     }
     const approval = createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, contract, credentials: agy.credentials,
@@ -65,10 +66,10 @@ export async function createAgyAdapter(options: SessionAdapterOptions, agy: AgyA
       async dispatch(command, signal) { await resident.accept({ ...command, model: resolvedModel, systemPrompt: contract.systemPrompt }, signal); },
       cancel() { void resident.accept({ type: 'cancel', sessionId }); },
       cardAction(action) {
-        if (localProxy?.cardAction(action)) return;
-        approval.cardAction(action);
+        if (localProxy?.cardAction(action)) return true;
+        return approval.cardAction(action);
       },
-      isActive: resident.isActive,
+      isActive: () => resident.isActive() || Boolean(localProxy?.hasPendingCards()),
       async close() { try { await resident.close(); } finally { await Promise.all([mcp.close(), localProxy?.close()]); } },
     };
   } catch (error) { await Promise.all([mcp.close(), localProxy?.close()]); throw error; }

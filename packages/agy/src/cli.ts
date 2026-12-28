@@ -8,10 +8,12 @@ import {
   resolveChatStoreDir, runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createAgyAdapter } from './adapter.js';
-import { loadMcpProxyConfig } from './mcp-proxy.js';
+import { createLocalMcpCardManager, loadMcpProxyConfig } from './mcp-proxy.js';
 import { acceptsNativeSkills } from './native-skills.js';
 import { clientBranding } from './branding.js';
 import { findSupportedAgy } from './version.js';
+
+const DEFAULT_IDLE_MS = 10 * 60_000;
 
 const usage = `Usage:
   nia-agy connect [--server <url>] [--invite <url>] [--agent-name <name>]
@@ -105,10 +107,21 @@ export async function main(argv: string[]): Promise<void> {
       if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
-        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
+        const mcpCardManager = mcpProxy && Object.keys(mcpProxy).length > 0
+          ? createLocalMcpCardManager({
+              servers: mcpProxy,
+              baseUrl,
+              tokenFile,
+              stateDir: dir,
+              credentials,
+              warn: message => console.warn(message),
+            })
+          : undefined;
+        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), idleMs: DEFAULT_IDLE_MS, chatStoreDir, onError,
           requestNativeSkills: scopedTokenFile ? id => acceptsNativeSkills(dir, id) : undefined,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
-          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, model, hosted: Boolean(scopedTokenFile), dangerouslySkipPermissions: values['dangerously-skip-permissions'], mcpProxy }),
+          handleCardAction: mcpCardManager ? (action, sig) => mcpCardManager.handleUnmatchedCardAction(action, sig) : undefined,
+          createAdapter: options => createAgyAdapter(options, { binary, stateDir: dir, credentials, model, hosted: Boolean(scopedTokenFile), dangerouslySkipPermissions: values['dangerously-skip-permissions'], mcpProxy, mcpCardManager }),
         });
         const stop = () => { void supervisor.close().catch(onError); void refresher?.close().catch(onError); };
         signal.addEventListener('abort', stop, { once: true });
@@ -119,6 +132,7 @@ export async function main(argv: string[]): Promise<void> {
         finally {
           signal.removeEventListener('abort', stop);
           await Promise.all([supervisor.close(), refresher?.close()]);
+          await mcpCardManager?.close();
         }
       });
       return;

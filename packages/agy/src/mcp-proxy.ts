@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -27,6 +27,7 @@ interface PendingMcpCard {
   serverName: string;
   toolName: string;
   arguments: Record<string, unknown>;
+  issuer?: string;
 }
 
 interface ExtractedNiaCard {
@@ -232,52 +233,193 @@ function parseSseJsonRpc(body: string, expectedId: unknown): Record<string, unkn
   return flush() ?? fallback;
 }
 
+export interface LocalMcpCardManagerOptions {
+  servers: LocalMcpProxyConfig;
+  baseUrl: string;
+  tokenFile: string;
+  stateDir?: string;
+  fetchImpl?: typeof fetch;
+  credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
+  warn?: (message: string) => void;
+}
+
+export interface LocalMcpCardManager {
+  ensureLoaded(sessionId: string): Promise<void>;
+  setPendingCard(sessionId: string, cardId: string, entry: PendingMcpCard, expectedCurrent?: PendingMcpCard): Promise<PendingMcpCard | undefined>;
+  deletePendingCard(sessionId: string, cardId: string, expectedEntry?: PendingMcpCard): Promise<boolean>;
+  hasPendingCards(sessionId: string): boolean;
+  postToUpstream(serverName: string, message: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown> | undefined>;
+  cardActionSync(action: BridgeCardAction, expectedSessionId?: string): boolean;
+  handleUnmatchedCardAction(action: BridgeCardAction, signal?: AbortSignal): Promise<boolean>;
+  close(): Promise<void>;
+}
+
 export interface LocalMcpProxyOptions {
   servers: LocalMcpProxyConfig;
   sessionId: string;
   baseUrl: string;
   tokenFile: string;
+  stateDir?: string;
   fetchImpl?: typeof fetch;
   contract: BridgeContract;
   credentials?: Pick<Credentials, 'teamId' | 'issuer'>;
+  manager?: LocalMcpCardManager;
   warn?: (message: string) => void;
 }
 
 export interface LocalMcpProxyHandle {
   mcpServers: Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }>;
   cardAction(action: BridgeCardAction): boolean;
+  hasPendingCards(): boolean;
   close(): Promise<void>;
 }
 
-export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promise<LocalMcpProxyHandle> {
-  const { servers, sessionId, baseUrl, tokenFile, fetchImpl = fetch, contract, credentials, warn = () => {} } = options;
+function parsePendingMcpCard(raw: unknown): PendingMcpCard | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const serverName = nonEmpty(rec.serverName, 64);
+  const toolName = nonEmpty(rec.toolName, 256);
+  const args = asRecord(rec.arguments);
+  if (!serverName || !toolName || !args) return undefined;
+  const issuer = nonEmpty(rec.issuer, 2048);
+  return { serverName, toolName, arguments: args, ...(issuer ? { issuer } : {}) };
+}
+
+export function createLocalMcpCardManager(options: LocalMcpCardManagerOptions): LocalMcpCardManager {
+  const { servers, baseUrl, tokenFile, stateDir, fetchImpl = fetch, credentials, warn = () => {} } = options;
   const http = new BridgeHttp({ baseUrl, tokenFile, fetchImpl });
-  const issuer = contract.issuer ?? credentials?.issuer ?? baseUrl;
+  const defaultIssuer = credentials?.issuer ?? baseUrl;
   const mcpSessionIds = new Map<string, string>();
-  const pendingCards = new Map<string, PendingMcpCard>();
+  const pendingBySession = new Map<string, Map<string, PendingMcpCard>>();
+  const loadedSessions = new Set<string>();
+  const loadingSessions = new Map<string, Promise<void>>();
+  const writeChains = new Map<string, Promise<void>>();
+  const inFlightCards = new Set<string>();
+  const inFlightBySession = new Map<string, number>();
   const lifetime = new AbortController();
 
-  async function resolveTeamId(signal?: AbortSignal): Promise<string> {
-    let teamId = roomId(contract.teamId ?? credentials?.teamId);
-    if (!teamId) {
-      const bearer = (await readFile(tokenFile, { encoding: 'utf8', signal })).trim();
-      const payload = asRecord(JSON.parse(Buffer.from(bearer.split('.')[1] ?? '', 'base64url').toString('utf8')));
-      teamId = roomId(payload?.teamId);
+  const cardsDir = stateDir ? join(stateDir, 'mcp-cards') : undefined;
+  const sessionCardsPath = (sessionId: string): string | undefined =>
+    cardsDir && isBridgeSessionId(sessionId) ? join(cardsDir, `${sessionId.toLowerCase()}.json`) : undefined;
+
+  async function ensureLoaded(sessionId: string): Promise<void> {
+    const sid = sessionId.toLowerCase();
+    const filePath = sessionCardsPath(sid);
+    if (!filePath || loadedSessions.has(sid)) return;
+    let loading = loadingSessions.get(sid);
+    if (!loading) {
+      loading = (async () => {
+        try {
+          const raw = await readFile(filePath, 'utf8');
+          const parsed = asRecord(JSON.parse(raw));
+          const cards = asRecord(parsed?.cards);
+          if (!cards) {
+            warn(`Local MCP pending cards file has invalid schema (${filePath}); ignoring`);
+            return;
+          }
+          let map = pendingBySession.get(sid);
+          for (const [cardId, value] of Object.entries(cards)) {
+            if (!cardId || (map && map.has(cardId))) continue;
+            const entry = parsePendingMcpCard(value);
+            if (!entry) {
+              warn(`Skipping invalid persisted MCP card "${cardId}" in ${filePath}`);
+              continue;
+            }
+            if (!map) {
+              map = new Map<string, PendingMcpCard>();
+              pendingBySession.set(sid, map);
+            }
+            map.set(cardId, entry);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            warn(`Failed to load persisted MCP cards (${filePath}): ${formatError(error)}`);
+          }
+        } finally {
+          loadedSessions.add(sid);
+          loadingSessions.delete(sid);
+        }
+      })();
+      loadingSessions.set(sid, loading);
     }
-    if (!teamId) throw new Error('Bridge card teamId is unavailable');
-    return teamId;
+    await loading;
   }
 
-  function buildWireCardId(teamId: string, rawCardId: string): string {
-    const prefix = `agent_bridge:${teamId}:`;
-    return rawCardId.startsWith(prefix) ? rawCardId : `${prefix}${rawCardId}`;
+  function enqueuePersist(sessionId: string): Promise<void> {
+    const sid = sessionId.toLowerCase();
+    const filePath = sessionCardsPath(sid);
+    if (!filePath || !cardsDir) return Promise.resolve();
+    const prev = writeChains.get(sid) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      const map = pendingBySession.get(sid);
+      if (!map || map.size === 0) {
+        await rm(filePath, { force: true });
+        return;
+      }
+      await mkdir(cardsDir, { recursive: true, mode: 0o700 });
+      const payload = JSON.stringify({ version: 1, cards: Object.fromEntries(map.entries()) });
+      const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+        await rename(tmpPath, filePath);
+      } catch (error) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw error;
+      }
+    });
+    const tracked = next.catch(error => {
+      warn(`Failed to persist MCP pending cards (${filePath}): ${formatError(error)}`);
+    });
+    writeChains.set(sid, tracked);
+    void tracked.finally(() => {
+      if (writeChains.get(sid) === tracked) writeChains.delete(sid);
+    });
+    return tracked;
+  }
+
+  async function setPendingCard(
+    sessionId: string,
+    cardId: string,
+    entry: PendingMcpCard,
+    expectedCurrent?: PendingMcpCard,
+  ): Promise<PendingMcpCard | undefined> {
+    const sid = sessionId.toLowerCase();
+    await ensureLoaded(sid);
+    let map = pendingBySession.get(sid);
+    if (expectedCurrent !== undefined && map?.get(cardId) !== expectedCurrent) {
+      return map?.get(cardId);
+    }
+    if (!map) {
+      map = new Map<string, PendingMcpCard>();
+      pendingBySession.set(sid, map);
+    }
+    const previous = map.get(cardId);
+    map.set(cardId, entry);
+    await enqueuePersist(sid);
+    return previous;
+  }
+
+  async function deletePendingCard(sessionId: string, cardId: string, expectedEntry?: PendingMcpCard): Promise<boolean> {
+    const sid = sessionId.toLowerCase();
+    await ensureLoaded(sid);
+    const map = pendingBySession.get(sid);
+    if (!map || !map.has(cardId)) return false;
+    if (expectedEntry !== undefined && map.get(cardId) !== expectedEntry) return false;
+    map.delete(cardId);
+    if (map.size === 0) pendingBySession.delete(sid);
+    await enqueuePersist(sid);
+    return true;
+  }
+
+  function hasPendingCards(sessionId: string): boolean {
+    const sid = sessionId.toLowerCase();
+    return (pendingBySession.get(sid)?.size ?? 0) > 0 || (inFlightBySession.get(sid) ?? 0) > 0;
   }
 
   async function postToUpstream(serverName: string, message: Record<string, unknown>, timeoutMs = UPSTREAM_TIMEOUT_MS): Promise<Record<string, unknown> | undefined> {
     const spec = servers[serverName];
     if (!spec) throw new Error(`Unknown local MCP proxy server "${serverName}"`);
     const isInit = message.method === 'initialize';
-    if (isInit) mcpSessionIds.delete(serverName);
     const headers = new Headers(spec.headers);
     headers.set('content-type', 'application/json');
     headers.set('accept', 'application/json, text/event-stream');
@@ -294,6 +436,7 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
     });
     const nextSid = response.headers.get('mcp-session-id');
     if (nextSid) mcpSessionIds.set(serverName, nextSid);
+    else if (isInit && response.ok) mcpSessionIds.delete(serverName);
     if (response.status === 404 && sid) {
       mcpSessionIds.delete(serverName);
     }
@@ -324,63 +467,11 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
     await postToUpstream(serverName, { jsonrpc: '2.0', method: 'notifications/initialized' }, 5_000).catch(() => {});
   }
 
-  async function handleRpc(serverName: string, message: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
-    const method = typeof message.method === 'string' ? message.method : '';
-    const rpcResponse = await postToUpstream(serverName, message);
-    if (method === 'tools/call' && rpcResponse && !rpcResponse.error) {
-      const result = rpcResponse.result;
-      const card = extractNiaCardFromToolResult(result);
-      if (card) {
-        const teamId = await resolveTeamId(lifetime.signal);
-        const wireCardId = buildWireCardId(teamId, card.id);
-        const targetServer = card.handlerServer && Object.hasOwn(servers, card.handlerServer)
-          ? card.handlerServer : serverName;
-        const entry: PendingMcpCard = {
-          serverName: targetServer,
-          toolName: card.toolName,
-          arguments: card.arguments,
-        };
-        const previous = pendingCards.get(wireCardId);
-        pendingCards.set(wireCardId, entry);
-        try {
-          await upsertBridgeCard(http, {
-            sessionId,
-            cardId: wireCardId,
-            toolCallId: String(message.id ?? randomUUID()),
-            title: card.title,
-            subtitle: card.subtitle,
-            ...(card.description ? { description: card.description } : {}),
-            ...(card.defaultExpanded !== undefined ? { defaultExpanded: card.defaultExpanded } : {}),
-            asyncResult: true,
-            ...(card.actionLabel ? { actionLabel: card.actionLabel } : {}),
-            verifyToolName: card.toolName,
-            verifyArguments: card.arguments,
-          }, AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]));
-        } catch (error) {
-          if (pendingCards.get(wireCardId) === entry) {
-            if (previous) pendingCards.set(wireCardId, previous);
-            else pendingCards.delete(wireCardId);
-          }
-          throw error;
-        }
-      }
-      const cancelId = extractNiaCancelCardId(result);
-      if (cancelId) {
-        const teamId = await resolveTeamId(lifetime.signal);
-        const wireCardId = buildWireCardId(teamId, cancelId);
-        pendingCards.delete(wireCardId);
-        await cancelBridgeCard(http, { sessionId, cardId: wireCardId }, AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]))
-          .catch(error => warn(`Local MCP cancelBridgeCard failed (${wireCardId}): ${formatError(error)}`));
-      }
-    }
-    return rpcResponse;
-  }
-
   async function executeApprovedCard(action: BridgeCardAction, entry: PendingMcpCard): Promise<void> {
     let outcome: CardExecutionOutcome;
     try {
       await verifyConfirmationToken(action._meta, {
-        issuer,
+        issuer: entry.issuer ?? defaultIssuer,
         cardId: action.cardId,
         tool: entry.toolName,
         arguments: entry.arguments,
@@ -418,13 +509,161 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
     }
     try {
       await reportBridgeCardResult(http, {
-        sessionId,
+        sessionId: action.sessionId,
         cardId: action.cardId,
         ...outcome,
       }, AbortSignal.timeout(10_000));
     } catch (error) {
       warn(`Local MCP reportBridgeCardResult failed (${action.cardId}): ${formatError(error)}`);
     }
+  }
+
+  function cardActionSync(action: BridgeCardAction, expectedSessionId?: string): boolean {
+    const sid = action.sessionId.toLowerCase();
+    if (expectedSessionId && sid !== expectedSessionId.toLowerCase()) return false;
+    const map = pendingBySession.get(sid);
+    const entry = map?.get(action.cardId);
+    if (!entry) return false;
+    map!.delete(action.cardId);
+    if (map!.size === 0) pendingBySession.delete(sid);
+    void enqueuePersist(sid);
+    if (action.decision === 'canceled') return true;
+    if (action.decision === 'approved') {
+      const key = `${sid}:${action.cardId}`;
+      inFlightCards.add(key);
+      inFlightBySession.set(sid, (inFlightBySession.get(sid) ?? 0) + 1);
+      void executeApprovedCard(action, entry).finally(() => {
+        inFlightCards.delete(key);
+        const remaining = (inFlightBySession.get(sid) ?? 1) - 1;
+        if (remaining <= 0) inFlightBySession.delete(sid);
+        else inFlightBySession.set(sid, remaining);
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function handleUnmatchedCardAction(action: BridgeCardAction, signal?: AbortSignal): Promise<boolean> {
+    const sid = action.sessionId.toLowerCase();
+    const key = `${sid}:${action.cardId}`;
+    if (inFlightCards.has(key)) return true;
+    await ensureLoaded(sid);
+    if (inFlightCards.has(key)) return true;
+    if (cardActionSync(action)) {
+      await (writeChains.get(sid) ?? Promise.resolve());
+      return true;
+    }
+    if (action.decision === 'approved') {
+      const timeout = AbortSignal.timeout(10_000);
+      const reportSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      try {
+        await reportBridgeCardResult(http, {
+          sessionId: action.sessionId,
+          cardId: action.cardId,
+          status: 'failed',
+          statusLabel: '执行失败',
+          errorMessage: 'Confirmation card is no longer pending (expired, corrupted, or already handled)',
+        }, reportSignal);
+      } catch (error) {
+        if (!signal?.aborted) {
+          warn(`Local MCP reportBridgeCardResult failed for missing card (${action.cardId}): ${formatError(error)}`);
+        }
+      }
+    }
+    return false;
+  }
+
+  let closing: Promise<void> | undefined;
+  return {
+    ensureLoaded,
+    setPendingCard,
+    deletePendingCard,
+    hasPendingCards,
+    postToUpstream,
+    cardActionSync,
+    handleUnmatchedCardAction,
+    close: () => closing ??= (async () => {
+      lifetime.abort();
+      await Promise.all([...writeChains.values()]);
+    })(),
+  };
+}
+
+export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promise<LocalMcpProxyHandle> {
+  const { servers, sessionId, baseUrl, tokenFile, stateDir, fetchImpl = fetch, contract, credentials, warn = () => {} } = options;
+  const http = new BridgeHttp({ baseUrl, tokenFile, fetchImpl });
+  const issuer = contract.issuer ?? credentials?.issuer ?? baseUrl;
+  const ownsManager = !options.manager;
+  const manager = options.manager ?? createLocalMcpCardManager({
+    servers, baseUrl, tokenFile, stateDir, fetchImpl, credentials, warn,
+  });
+  await manager.ensureLoaded(sessionId);
+  const lifetime = new AbortController();
+
+  async function resolveTeamId(signal?: AbortSignal): Promise<string> {
+    let teamId = roomId(contract.teamId ?? credentials?.teamId);
+    if (!teamId) {
+      const bearer = (await readFile(tokenFile, { encoding: 'utf8', signal })).trim();
+      const payload = asRecord(JSON.parse(Buffer.from(bearer.split('.')[1] ?? '', 'base64url').toString('utf8')));
+      teamId = roomId(payload?.teamId);
+    }
+    if (!teamId) throw new Error('Bridge card teamId is unavailable');
+    return teamId;
+  }
+
+  function buildWireCardId(teamId: string, rawCardId: string): string {
+    const prefix = `agent_bridge:${teamId}:`;
+    return rawCardId.startsWith(prefix) ? rawCardId : `${prefix}${rawCardId}`;
+  }
+
+  async function handleRpc(serverName: string, message: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    const method = typeof message.method === 'string' ? message.method : '';
+    const rpcResponse = await manager.postToUpstream(serverName, message);
+    if (method === 'tools/call' && rpcResponse && !rpcResponse.error) {
+      const result = rpcResponse.result;
+      const card = extractNiaCardFromToolResult(result);
+      if (card) {
+        const teamId = await resolveTeamId(lifetime.signal);
+        const wireCardId = buildWireCardId(teamId, card.id);
+        const targetServer = card.handlerServer && Object.hasOwn(servers, card.handlerServer)
+          ? card.handlerServer : serverName;
+        const entry: PendingMcpCard = {
+          serverName: targetServer,
+          toolName: card.toolName,
+          arguments: card.arguments,
+          issuer,
+        };
+        const previous = await manager.setPendingCard(sessionId, wireCardId, entry);
+        try {
+          await upsertBridgeCard(http, {
+            sessionId,
+            cardId: wireCardId,
+            toolCallId: String(message.id ?? randomUUID()),
+            title: card.title,
+            subtitle: card.subtitle,
+            ...(card.description ? { description: card.description } : {}),
+            ...(card.defaultExpanded !== undefined ? { defaultExpanded: card.defaultExpanded } : {}),
+            asyncResult: true,
+            ...(card.actionLabel ? { actionLabel: card.actionLabel } : {}),
+            verifyToolName: card.toolName,
+            verifyArguments: card.arguments,
+          }, AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]));
+        } catch (error) {
+          if (previous) await manager.setPendingCard(sessionId, wireCardId, previous, entry);
+          else await manager.deletePendingCard(sessionId, wireCardId, entry);
+          throw error;
+        }
+      }
+      const cancelId = extractNiaCancelCardId(result);
+      if (cancelId) {
+        const teamId = await resolveTeamId(lifetime.signal);
+        const wireCardId = buildWireCardId(teamId, cancelId);
+        await manager.deletePendingCard(sessionId, wireCardId);
+        await cancelBridgeCard(http, { sessionId, cardId: wireCardId }, AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]))
+          .catch(error => warn(`Local MCP cancelBridgeCard failed (${wireCardId}): ${formatError(error)}`));
+      }
+    }
+    return rpcResponse;
   }
 
   const pipe = process.platform === 'win32';
@@ -491,22 +730,17 @@ export async function createLocalMcpProxy(options: LocalMcpProxyOptions): Promis
   return {
     mcpServers,
     cardAction(action: BridgeCardAction): boolean {
-      if (action.sessionId !== sessionId) return false;
-      const entry = pendingCards.get(action.cardId);
-      if (!entry) return false;
-      pendingCards.delete(action.cardId);
-      if (action.decision === 'canceled') return true;
-      if (action.decision === 'approved') {
-        void executeApprovedCard(action, entry);
-        return true;
-      }
-      return false;
+      return manager.cardActionSync(action, sessionId);
+    },
+    hasPendingCards(): boolean {
+      return manager.hasPendingCards(sessionId);
     },
     close: () => closing ??= (async () => {
       lifetime.abort();
       for (const socket of sockets) socket.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
       if (directory) await rm(directory, { recursive: true, force: true });
+      if (ownsManager) await manager.close();
     })(),
   };
 }

@@ -640,3 +640,71 @@ test('nia_search_tools lists full compact directory on empty query, ranks name/n
     assert.deepEqual(exactPayload.map(entry => entry.name), ['mac_shell', 'mac_shell_helper']);
   } finally { child.stdin.end(); await exit; await relay.close(); }
 });
+
+test('supervisor routes unmatched card_action to handleCardAction before acking', async t => {
+  const tokenFile = join(await temp(t), 'token');
+  await writeFile(tokenFile, 'bearer');
+  const acks = [];
+  const handledByAdapter = [];
+  const handledByFallback = [];
+  let response;
+  const baseUrl = await server(t, async (req, res, url) => {
+    if (url.pathname === '/api/bridge/stream') {
+      response = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+      return;
+    }
+    if (url.pathname === '/api/bridge/contract') {
+      return json(res, { tools: [], systemPrompt: '', eventSeq: 1 });
+    }
+    assert.equal(url.pathname, '/api/bridge/events');
+    const body = await readJson(req);
+    for (const ev of body.events) if (ev.type === 'ack') acks.push(ev.deliveryId);
+    return json(res, { ok: true, ackSeq: body.events.at(-1).seq });
+  });
+  const supervisor = new BridgeSupervisor({
+    baseUrl, tokenFile, idleMs: 60_000,
+    handleCardAction: async action => {
+      handledByFallback.push(action.cardId);
+      assert.equal(acks.includes(action.deliveryId), false);
+    },
+    createAdapter: ({ uplink }) => ({
+      async dispatch(command) {
+        await uplink.waitForAck(uplink.emit('ack', { deliveryId: command.deliveries[0].id }));
+      },
+      cancel() {},
+      cardAction(action) {
+        if (action.cardId === 'matched-by-adapter') {
+          handledByAdapter.push(action.cardId);
+          return true;
+        }
+        return false;
+      },
+      isActive: () => false,
+      close() {},
+    }),
+  });
+  const running = supervisor.start();
+  try {
+    await waitFor(() => response);
+    // 1. No adapter exists yet -> fallback must run before ack.
+    response.write(sse('card_action', { sessionId: secondSession, eventSeq: 2, deliveryId: 'd-no-adapter', cardId: 'no-adapter', decision: 'approved' }));
+    await waitFor(() => acks.includes('d-no-adapter'));
+    assert.deepEqual(handledByFallback, ['no-adapter']);
+
+    // 2. Spawn adapter via dispatch on session.
+    response.write(sse('dispatch', { sessionId: session, eventSeq: 3, turnId: 't1', deliveries: [{ id: 'd-dispatch', text: 'hi' }] }));
+    await waitFor(() => acks.includes('d-dispatch'));
+
+    // 3. Adapter matches -> fallback must not be called.
+    response.write(sse('card_action', { sessionId: session, eventSeq: 4, deliveryId: 'd-matched', cardId: 'matched-by-adapter', decision: 'approved' }));
+    await waitFor(() => acks.includes('d-matched'));
+    assert.deepEqual(handledByAdapter, ['matched-by-adapter']);
+    assert.deepEqual(handledByFallback, ['no-adapter']);
+
+    // 4. Adapter returns false -> fallback must run before ack.
+    response.write(sse('card_action', { sessionId: session, eventSeq: 5, deliveryId: 'd-unmatched', cardId: 'unmatched-with-adapter', decision: 'approved' }));
+    await waitFor(() => acks.includes('d-unmatched'));
+    assert.deepEqual(handledByFallback, ['no-adapter', 'unmatched-with-adapter']);
+  } finally { await supervisor.close(); await running; }
+});

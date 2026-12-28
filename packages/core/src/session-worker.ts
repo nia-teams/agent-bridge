@@ -11,7 +11,7 @@ import type {
 export interface SessionAdapter {
   dispatch(command: BridgeDispatch, signal: AbortSignal): Promise<void>;
   cancel(): void;
-  cardAction?(action: BridgeCardAction): void;
+  cardAction?(action: BridgeCardAction): boolean | void | Promise<boolean | void>;
   isActive(): boolean;
   close(): void | Promise<void>;
 }
@@ -23,6 +23,7 @@ export interface SessionAdapterOptions {
 export interface SessionWorkerOptions extends HttpUplinkOptions {
   chatStore?: ChatStore;
   createAdapter(options: SessionAdapterOptions, signal: AbortSignal): SessionAdapter | Promise<SessionAdapter>;
+  handleCardAction?(action: BridgeCardAction, signal: AbortSignal): boolean | void | Promise<boolean | void>;
 }
 export const isBridgeSessionId = (id: unknown): id is string => typeof id === 'string' && /^[a-f\d]{24}$/i.test(id);
 
@@ -196,8 +197,14 @@ export class SessionWorker {
         (frame.decision !== 'approved' && frame.decision !== 'canceled')) throw new Error('Invalid Bridge card action');
       // Match against an existing adapter immediately. Preparation is only for
       // the ACK cursor; it must not block delivery to a waiting permission.
-      this.adapter?.cardAction?.(frame);
+      const matched = this.adapter?.cardAction?.(frame);
+      const matchedPromise = Promise.resolve(matched);
+      matchedPromise.catch(() => {});
       this.enqueue(this.prepare(lifetime).then(async () => {
+        const handled = await matchedPromise;
+        if (handled !== true && this.options.handleCardAction) {
+          await this.options.handleCardAction(frame, lifetime);
+        }
         await this.uplink.waitForAck(this.uplink.emit('ack', { deliveryId: frame.deliveryId }));
       }), lifetime, onReplay, onSettled);
       return;

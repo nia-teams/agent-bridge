@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { canonicalJsonSha256 } from '@nia-teams/agent-bridge-core';
-import { createLocalMcpProxy, extractCardExecutionOutcome, loadMcpProxyConfig } from '../dist/mcp-proxy.js';
+import { BridgeSupervisor, canonicalJsonSha256 } from '@nia-teams/agent-bridge-core';
+import { createLocalMcpCardManager, createLocalMcpProxy, extractCardExecutionOutcome, loadMcpProxyConfig } from '../dist/mcp-proxy.js';
 
 function signConfirmationToken(privateKey, kid, claims) {
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
@@ -426,5 +426,553 @@ test('createLocalMcpProxy intercepts _niaCard via stdio proxy, deduplicates clic
     await proxy.close();
     await Promise.all([niaServer.close(), localMcp.close()]);
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function waitUntil(predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+function sseFrame(event, data) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+async function startCardTestHarness(options = {}) {
+  const { executeDelayMs = 0 } = options;
+  const dir = await mkdtemp(join(tmpdir(), 'agy-mcp-persist-'));
+  const tokenFile = join(dir, 'token');
+  const stateDir = join(dir, 'state');
+  await writeFile(tokenFile, 'bridge-access-token');
+
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', use: 'sig', alg: 'RS256' };
+
+  const teamId = 'a'.repeat(24);
+  const sessionId = 'b'.repeat(24);
+  const userId = 'c'.repeat(24);
+  const upserts = [];
+  const cardResults = [];
+  const ackedDeliveries = [];
+  let streamRes;
+
+  const niaServer = await startHttpServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/bridge/stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      streamRes = res;
+      req.on('close', () => { if (streamRes === res) streamRes = undefined; });
+      return;
+    }
+    if (url.pathname === '/api/bridge/contract') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ systemPrompt: '', tools: [], teamId, issuer: niaServer.url, eventSeq: 10 }));
+      return;
+    }
+    if (url.pathname === '/oauth2/jwks') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ keys: [jwk] }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+    if (url.pathname === '/api/bridge/events') {
+      for (const ev of body.events ?? []) {
+        if (ev.type === 'ack') ackedDeliveries.push(ev.deliveryId);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ackSeq: body.events.at(-1).seq }));
+      return;
+    }
+    if (url.pathname === '/api/bridge/cards/upsert') {
+      upserts.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cardId: body.cardId, status: 'pending' }));
+      return;
+    }
+    if (url.pathname === '/api/bridge/cards/result') {
+      cardResults.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cardId: body.cardId, status: body.status }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const executedCallbacks = [];
+  const localMcp = await startHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (msg.method === 'initialize') {
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'mcp-sess-1' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }));
+      return;
+    }
+    if (msg.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (msg.method === 'tools/call' && msg.params.name === 'draft_local_reply') {
+      const draftId = msg.params.arguments?.draftId ?? 'draft_1';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: 'Draft created' }],
+          structuredContent: {
+            _niaCard: true,
+            card: {
+              id: `local-send:${draftId}`,
+              title: `Send ${draftId}`,
+              subtitle: 'Local Reply',
+              action: {
+                label: 'Send',
+                handler: {
+                  server: 'local-reply',
+                  toolName: 'execute_local_send',
+                  arguments: { proposalId: draftId },
+                },
+              },
+            },
+          },
+        },
+      }));
+      return;
+    }
+    if (msg.method === 'tools/call' && msg.params.name === 'execute_local_send') {
+      if (executeDelayMs > 0) await new Promise(r => setTimeout(r, executeDelayMs));
+      executedCallbacks.push(msg.params);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: 'sent' }],
+          structuredContent: { ok: true, status: 'success', statusLabel: '已发送', result: { proposalId: msg.params.arguments.proposalId } },
+        },
+      }));
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  const makeToken = (cardId, args) => {
+    const now = Math.floor(Date.now() / 1000);
+    return signConfirmationToken(privateKey, 'k1', {
+      iss: niaServer.url,
+      aud: 'nia-teams-workload',
+      sub: 'nia-teams-platform',
+      principal_type: 'service',
+      human_confirmed: true,
+      confirmed_by: userId,
+      confirmed_by_name: 'Test User',
+      jti: `jti-${Math.random()}`,
+      iat: now,
+      exp: now + 120,
+      confirmation_card_id: cardId,
+      context_server: 'agent-bridge',
+      context_destination: 'https://nia-teams.com/ws/agent-bridge',
+      context_tool: 'execute_local_send',
+      context_arguments_sha256: canonicalJsonSha256(args),
+    });
+  };
+
+  return {
+    dir,
+    stateDir,
+    tokenFile,
+    teamId,
+    sessionId,
+    userId,
+    niaServer,
+    localMcp,
+    servers: { 'local-reply': { url: `${localMcp.url}/mcp` } },
+    upserts,
+    cardResults,
+    ackedDeliveries,
+    executedCallbacks,
+    makeToken,
+    getStream: () => streamRes,
+    sendSse: (event, data) => streamRes.write(sseFrame(event, data)),
+    close: async () => {
+      if (streamRes && !streamRes.destroyed) streamRes.end();
+      await Promise.all([niaServer.close(), localMcp.close()]);
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('pending MCP confirmation cards keep SessionWorker active past idleMs and allow retirement after completion', async () => {
+  const h = await startCardTestHarness();
+  const warnings = [];
+  const manager = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  let proxy;
+  let child;
+  let adapterClosed = false;
+  const supervisor = new BridgeSupervisor({
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    idleMs: 60,
+    handleCardAction: (action, signal) => manager.handleUnmatchedCardAction(action, signal),
+    createAdapter: async ({ sessionId, baseUrl, tokenFile, contract, uplink }) => {
+      proxy = await createLocalMcpProxy({
+        servers: h.servers,
+        sessionId,
+        baseUrl,
+        tokenFile,
+        stateDir: h.stateDir,
+        contract,
+        credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+        manager,
+        warn: msg => warnings.push(msg),
+      });
+      return {
+        async dispatch(command) {
+          const spec = proxy.mcpServers[0];
+          child = spawn(spec.command, spec.args, {
+            env: { ...process.env, ...Object.fromEntries(spec.env.map(e => [e.name, e.value])) },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          await sendStdioRpc(child, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+          await sendStdioRpc(child, {
+            jsonrpc: '2.0', id: 2, method: 'tools/call',
+            params: { name: 'draft_local_reply', arguments: { draftId: 'idle_1' } },
+          });
+          await uplink.waitForAck(uplink.emit('ack', { deliveryId: command.deliveries[0].id }));
+        },
+        cancel() {},
+        cardAction(action) { return proxy.cardAction(action); },
+        isActive() { return proxy.hasPendingCards(); },
+        async close() {
+          adapterClosed = true;
+          child?.kill();
+          await proxy.close();
+        },
+      };
+    },
+  });
+  const running = supervisor.start();
+  try {
+    await waitUntil(() => Boolean(h.getStream()));
+    h.sendSse('dispatch', {
+      sessionId: h.sessionId,
+      eventSeq: 10,
+      turnId: 'turn-1',
+      deliveries: [{ id: 'del-1', text: 'draft' }],
+    });
+    await waitUntil(() => h.upserts.length === 1 && h.ackedDeliveries.includes('del-1'));
+    assert.equal(proxy.hasPendingCards(), true);
+
+    // Wait well past idleMs (60ms) - worker must remain alive while card is pending.
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(adapterClosed, false);
+    assert.deepEqual(supervisor.sessionIds, [h.sessionId]);
+
+    const wireCardId = `agent_bridge:${h.teamId}:local-send:idle_1`;
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 11,
+      deliveryId: 'card-del-1',
+      cardId: wireCardId,
+      decision: 'approved',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+      _meta: { 'nia/confirmationToken': h.makeToken(wireCardId, { proposalId: 'idle_1' }) },
+    });
+
+    await waitUntil(() => h.cardResults.length === 1 && h.ackedDeliveries.includes('card-del-1'));
+    assert.equal(h.executedCallbacks.length, 1);
+    assert.deepEqual(h.executedCallbacks[0].arguments, { proposalId: 'idle_1' });
+    assert.equal(h.cardResults[0].status, 'success');
+    assert.equal(warnings.length, 0);
+
+    // Once card execution completes, worker should retire normally after idleMs.
+    await waitUntil(() => adapterClosed && supervisor.sessionIds.length === 0);
+  } finally {
+    child?.kill();
+    await supervisor.close();
+    await running;
+    await manager.close();
+    await h.close();
+  }
+});
+
+test('persisted MCP confirmation cards survive daemon restart and support both approval and cancel cleanup', async () => {
+  const h = await startCardTestHarness();
+  const warnings = [];
+  const cardFile = join(h.stateDir, 'mcp-cards', `${h.sessionId}.json`);
+
+  // Phase 1: old process creates two pending cards and exits.
+  const manager1 = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  const proxy1 = await createLocalMcpProxy({
+    servers: h.servers,
+    sessionId: h.sessionId,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    contract: { systemPrompt: '', tools: [], teamId: h.teamId, issuer: h.niaServer.url },
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    manager: manager1,
+    warn: msg => warnings.push(msg),
+  });
+  const spec = proxy1.mcpServers[0];
+  const child = spawn(spec.command, spec.args, {
+    env: { ...process.env, ...Object.fromEntries(spec.env.map(e => [e.name, e.value])) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    await sendStdioRpc(child, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'draft_local_reply', arguments: { draftId: 'restart_approve' } },
+    });
+    await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'draft_local_reply', arguments: { draftId: 'restart_cancel' } },
+    });
+  } finally {
+    child.kill();
+    await proxy1.close();
+    await manager1.close();
+  }
+
+  // Verify persisted file exists with both cards.
+  const persisted = JSON.parse(await readFile(cardFile, 'utf8'));
+  const cardApprove = `agent_bridge:${h.teamId}:local-send:restart_approve`;
+  const cardCancel = `agent_bridge:${h.teamId}:local-send:restart_cancel`;
+  assert.ok(persisted.cards[cardApprove]);
+  assert.ok(persisted.cards[cardCancel]);
+
+  // Phase 2: fresh manager + supervisor (simulating daemon restart with no live adapter).
+  const manager2 = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  const supervisor = new BridgeSupervisor({
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    idleMs: 60,
+    handleCardAction: (action, signal) => manager2.handleUnmatchedCardAction(action, signal),
+    createAdapter: () => assert.fail('card_action recovery must not spawn an AGY adapter'),
+  });
+  const running = supervisor.start();
+  try {
+    await waitUntil(() => Boolean(h.getStream()));
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 11,
+      deliveryId: 'restart-del-1',
+      cardId: cardApprove,
+      decision: 'approved',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+      _meta: { 'nia/confirmationToken': h.makeToken(cardApprove, { proposalId: 'restart_approve' }) },
+    });
+    await waitUntil(() => h.cardResults.length === 1 && h.ackedDeliveries.includes('restart-del-1'));
+    assert.equal(h.executedCallbacks.length, 1);
+    assert.deepEqual(h.executedCallbacks[0].arguments, { proposalId: 'restart_approve' });
+    assert.equal(h.cardResults[0].status, 'success');
+
+    // Cancel the second card and verify persisted file is cleaned up.
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 12,
+      deliveryId: 'restart-del-2',
+      cardId: cardCancel,
+      decision: 'canceled',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+    });
+    await waitUntil(() => h.ackedDeliveries.includes('restart-del-2'));
+    assert.equal(h.executedCallbacks.length, 1);
+    assert.equal(h.cardResults.length, 1);
+    await assert.rejects(() => access(cardFile), { code: 'ENOENT' });
+    assert.equal(warnings.length, 0);
+  } finally {
+    await supervisor.close();
+    await running;
+    await manager2.close();
+    await h.close();
+  }
+});
+
+test('unknown or corrupted MCP cardId reports failed card result instead of silently acking', async () => {
+  const h = await startCardTestHarness();
+  const warnings = [];
+  const cardsDir = join(h.stateDir, 'mcp-cards');
+  await mkdir(cardsDir, { recursive: true });
+  await writeFile(join(cardsDir, `${h.sessionId}.json`), '{not-valid-json');
+
+  const manager = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  const supervisor = new BridgeSupervisor({
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    idleMs: 60,
+    handleCardAction: (action, signal) => manager.handleUnmatchedCardAction(action, signal),
+    createAdapter: () => assert.fail('unmatched card_action must not spawn an AGY adapter'),
+  });
+  const running = supervisor.start();
+  try {
+    await waitUntil(() => Boolean(h.getStream()));
+    const unknownCardId = `agent_bridge:${h.teamId}:local-send:missing_card`;
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 11,
+      deliveryId: 'missing-del-1',
+      cardId: unknownCardId,
+      decision: 'approved',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+    });
+    await waitUntil(() => h.cardResults.length === 1 && h.ackedDeliveries.includes('missing-del-1'));
+    assert.equal(h.cardResults[0].sessionId, h.sessionId);
+    assert.equal(h.cardResults[0].cardId, unknownCardId);
+    assert.equal(h.cardResults[0].status, 'failed');
+    assert.equal(h.cardResults[0].statusLabel, '执行失败');
+    assert.ok(h.cardResults[0].errorMessage.includes('no longer pending'));
+    assert.ok(warnings.some(w => w.includes('Failed to load persisted MCP cards')));
+
+    // Unknown canceled card should ack cleanly without reporting failed.
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 12,
+      deliveryId: 'missing-del-2',
+      cardId: `agent_bridge:${h.teamId}:local-send:missing_cancel`,
+      decision: 'canceled',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+    });
+    await waitUntil(() => h.ackedDeliveries.includes('missing-del-2'));
+    assert.equal(h.cardResults.length, 1);
+  } finally {
+    await supervisor.close();
+    await running;
+    await manager.close();
+    await h.close();
+  }
+});
+
+test('duplicate approved card_action while cold-start execution is in-flight does not report failed', async () => {
+  const h = await startCardTestHarness({ executeDelayMs: 120 });
+  const warnings = [];
+  const wireCardId = `agent_bridge:${h.teamId}:local-send:dup_inflight`;
+
+  const manager1 = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  const proxy1 = await createLocalMcpProxy({
+    servers: h.servers,
+    sessionId: h.sessionId,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    contract: { systemPrompt: '', tools: [], teamId: h.teamId, issuer: h.niaServer.url },
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    manager: manager1,
+    warn: msg => warnings.push(msg),
+  });
+  const spec = proxy1.mcpServers[0];
+  const child = spawn(spec.command, spec.args, {
+    env: { ...process.env, ...Object.fromEntries(spec.env.map(e => [e.name, e.value])) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    await sendStdioRpc(child, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    await sendStdioRpc(child, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'draft_local_reply', arguments: { draftId: 'dup_inflight' } },
+    });
+  } finally {
+    child.kill();
+    await proxy1.close();
+    await manager1.close();
+  }
+
+  const manager2 = createLocalMcpCardManager({
+    servers: h.servers,
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    stateDir: h.stateDir,
+    credentials: { teamId: h.teamId, issuer: h.niaServer.url },
+    warn: msg => warnings.push(msg),
+  });
+  const supervisor = new BridgeSupervisor({
+    baseUrl: h.niaServer.url,
+    tokenFile: h.tokenFile,
+    idleMs: 60,
+    handleCardAction: (action, signal) => manager2.handleUnmatchedCardAction(action, signal),
+    createAdapter: () => assert.fail('card_action recovery must not spawn an AGY adapter'),
+  });
+  const running = supervisor.start();
+  try {
+    await waitUntil(() => Boolean(h.getStream()));
+    const token = h.makeToken(wireCardId, { proposalId: 'dup_inflight' });
+    // Fire two back-to-back approved frames before cold ensureLoaded completes.
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 11,
+      deliveryId: 'dup-del-1',
+      cardId: wireCardId,
+      decision: 'approved',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+      _meta: { 'nia/confirmationToken': token },
+    });
+    h.sendSse('card_action', {
+      sessionId: h.sessionId,
+      eventSeq: 12,
+      deliveryId: 'dup-del-2',
+      cardId: wireCardId,
+      decision: 'approved',
+      clickedBy: { userId: h.userId, name: 'Test User' },
+      _meta: { 'nia/confirmationToken': token },
+    });
+
+    await waitUntil(() => h.cardResults.length === 1 && h.ackedDeliveries.includes('dup-del-1') && h.ackedDeliveries.includes('dup-del-2'));
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(h.executedCallbacks.length, 1);
+    assert.equal(h.cardResults.length, 1);
+    assert.equal(h.cardResults[0].status, 'success');
+    assert.equal(warnings.length, 0);
+  } finally {
+    await supervisor.close();
+    await running;
+    await manager2.close();
+    await h.close();
   }
 });

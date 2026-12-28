@@ -79,6 +79,10 @@ export function createAgyApprovals({ sessionId, baseUrl, tokenFile, fetchImpl, c
   }
 
   return { isNiaTool, request, cardAction(action) {
-    if (action.sessionId === sessionId) pending.get(action.cardId)?.(action);
+    if (action.sessionId !== sessionId) return false;
+    const settle = pending.get(action.cardId);
+    if (!settle) return false;
+    settle(action);
+    return true;
   } };
 }
