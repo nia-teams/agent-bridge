@@ -11,10 +11,14 @@ import {
   formatError,
   isBridgeSessionId,
   loadCredentials,
+  loadLocalMcpConfig,
+  localMcpCliOptions,
   maybeRespawnDaemon,
   normalizeChatStoreArgs,
+  normalizeLocalMcpArgs,
   normalizeServerUrl,
   resolveChatStoreDir,
+  resolveLocalMcpConfigPath,
   runBridgeDaemon,
   runConnectCli,
   runPairingCli,
@@ -26,7 +30,7 @@ import { clientBranding } from './branding.js';
 const usage = `Usage:
   nia-pi connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
   nia-pi pair [--server <url>] [--name <label>] [--config-dir <dir>]
-  nia-pi start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>] [--config-dir <dir>]
+  nia-pi start [--daemon] [--foreground] [--chat-store-dir <dir>] [--mcp-config <config.json>] [--cwd <dir>] [--config-dir <dir>]
                [--pi-bin <path>] [--provider <provider>] [--model <model>] [--thinking <level>]
                [--server <url>] [--session <id>] [--token-file <path>] [--log-file <path>]
   nia-pi status [--config-dir <dir>]
@@ -151,6 +155,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           provider: string,
           model: string,
           thinking: string,
+          ...localMcpCliOptions,
           ...chatStoreCliOptions,
         },
       });
@@ -163,6 +168,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         throw new Error('--token-file requires a nonempty path and --session');
       }
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       const configDir = resolveConfigDir(values['config-dir']);
       const cwd = resolve(values.cwd ?? process.cwd());
       const piOptions = {
@@ -199,9 +206,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia Pi bridge is already running');
 
-      const daemonArgs = normalizeChatStoreArgs(
-        args.filter(arg => arg !== '--daemon'),
-        chatStoreDir,
+      const daemonArgs = normalizeLocalMcpArgs(
+        normalizeChatStoreArgs(
+          args.filter(arg => arg !== '--daemon'),
+          chatStoreDir,
+        ),
+        localMcpPath,
       );
       if (
         values.daemon &&
@@ -218,6 +228,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           tokenFile,
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
+          localMcpConfig,
           cwd,
           onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,

@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { downloadFile, safeName } from './file-transfer.js';
 import { assertAllowedTransferUrl, normalizeServerUrl, BridgeHttpError } from './http.js';
 import { BridgeMessageAssembler } from './message-assembler.js';
-import type { BridgeCardCancelRequest, BridgeCardResultRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
+import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
 
 export interface BridgeHttpOptions { baseUrl: string; tokenFile: string; fetchImpl?: typeof fetch }
 export class BridgeHttp {
@@ -187,14 +187,6 @@ export async function upsertBridgeCard(http: BridgeHttp, req: BridgeCardUpsertRe
 export async function cancelBridgeCard(http: BridgeHttp, req: BridgeCardCancelRequest, signal: AbortSignal) {
   const result = await postWithAuthRetry<{ ok: true; canceled: true }>(http, 'cards/cancel', signal, req);
   if (result?.ok !== true || result.canceled !== true) throw new Error('Invalid Bridge card cancellation acknowledgement');
-  return result;
-}
-
-export async function reportBridgeCardResult(http: BridgeHttp, req: BridgeCardResultRequest, signal: AbortSignal) {
-  const result = await postWithAuthRetry<{ ok: true; cardId: string; status: 'success' | 'failed' }>(http, 'cards/result', signal, req);
-  if (result?.ok !== true || result.cardId !== req.cardId || (result.status !== 'success' && result.status !== 'failed')) {
-    throw new Error('Invalid Bridge card result acknowledgement');
-  }
   return result;
 }
 

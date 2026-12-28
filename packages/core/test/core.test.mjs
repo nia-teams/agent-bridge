@@ -641,70 +641,95 @@ test('nia_search_tools lists full compact directory on empty query, ranks name/n
   } finally { child.stdin.end(); await exit; await relay.close(); }
 });
 
-test('supervisor routes unmatched card_action to handleCardAction before acking', async t => {
+test('supervisor opens unified /api/mcp-tunnel/stream for localMcpConfig and forwards JSON-RPC calls to local HTTP MCP', async t => {
   const tokenFile = join(await temp(t), 'token');
   await writeFile(tokenFile, 'bearer');
-  const acks = [];
-  const handledByAdapter = [];
-  const handledByFallback = [];
-  let response;
+  const localRequests = [];
+  const localMcpUrl = await server(t, async (req, res) => {
+    const body = await readJson(req);
+    localRequests.push({ method: body.method, sessionId: req.headers['mcp-session-id'] });
+    if (body.method === 'initialize') {
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'local-sess-1' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'local-demo', version: '1.0.0' } } }));
+      return;
+    }
+    if (body.method === 'notifications/initialized') {
+      res.writeHead(202).end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } }));
+  });
+
+  let tunnelStream;
+  let tunnelQuery;
+  const tunnelResults = [];
   const baseUrl = await server(t, async (req, res, url) => {
     if (url.pathname === '/api/bridge/stream') {
-      response = res;
       res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
       return;
     }
-    if (url.pathname === '/api/bridge/contract') {
-      return json(res, { tools: [], systemPrompt: '', eventSeq: 1 });
+    if (url.pathname === '/api/mcp-tunnel/stream') {
+      assert.equal(req.headers.authorization, 'Bearer bearer');
+      tunnelQuery = Object.fromEntries(url.searchParams.entries());
+      tunnelStream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders();
+      return;
     }
-    assert.equal(url.pathname, '/api/bridge/events');
-    const body = await readJson(req);
-    for (const ev of body.events) if (ev.type === 'ack') acks.push(ev.deliveryId);
-    return json(res, { ok: true, ackSeq: body.events.at(-1).seq });
+    if (url.pathname === '/api/mcp-tunnel/result') {
+      assert.equal(req.headers.authorization, 'Bearer bearer');
+      tunnelResults.push(await readJson(req));
+      return json(res, { ok: true });
+    }
+    return json(res, { error: `unexpected ${url.pathname}` }, 404);
   });
+
   const supervisor = new BridgeSupervisor({
-    baseUrl, tokenFile, idleMs: 60_000,
-    handleCardAction: async action => {
-      handledByFallback.push(action.cardId);
-      assert.equal(acks.includes(action.deliveryId), false);
+    baseUrl,
+    tokenFile,
+    idleMs: 60_000,
+    localMcpConfig: {
+      'wechat-reply': { url: localMcpUrl },
     },
-    createAdapter: ({ uplink }) => ({
-      async dispatch(command) {
-        await uplink.waitForAck(uplink.emit('ack', { deliveryId: command.deliveries[0].id }));
-      },
+    createAdapter: () => ({
+      async dispatch() {},
       cancel() {},
-      cardAction(action) {
-        if (action.cardId === 'matched-by-adapter') {
-          handledByAdapter.push(action.cardId);
-          return true;
-        }
-        return false;
-      },
       isActive: () => false,
       close() {},
     }),
   });
   const running = supervisor.start();
   try {
-    await waitFor(() => response);
-    // 1. No adapter exists yet -> fallback must run before ack.
-    response.write(sse('card_action', { sessionId: secondSession, eventSeq: 2, deliveryId: 'd-no-adapter', cardId: 'no-adapter', decision: 'approved' }));
-    await waitFor(() => acks.includes('d-no-adapter'));
-    assert.deepEqual(handledByFallback, ['no-adapter']);
-
-    // 2. Spawn adapter via dispatch on session.
-    response.write(sse('dispatch', { sessionId: session, eventSeq: 3, turnId: 't1', deliveries: [{ id: 'd-dispatch', text: 'hi' }] }));
-    await waitFor(() => acks.includes('d-dispatch'));
-
-    // 3. Adapter matches -> fallback must not be called.
-    response.write(sse('card_action', { sessionId: session, eventSeq: 4, deliveryId: 'd-matched', cardId: 'matched-by-adapter', decision: 'approved' }));
-    await waitFor(() => acks.includes('d-matched'));
-    assert.deepEqual(handledByAdapter, ['matched-by-adapter']);
-    assert.deepEqual(handledByFallback, ['no-adapter']);
-
-    // 4. Adapter returns false -> fallback must run before ack.
-    response.write(sse('card_action', { sessionId: session, eventSeq: 5, deliveryId: 'd-unmatched', cardId: 'unmatched-with-adapter', decision: 'approved' }));
-    await waitFor(() => acks.includes('d-unmatched'));
-    assert.deepEqual(handledByFallback, ['no-adapter', 'unmatched-with-adapter']);
-  } finally { await supervisor.close(); await running; }
+    await waitFor(() => tunnelStream);
+    assert.deepEqual(tunnelQuery, { servers: 'wechat-reply' });
+    tunnelStream.write(sse('mcp_rpc', {
+      protocolVersion: 1,
+      requestId: 'req-init',
+      serverName: 'wechat-reply',
+      message: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'nia-teams', version: '1.0.0' } } },
+    }));
+    await waitFor(() => tunnelResults.length === 1);
+    assert.equal(tunnelResults[0].requestId, 'req-init');
+    assert.equal(tunnelResults[0].ok, true);
+    tunnelStream.write(sse('mcp_rpc', {
+      protocolVersion: 1,
+      requestId: 'req-list',
+      serverName: 'wechat-reply',
+      message: { jsonrpc: '2.0', id: 7, method: 'tools/list', params: {} },
+    }));
+    await waitFor(() => tunnelResults.length === 2);
+    assert.equal(tunnelResults[1].protocolVersion, 1);
+    assert.equal(tunnelResults[1].requestId, 'req-list');
+    assert.equal(tunnelResults[1].ok, true);
+    assert.deepEqual(tunnelResults[1].message, {
+      jsonrpc: '2.0',
+      id: 7,
+      result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] },
+    });
+    assert.deepEqual(localRequests.map(r => r.method), ['initialize', 'tools/list']);
+    assert.equal(localRequests[1].sessionId, 'local-sess-1');
+  } finally {
+    await supervisor.close();
+    await running;
+  }
 });

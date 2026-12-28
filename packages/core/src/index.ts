@@ -12,3 +12,12 @@ export * from './daemon.js';
 export * from './process.js';
 export * from './errors.js';
 export * from './http.js';
+export {
+  connectMcpTunnel,
+  isValidTunnelServerName,
+  loadLocalMcpConfig,
+  type LocalMcpConfig,
+  type McpTunnelHandle,
+  type McpTunnelOptions,
+  type McpTunnelServerTarget,
+} from '@nia-teams/mcp-sdk/tunnel';

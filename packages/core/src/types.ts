@@ -53,14 +53,8 @@ export interface BridgeCardAction {
 export interface BridgeCardCancelRequest { sessionId: string; cardId: string }
 export interface BridgeCardUpsertRequest extends BridgeCardCancelRequest {
   toolCallId: string; title: string; subtitle: string; description?: string; defaultExpanded?: boolean;
-  asyncResult?: boolean; actionLabel?: string;
+  actionLabel?: string;
   verifyToolName: string; verifyArguments: Record<string, unknown>;
-}
-export interface BridgeCardResultRequest extends BridgeCardCancelRequest {
-  status: 'success' | 'failed';
-  statusLabel?: string;
-  errorMessage?: string;
-  result?: Record<string, unknown>;
 }
 export interface ThreadAttachment {
   attachmentId?: string; name: string; mimeType: string; size: number;

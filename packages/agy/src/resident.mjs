@@ -360,7 +360,7 @@ export function resolveHostedAgyModelKey(rawModel) {
   return undefined;
 }
 
-export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extraMcpServers = /** @type {Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }>} */ ([]), spawnAgy,
+export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
   stateDir, uplink, hosted = false, hostedModel = false, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
@@ -827,7 +827,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
       write({ id, method, params });
     });
   }
-  const baseParams = systemPrompt => ({ cwd, mcpServers: [mcpServer, ...extraMcpServers],
+  const baseParams = systemPrompt => ({ cwd, mcpServers: [mcpServer],
     ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
   });
   function startChild(token = readLocalAgyToken(agyHome)) {

@@ -204,3 +204,59 @@ export function normalizeChatStoreArgs(args: string[], resolvedDir?: string): st
   if (!replaced) normalized.push('--chat-store-dir', resolvedDir);
   return normalized;
 }
+
+export const localMcpCliOptions = {
+  'mcp-config': { type: 'string' },
+  'mcp-proxy': { type: 'string' },
+} as const;
+
+/** Validate and resolve --mcp-config / --mcp-proxy or NIA_MCP_CONFIG, refusing use with --session. */
+export function resolveLocalMcpConfigPath(
+  values: { 'mcp-config'?: string; 'mcp-proxy'?: string },
+  scoped: boolean,
+  envValue = process.env.NIA_MCP_CONFIG,
+): string | undefined {
+  const explicitConfig = values['mcp-config'];
+  const explicitProxy = values['mcp-proxy'];
+  if (explicitConfig !== undefined && explicitProxy !== undefined) {
+    throw new Error('Cannot pass both --mcp-config and --mcp-proxy');
+  }
+  const explicit = explicitConfig ?? explicitProxy;
+  const flagName = explicitConfig !== undefined ? '--mcp-config' : '--mcp-proxy';
+  if (scoped) {
+    if (explicit !== undefined) throw new Error(`${flagName} cannot be used with --session`);
+    return undefined;
+  }
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (!trimmed) throw new Error(`${flagName} requires a nonempty config path`);
+    return resolve(trimmed);
+  }
+  const trimmedEnv = envValue?.trim();
+  return trimmedEnv ? resolve(trimmedEnv) : undefined;
+}
+
+/** Rewrite any relative --mcp-config / --mcp-proxy flag to an absolute --mcp-config path before daemon respawn. */
+export function normalizeLocalMcpArgs(args: string[], resolvedPath?: string): string[] {
+  if (!resolvedPath) return args;
+  const normalized: string[] = [];
+  let replaced = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      if (!replaced) { normalized.push('--mcp-config', resolvedPath); replaced = true; }
+      normalized.push(...args.slice(i));
+      break;
+    }
+    if ((arg === '--mcp-config' || arg === '--mcp-proxy') && i + 1 < args.length) {
+      if (!replaced) { normalized.push('--mcp-config', resolvedPath); replaced = true; }
+      i++;
+    } else if (arg.startsWith('--mcp-config=') || arg.startsWith('--mcp-proxy=')) {
+      if (!replaced) { normalized.push(`--mcp-config=${resolvedPath}`); replaced = true; }
+    } else {
+      normalized.push(arg);
+    }
+  }
+  if (!replaced) normalized.push('--mcp-config', resolvedPath);
+  return normalized;
+}

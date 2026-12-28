@@ -11,10 +11,14 @@ import {
   formatError,
   isBridgeSessionId,
   loadCredentials,
+  loadLocalMcpConfig,
+  localMcpCliOptions,
   maybeRespawnDaemon,
   normalizeChatStoreArgs,
+  normalizeLocalMcpArgs,
   normalizeServerUrl,
   resolveChatStoreDir,
+  resolveLocalMcpConfigPath,
   runBridgeDaemon,
   runConnectCli,
   runPairingCli,
@@ -32,9 +36,9 @@ const usage = `Usage:
                      [--label <label>] [--no-browser] [--no-start] [--cwd <dir>] [--model <model>]
                      [--platform auto|work|doubao|cli|headless] [--runtime local|cloud]
                      [--require-approval] [--restart-app] [--doubao-bin <path>]
-                     [--chat-store-dir <dir>] [--daemon] [--log-file <path>]
+                     [--chat-store-dir <dir>] [--mcp-config <config.json>] [--daemon] [--log-file <path>]
   nia-doubao pair [--server <url>] [--config-dir <dir>] [--name <label>]
-  nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>] [--config-dir <dir>]
+  nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--mcp-config <config.json>] [--cwd <dir>] [--config-dir <dir>]
                    [--model <model>] [--platform auto|work|doubao|cli|headless] [--runtime local|cloud]
                    [--require-approval] [--restart-app] [--doubao-bin <path>]
                    [--server <url>] [--session <id>] [--token-file <path>] [--log-file <path>]
@@ -107,6 +111,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           'full-auto': boolean,
           'restart-app': boolean,
           'doubao-bin': string,
+          ...localMcpCliOptions,
           ...chatStoreCliOptions,
         },
       });
@@ -126,6 +131,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const doubaoBin = resolveDoubaoBinOption(values['doubao-bin']);
       const cwd = resolve(cwdOption ?? process.cwd());
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], false);
+      const localMcpPath = resolveLocalMcpConfigPath(values, false);
+      if (localMcpPath && !values['no-start']) await loadLocalMcpConfig(localMcpPath);
 
       if (!values['no-start']) {
         await createDoubaoRuntime({
@@ -159,6 +166,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         if (values['restart-app']) startArgs.push('--restart-app');
         if (doubaoBin) startArgs.push('--doubao-bin', doubaoBin);
         if (chatStoreDir) startArgs.push('--chat-store-dir', chatStoreDir);
+        if (localMcpPath) startArgs.push('--mcp-config', localMcpPath);
         if (logFile) startArgs.push('--log-file', logFile);
         startArgs.push('--foreground', '--daemon');
         await maybeRespawnDaemon(startArgs, resolve(configDir, 'bridge.log'));
@@ -236,6 +244,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           'full-auto': boolean,
           'restart-app': boolean,
           'doubao-bin': string,
+          ...localMcpCliOptions,
           ...chatStoreCliOptions,
         },
       });
@@ -251,6 +260,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         throw new Error('--token-file requires a nonempty path and --session');
       }
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       const configDir = resolveConfigDir(values['config-dir']);
       const selectedPlatform = validatePlatform(values.platform);
       const selectedRuntime = validateRuntime(values.runtime);
@@ -295,9 +306,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       });
       await runtime.ready();
 
-      const daemonArgs = normalizeChatStoreArgs(
-        args.filter(arg => arg !== '--daemon'),
-        chatStoreDir,
+      const daemonArgs = normalizeLocalMcpArgs(
+        normalizeChatStoreArgs(
+          args.filter(arg => arg !== '--daemon'),
+          chatStoreDir,
+        ),
+        localMcpPath,
       );
       if (
         values.daemon &&
@@ -314,6 +328,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           tokenFile,
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
+          localMcpConfig,
           cwd,
           capabilities: ['no-session-transcript'],
           onError,

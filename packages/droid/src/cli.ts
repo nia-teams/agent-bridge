@@ -11,10 +11,14 @@ import {
   formatError,
   isBridgeSessionId,
   loadCredentials,
+  loadLocalMcpConfig,
+  localMcpCliOptions,
   maybeRespawnDaemon,
   normalizeChatStoreArgs,
+  normalizeLocalMcpArgs,
   normalizeServerUrl,
   resolveChatStoreDir,
+  resolveLocalMcpConfigPath,
   runBridgeDaemon,
   runConnectCli,
   runPairingCli,
@@ -26,7 +30,7 @@ import { clientBranding } from './branding.js';
 const usage = `Usage:
   nia-droid connect [--server <url>] [--invite <url>] [--agent-name <name>]
   nia-droid pair [--server <url>]
-  nia-droid start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-droid start [--foreground] [--chat-store-dir <path>] [--mcp-config <config.json>] [--session <id>] [--token-file <path>] [--server <url>]
                   [--cwd <dir>] [--model <model>] [--effort <level>] [--autonomy <off|low|medium|high>]
                   [--require-approval] [--droid-bin <path>]
   nia-droid status
@@ -99,6 +103,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           autonomy: string,
           'require-approval': boolean,
           'droid-bin': string,
+          ...localMcpCliOptions,
           ...chatStoreCliOptions,
         },
       });
@@ -110,6 +115,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         throw new Error('--token-file requires a nonempty path and --session');
       }
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       if (values['droid-bin'] === '') throw new Error('--droid-bin requires a nonempty value');
       if (values.cwd === '') throw new Error('--cwd requires a nonempty path');
       const fullAuto = !values['require-approval'];
@@ -135,7 +142,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const dir = await configDirectory(configDir, true);
       const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia Factory Droid bridge is already running');
-      const daemonArgs = normalizeChatStoreArgs(args, chatStoreDir);
+      const daemonArgs = normalizeLocalMcpArgs(normalizeChatStoreArgs(args, chatStoreDir), localMcpPath);
       if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
 
       await runBridgeDaemon(dir, async signal => {
@@ -145,6 +152,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           tokenFile,
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
+          localMcpConfig,
           cwd,
           onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,

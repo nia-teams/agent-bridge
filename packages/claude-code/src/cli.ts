@@ -4,8 +4,9 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, chatStoreCliOptions, configDirectory, findExecutable, formatError,
-  isBridgeSessionId, loadCredentials, maybeRespawnDaemon, normalizeChatStoreArgs, normalizeServerUrl,
-  resolveChatStoreDir, runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
+  isBridgeSessionId, loadCredentials, loadLocalMcpConfig, localMcpCliOptions, maybeRespawnDaemon, normalizeChatStoreArgs,
+  normalizeLocalMcpArgs, normalizeServerUrl, resolveChatStoreDir, resolveLocalMcpConfigPath, runBridgeDaemon, runConnectCli,
+  runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createClaudeAdapter } from './adapter.js';
 import { clientBranding } from './branding.js';
@@ -13,7 +14,7 @@ import { clientBranding } from './branding.js';
 const usage = `Usage:
   nia-claude connect [--server <url>] [--invite <url>] [--agent-name <name>]
   nia-claude pair [--server <url>]
-  nia-claude start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-claude start [--foreground] [--chat-store-dir <path>] [--mcp-config <config.json>] [--session <id>] [--token-file <path>] [--server <url>]
                    [--model <model>] [--claude-bin <path>] [--dangerously-skip-permissions]
   nia-claude status
   nia-claude stop
@@ -60,12 +61,14 @@ export async function main(argv: string[]): Promise<void> {
     }
     case 'start': {
       const { values } = parseArgs({ args, options: { server: string, session: string, 'token-file': string, foreground: boolean,
-        'dangerously-skip-permissions': boolean, model: string, 'claude-bin': string, ...chatStoreCliOptions } });
+        'dangerously-skip-permissions': boolean, model: string, 'claude-bin': string, ...localMcpCliOptions, ...chatStoreCliOptions } });
       const dangerouslySkipPermissions = values['dangerously-skip-permissions'];
       const scoped = values.session !== undefined;
       if (scoped && !isBridgeSessionId(values.session)) throw new Error('--session must be a 24-character hex session ID');
       if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) throw new Error('--token-file requires a nonempty path and --session');
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       if (values.model === '' || values['claude-bin'] === '') throw new Error('--model and --claude-bin require a nonempty value');
       const explicit = values['claude-bin'] ?? (process.env.NIA_CLAUDE_BIN || process.env.CLAUDE_BIN);
       const claudeBin = explicit ? await findExecutable('claude', explicit) : undefined;
@@ -81,11 +84,11 @@ export async function main(argv: string[]): Promise<void> {
       const dir = await configDirectory(configDir, true);
       const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia Claude Code bridge is already running');
-      const daemonArgs = normalizeChatStoreArgs(args, chatStoreDir);
+      const daemonArgs = normalizeLocalMcpArgs(normalizeChatStoreArgs(args, chatStoreDir), localMcpPath);
       if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) return;
       await runBridgeDaemon(dir, async signal => {
         const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
-        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, onError,
+        const supervisor = new BridgeSupervisor({ baseUrl, tokenFile, sessionId: values.session?.toLowerCase(), chatStoreDir, localMcpConfig, onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
           createAdapter: options => createClaudeAdapter(options, { stateDir: dir, credentials, onError, claudeBin,
             model: values.model, dangerouslySkipPermissions }),

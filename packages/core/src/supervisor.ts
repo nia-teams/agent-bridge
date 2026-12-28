@@ -1,5 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { connectMcpTunnel } from '@nia-teams/mcp-sdk/tunnel';
+import type { LocalMcpConfig, McpTunnelHandle } from '@nia-teams/mcp-sdk/tunnel';
 import { ChatStore, isChatRequestType } from './chat-store.js';
 import { isDocRequestType, LocalDocStore } from './doc-store.js';
 import { BridgeHttpError } from './http.js';
@@ -16,6 +19,7 @@ export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'ses
   idleMs?: number;
   reconnectMs?: number;
   chatStoreDir?: string;
+  localMcpConfig?: LocalMcpConfig;
   cwd?: string;
   capabilities?: readonly string[];
   refreshToken?: () => Promise<unknown>;
@@ -28,6 +32,7 @@ export class BridgeSupervisor {
   private readonly originTasks = new Set<Promise<void>>();
   private readonly chatStore?: ChatStore;
   private readonly docStore?: LocalDocStore;
+  private readonly mcpTunnel?: McpTunnelHandle;
   private readonly workspace?: WorkspaceHandler;
   private readonly capabilities?: readonly string[];
   private scopedCursor?: number;
@@ -37,6 +42,7 @@ export class BridgeSupervisor {
     if (options.sessionId !== undefined && !isBridgeSessionId(options.sessionId)) throw new Error('Invalid Bridge session ID');
     if (options.sessionId !== undefined) {
       if (options.chatStoreDir !== undefined) throw new Error('--chat-store-dir cannot be used with --session');
+      if (options.localMcpConfig !== undefined) throw new Error('--mcp-config cannot be used with --session');
     } else {
       if (options.chatStoreDir !== undefined && !options.chatStoreDir.trim()) throw new Error('--chat-store-dir requires a nonempty path');
       const chatStoreDir = options.chatStoreDir?.trim() || process.env.NIA_CHAT_STORE_DIR?.trim() || undefined;
@@ -45,6 +51,21 @@ export class BridgeSupervisor {
           error => this.options.onError?.(error), options.fetchImpl);
         this.docStore = new LocalDocStore(chatStoreDir, {
           onError: error => this.options.onError?.(error),
+        });
+      }
+      if (options.localMcpConfig && Object.keys(options.localMcpConfig).length > 0) {
+        this.mcpTunnel = connectMcpTunnel({
+          baseUrl: this.http.baseUrl,
+          getToken: async signal => {
+            const token = (await readFile(options.tokenFile, { encoding: 'utf8', signal })).trim();
+            if (!token || /\s/.test(token)) throw new Error('Invalid Bridge bearer token file');
+            return token;
+          },
+          refreshToken: options.refreshToken,
+          servers: options.localMcpConfig,
+          fetchImpl: options.fetchImpl,
+          reconnectMs: options.reconnectMs,
+          onError: options.onError,
         });
       }
       if (liveOriginSupported) {
@@ -141,6 +162,11 @@ export class BridgeSupervisor {
       await this.docStore.initialize();
       if (signal.aborted) return;
     }
+    const tunnelRun = this.mcpTunnel ? this.mcpTunnel.start().catch(error => {
+      if (!signal.aborted) {
+        try { this.options.onError?.(error instanceof Error ? error : new Error(formatError(error))); } catch {}
+      }
+    }) : undefined;
     const idleMs = this.options.idleMs ?? 60_000;
     const sweep = setInterval(() => {
       const now = Date.now();
@@ -232,6 +258,8 @@ export class BridgeSupervisor {
     } finally {
       this.controller.abort();
       clearInterval(sweep);
+      await this.mcpTunnel?.close().catch(() => {});
+      await tunnelRun;
       for (const [id, worker] of this.workers) this.retire(id, worker);
       await Promise.all([...this.retiring.values(), ...this.originTasks]);
       if (this.docStore) {

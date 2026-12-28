@@ -3,8 +3,9 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, chatStoreCliOptions, configDirectory, defaultConfigDir,
-  formatError, isBridgeSessionId, loadCredentials, maybeRespawnDaemon, normalizeChatStoreArgs, normalizeServerUrl,
-  resolveChatStoreDir, runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
+  formatError, isBridgeSessionId, loadCredentials, loadLocalMcpConfig, localMcpCliOptions, maybeRespawnDaemon,
+  normalizeChatStoreArgs, normalizeLocalMcpArgs, normalizeServerUrl, resolveChatStoreDir, resolveLocalMcpConfigPath,
+  runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createWorkBuddyAdapter } from './adapter.js';
 import { clientBranding } from './branding.js';
@@ -13,7 +14,7 @@ import { preflightWorkBuddyEnvironment, resolveCodeBuddyBinary, resolveWorkBuddy
 const usage = `Usage:
   nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
   nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
-  nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--mcp-config <config.json>] [--session <id>] [--token-file <path>] [--server <url>]
                       [--config-dir <dir>] [--cwd <dir>] [--model <model>] [--codebuddy-bin <path>] [--require-approval]
   nia-workbuddy status [--config-dir <dir>]
   nia-workbuddy stop [--config-dir <dir>]
@@ -132,6 +133,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           model: string,
           'codebuddy-bin': string,
           'require-approval': boolean,
+          ...localMcpCliOptions,
           ...chatStoreCliOptions,
         },
       });
@@ -149,6 +151,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         throw new Error('--cwd must not be empty');
       }
       const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       const configDir = resolveConfigDir(values['config-dir']);
       const cwd = resolve(values.cwd ?? process.cwd());
       const fullAuto = !values['require-approval'];
@@ -181,7 +185,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia WorkBuddy bridge is already running');
 
-      const daemonArgs = normalizeChatStoreArgs(args, chatStoreDir);
+      const daemonArgs = normalizeLocalMcpArgs(normalizeChatStoreArgs(args, chatStoreDir), localMcpPath);
       if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) {
         return;
       }
@@ -193,6 +197,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           tokenFile,
           sessionId: values.session?.toLowerCase(),
           chatStoreDir,
+          localMcpConfig,
           cwd,
           onError,
           refreshToken: refresher ? () => refresher.refresh() : undefined,
