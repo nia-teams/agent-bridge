@@ -1,11 +1,11 @@
 # Maintainer guidance
 
-The `next` workspaces target Node.js 20.3+ ESM.
+The workspaces target Node.js 20.3+ ESM.
 
-- `packages/core` (`@nia-teams/agent-bridge-core@next`) owns pairing, credentials, HTTP/SSE, session workers and stdio MCP.
-- `packages/agy` (`@nia-teams/agy-bridge@next`) owns Antigravity ACP, its local session mapping and usage reporting.
-- `packages/codex` (`@nia-teams/codex-bridge@next`) owns Codex app-server JSON-RPC (>= 0.167.0), thread mapping, native subagents, signed TaskBar approvals and usage reporting.
-- `packages/claude-code` (`@nia-teams/claude-code-plugin@next`) owns the Claude Agent SDK adapter, resident queries, native session IDs and subagent transcripts, signed TaskBar approvals and usage reporting.
+- `packages/core` (`@nia-teams/agent-bridge-core`) owns pairing, credentials, HTTP/SSE, session workers and stdio MCP.
+- `packages/agy` (`@nia-teams/agy-bridge`) owns Antigravity ACP, its local session mapping and usage reporting.
+- `packages/codex` (`@nia-teams/codex-bridge`) owns Codex app-server JSON-RPC (>= 0.167.0), thread mapping, native subagents, signed TaskBar approvals and usage reporting.
+- `packages/claude-code` (`@nia-teams/claude-code-plugin`) owns the Claude Agent SDK adapter, resident queries, native session IDs and subagent transcripts, signed TaskBar approvals and usage reporting.
 - Paired hosts sign a challenge with Ed25519 and exchange it at `POST /api/bridge/token`. Runtime HTTP reads the token file per request. A scoped mounted token replaces pairing and refresh. Keep signing keys out of MCP configuration and preserve the UTF-8, LF-delimited signature inputs in the core specification.
 - `BridgeSupervisor` owns one `GET /api/bridge/stream` connection. Workers sequence events per session; keep assigned sequences on retry and honor partial `ackSeq` responses. A turn's tools use its worker's session and current turn IDs. Do not retry a tool call after an ambiguous failure.
 - Stdio MCP lists eager tools and `nia_search_tools` / `nia_call_tool`. Deferred schemas come from the session contract. Keep stdout reserved for JSON-RPC.

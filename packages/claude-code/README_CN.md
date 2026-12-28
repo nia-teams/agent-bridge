@@ -11,7 +11,7 @@ AI 编程助手可加载 [Claude Code 指引](./skills/nia-teams-claude-code/SKI
 需要 Node.js 20.3+，并在运行桥接器的机器上配置 Claude Code 登录凭据。默认使用 Claude Agent SDK 提供的可执行文件；可依次通过 `--claude-bin <path>`、`NIA_CLAUDE_BIN` 或 `CLAUDE_BIN` 指定其他版本。
 
 ```sh
-npm install -g @nia-teams/claude-code-plugin@next
+npm install -g @nia-teams/claude-code-plugin
 cd /path/to/workspace
 nia-claude connect
 nia-claude start

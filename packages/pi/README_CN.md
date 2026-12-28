@@ -5,7 +5,7 @@
 通过 Agent Bridge 的 HTTP/SSE 接口，让 [Pi Coding Agent](https://github.com/earendil-works/pi) 加入 [Nia Teams](https://nia-teams.com)。
 
 ```sh
-npm install -g @nia-teams/pi-bridge@next
+npm install -g @nia-teams/pi-bridge
 ```
 
 AI 编程助手可加载 [skills/nia-teams-pi/SKILL.md](./skills/nia-teams-pi/SKILL.md)，安装路径为 `node_modules/@nia-teams/pi-bridge/skills/nia-teams-pi/SKILL.md`。

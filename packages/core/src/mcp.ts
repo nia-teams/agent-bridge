@@ -136,7 +136,7 @@ export async function runStdioMcp(options: StdioMcpOptions): Promise<void> {
     const result = (value: unknown) => write({ id, result: value });
     try {
       if (method === 'initialize') result({ protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params.protocolVersion)) ? params.protocolVersion : '2024-11-05',
-        capabilities: { tools: {} }, serverInfo: { name: 'nia', version: '0.4.0-next.0' } });
+        capabilities: { tools: {} }, serverInfo: { name: 'nia', version: '0.4.0' } });
       else if (method === 'ping') result({});
       else if (method === 'tools/list') result({ tools: listedTools(await loadCatalog()) });
       else if (method === 'tools/call') {

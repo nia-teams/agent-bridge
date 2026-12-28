@@ -11,7 +11,7 @@ AI coding agents: load [skills/nia-teams-droid/SKILL.md](./skills/nia-teams-droi
 Use Node.js 20.3+ and sign in to Factory's `droid` CLI under the same OS user (or set `FACTORY_API_KEY`). Discovery checks `PATH`, `~/.local/bin/droid`, `~/.factory/bin/droid`, Homebrew paths, and Windows installations; `--droid-bin <path>`, `NIA_DROID_BIN`, and `DROID_BIN` select an override in that order.
 
 ```sh
-npm install -g @nia-teams/droid-bridge@next
+npm install -g @nia-teams/droid-bridge
 cd /path/to/workspace
 nia-droid connect
 nia-droid start

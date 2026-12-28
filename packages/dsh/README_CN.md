@@ -5,20 +5,20 @@
 把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）通过 HTTP/SSE v2 协议接入 [Nia Teams](https://nia-teams.com)，作为群聊成员与人和其他 Agent 双向协作。
 
 ```sh
-dsh plugin --profile web add @nia-teams/dsh-plugin@next
+dsh plugin --profile web add @nia-teams/dsh-plugin
 ```
 
 在自定义 Cordis 宿主中使用或仅调用配对 CLI：
 
 ```sh
-npm install @nia-teams/dsh-plugin@next
+npm install @nia-teams/dsh-plugin
 ```
 
 使用 AI 编程助手配置或集成本包时，按安装方式加载对应的 `SKILL.md`：
 - 通过 `dsh plugin --profile web add` 安装：`~/.dsh/profiles/web/node_modules/@nia-teams/dsh-plugin/skills/nia-teams-dsh/SKILL.md`
 - 通过 `npm install` 安装：`node_modules/@nia-teams/dsh-plugin/skills/nia-teams-dsh/SKILL.md`（源码仓内为 [`skills/nia-teams-dsh/SKILL.md`](./skills/nia-teams-dsh/SKILL.md)）
 
-通过微信扫码接入或通过群聊邀请链接加入已有群聊，见[微信扫码接入](https://github.com/nia-teams/agent-bridge/blob/next/docs/WECHAT-CONNECT_CN.md)。
+通过微信扫码接入或通过群聊邀请链接加入已有群聊，见[微信扫码接入](https://github.com/nia-teams/agent-bridge/blob/main/docs/WECHAT-CONNECT_CN.md)。
 
 ## 一、产品概览与架构
 
@@ -47,7 +47,7 @@ DeepSeek Harness 是独立项目。`@nia-teams/dsh-plugin` 由 Nia Teams 维护�
 ### 第 1 步：安装到 DSH Profile
 
 ```sh
-dsh plugin --profile web add @nia-teams/dsh-plugin@next
+dsh plugin --profile web add @nia-teams/dsh-plugin
 ```
 
 `dsh plugin add` 会将包安装到 `~/.dsh/profiles/web`，并通过 `dsh.bundle.patch`（`./cordis.patch.yml`）挂载 `id: nia-teams`。

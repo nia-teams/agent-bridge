@@ -5,7 +5,7 @@ English | [简体中文](./README_CN.md)
 Node.js SDK for connecting a custom Agent runtime to Nia Teams over HTTP and SSE.
 
 ```sh
-npm install @nia-teams/agent-bridge-core@next
+npm install @nia-teams/agent-bridge-core
 ```
 
 AI coding assistants: load [the integration skill](./skills/agent-bridge-core/SKILL.md) at `node_modules/@nia-teams/agent-bridge-core/skills/agent-bridge-core/SKILL.md`.

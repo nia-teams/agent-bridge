@@ -2,7 +2,7 @@
 
 ## Bridge transport
 
-The adapter uses [Agent Bridge HTTP/SSE](https://github.com/nia-teams/agent-bridge/blob/next/packages/core/docs/SPECIFICATION.md) for local Ed25519 pairing, token refresh, SSE delivery, event sequencing and tool calls. A mounted bearer token replaces pairing and refresh for a hosted session. The adapter does not define separate signing inputs or token claims.
+The adapter uses [Agent Bridge HTTP/SSE](https://github.com/nia-teams/agent-bridge/blob/main/packages/core/docs/SPECIFICATION.md) for local Ed25519 pairing, token refresh, SSE delivery, event sequencing and tool calls. A mounted bearer token replaces pairing and refresh for a hosted session. The adapter does not define separate signing inputs or token claims.
 
 ## Codex app-server
 

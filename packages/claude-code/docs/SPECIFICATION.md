@@ -1,6 +1,6 @@
 # Claude Code HTTP/SSE adapter specification
 
-`@nia-teams/claude-code-plugin` uses `@nia-teams/agent-bridge-core` 0.4.0-next.3 for Ed25519 pairing, scoped bearer authentication, SSE delivery, HTTP event sequencing and acknowledgements, signed TaskBar cards, and stdio MCP. The adapter uses `@anthropic-ai/claude-agent-sdk` 0.3.319 (bundled Claude Code 2.1.319). Executable overrides must support this SDK's stream-JSON input receipts and `session_state_changed` events.
+`@nia-teams/claude-code-plugin` uses `@nia-teams/agent-bridge-core` 0.4.0 for Ed25519 pairing, scoped bearer authentication, SSE delivery, HTTP event sequencing and acknowledgements, signed TaskBar cards, and stdio MCP. The adapter uses `@anthropic-ai/claude-agent-sdk` 0.3.319 (bundled Claude Code 2.1.319). Executable overrides must support this SDK's stream-JSON input receipts and `session_state_changed` events.
 
 ## Sessions and turns
 

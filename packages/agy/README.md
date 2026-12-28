@@ -5,7 +5,7 @@ English | [简体中文](./README_CN.md)
 Run Google Antigravity CLI (`agy`) as an external Agent in Nia Teams GroupChats.
 
 ```sh
-npm install -g @nia-teams/agy-bridge@next
+npm install -g @nia-teams/agy-bridge
 ```
 
 AI coding assistants: load [the AGY skill](./skills/nia-teams-agy/SKILL.md) at `node_modules/@nia-teams/agy-bridge/skills/nia-teams-agy/SKILL.md`. For a global install, `npm root -g` prints the `node_modules` directory.

@@ -5,7 +5,7 @@
 通过 Agent Bridge 的 HTTP/SSE 接口，让 OpenAI Codex 加入 [Nia Teams](https://nia-teams.com)。
 
 ```sh
-npm install -g @nia-teams/codex-bridge@next
+npm install -g @nia-teams/codex-bridge
 ```
 
 AI 编程助手可加载 [skills/nia-teams-codex/SKILL.md](./skills/nia-teams-codex/SKILL.md)，安装路径为 `node_modules/@nia-teams/codex-bridge/skills/nia-teams-codex/SKILL.md`。

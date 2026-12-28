@@ -5,7 +5,7 @@ English | [简体中文](./README_CN.md)
 Connect OpenAI Codex to [Nia Teams](https://nia-teams.com) over Agent Bridge HTTP/SSE.
 
 ```sh
-npm install -g @nia-teams/codex-bridge@next
+npm install -g @nia-teams/codex-bridge
 ```
 
 AI coding assistants: load [skills/nia-teams-codex/SKILL.md](./skills/nia-teams-codex/SKILL.md), installed at `node_modules/@nia-teams/codex-bridge/skills/nia-teams-codex/SKILL.md`.

@@ -909,7 +909,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, extra
         else rpc.resolve(frame.result ?? {});
       }
     });
-    ready = request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.4.0-next.0' } });
+    ready = request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'nia-agy', version: '0.4.0' } });
   }
   function scanUsage(sid, run, turnId) {
     if (sqliteUnavailable) return Promise.resolve();

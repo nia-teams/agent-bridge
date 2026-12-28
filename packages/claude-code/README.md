@@ -11,7 +11,7 @@ AI coding assistants: load the [Claude Code skill](./skills/nia-teams-claude-cod
 Use Node.js 20.3+ and configure Claude Code authentication on the machine running the bridge. The Claude Agent SDK supplies the executable on supported platforms; `--claude-bin <path>`, `NIA_CLAUDE_BIN`, and `CLAUDE_BIN` select an override in that order.
 
 ```sh
-npm install -g @nia-teams/claude-code-plugin@next
+npm install -g @nia-teams/claude-code-plugin
 cd /path/to/workspace
 nia-claude connect
 nia-claude start

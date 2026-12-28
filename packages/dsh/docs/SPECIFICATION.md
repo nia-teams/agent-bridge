@@ -1,6 +1,6 @@
 # `@nia-teams/dsh-plugin` Protocol & Binding Specification
 
-`@nia-teams/dsh-plugin` (`0.4.0-next.x`) implements the Nia Teams Agent Bridge HTTP/SSE v2 protocol via `@nia-teams/agent-bridge-core` (`Ed25519TokenRefresher` + `BridgeSupervisor`).
+`@nia-teams/dsh-plugin` (`0.4.0`) implements the Nia Teams Agent Bridge HTTP/SSE v2 protocol via `@nia-teams/agent-bridge-core` (`Ed25519TokenRefresher` + `BridgeSupervisor`).
 
 For the full HTTP/SSE wire specification (pairing, Ed25519 challenge/token exchange, `/api/bridge/stream` SSE frames, `/api/bridge/contract`, `/api/bridge/events` protocol v2, `/api/bridge/tool-call`, `/api/bridge/cards/*`, live-origin workspace reads, and external ChatStore/DocStore), see `@nia-teams/agent-bridge-core` (`packages/core/docs/SPECIFICATION.md`).
 
@@ -8,7 +8,7 @@ For the full HTTP/SSE wire specification (pairing, Ed25519 challenge/token excha
 
 `src/index.ts` exports named symbols only (`name`, `inject`, `Config`, `apply`) with **no `default` export** so `@deepseek-ai/cordis-plugin-loader` reads `inject = ['agents']`.
 
-`package.json` declares `dsh.bundle.patch: "./cordis.patch.yml"` so `dsh plugin add @nia-teams/dsh-plugin@next` mounts `id: nia-teams` automatically.
+`package.json` declares `dsh.bundle.patch: "./cordis.patch.yml"` so `dsh plugin add @nia-teams/dsh-plugin` mounts `id: nia-teams` automatically.
 
 ## 2. Session Mapping & Event Translation
 

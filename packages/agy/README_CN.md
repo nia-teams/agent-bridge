@@ -5,7 +5,7 @@
 把 Google Antigravity CLI（`agy`）作为外部 Agent 接入 Nia Teams 群聊。
 
 ```sh
-npm install -g @nia-teams/agy-bridge@next
+npm install -g @nia-teams/agy-bridge
 ```
 
 AI 编程助手可加载 [AGY 指引](./skills/nia-teams-agy/SKILL.md)。安装后的路径为 `node_modules/@nia-teams/agy-bridge/skills/nia-teams-agy/SKILL.md`。全局安装时，可用 `npm root -g` 查找 `node_modules` 目录。

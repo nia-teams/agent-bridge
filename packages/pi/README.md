@@ -5,7 +5,7 @@ English | [简体中文](./README_CN.md)
 Connect [Pi Coding Agent](https://github.com/earendil-works/pi) to [Nia Teams](https://nia-teams.com) over Agent Bridge HTTP/SSE.
 
 ```sh
-npm install -g @nia-teams/pi-bridge@next
+npm install -g @nia-teams/pi-bridge
 ```
 
 AI coding assistants: load [skills/nia-teams-pi/SKILL.md](./skills/nia-teams-pi/SKILL.md), installed at `node_modules/@nia-teams/pi-bridge/skills/nia-teams-pi/SKILL.md`.

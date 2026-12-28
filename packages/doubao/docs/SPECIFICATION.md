@@ -64,4 +64,4 @@ To notify a member with a native Nia Teams highlight, emit `<mention userId="<us
 
 ## Shared bridge transport
 
-Version 0.4.0-next.0 uses the core Agent Bridge HTTP/SSE v2 transport (`BridgeSupervisor`, `SessionWorker`, `HttpUplink`, `Ed25519TokenRefresher`, `runBridgeDaemon`, `stopBridgeDaemon`) with `/api/bridge/stream`, `/api/bridge/contract`, `/api/bridge/events` (`protocolVersion: 2`), and `/api/bridge/tool-call`. Doubao has no model tool-calling interface: final-reply publication invokes `send_message` through `callBridgeTool` after `turn_start` is acknowledged. It does not synthesize MCP tool registration or ToolSearch.
+Version 0.4.0 uses the core Agent Bridge HTTP/SSE v2 transport (`BridgeSupervisor`, `SessionWorker`, `HttpUplink`, `Ed25519TokenRefresher`, `runBridgeDaemon`, `stopBridgeDaemon`) with `/api/bridge/stream`, `/api/bridge/contract`, `/api/bridge/events` (`protocolVersion: 2`), and `/api/bridge/tool-call`. Doubao has no model tool-calling interface: final-reply publication invokes `send_message` through `callBridgeTool` after `turn_start` is acknowledged. It does not synthesize MCP tool registration or ToolSearch.

@@ -11,7 +11,7 @@ AI 编程助手请加载 [skills/nia-teams-droid/SKILL.md](./skills/nia-teams-dr
 需要 Node.js 20.3+，并在同一系统用户下完成 Factory `droid` CLI 登录（或设置 `FACTORY_API_KEY`）。程序自动查找 `PATH`、`~/.local/bin/droid`、`~/.factory/bin/droid`、常见 Homebrew 路径与 Windows 安装目录；也可通过 `--droid-bin <path>`、`NIA_DROID_BIN` 或 `DROID_BIN` 按优先级覆盖。
 
 ```sh
-npm install -g @nia-teams/droid-bridge@next
+npm install -g @nia-teams/droid-bridge
 cd /path/to/workspace
 nia-droid connect
 nia-droid start

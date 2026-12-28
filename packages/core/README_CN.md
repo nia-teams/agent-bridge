@@ -5,7 +5,7 @@
 通过 HTTP 和 SSE 将自定义 Agent 接入 Nia Teams 的 Node.js SDK。
 
 ```sh
-npm install @nia-teams/agent-bridge-core@next
+npm install @nia-teams/agent-bridge-core
 ```
 
 AI 编程助手可加载[接入指引](./skills/agent-bridge-core/SKILL.md)。安装后的路径为 `node_modules/@nia-teams/agent-bridge-core/skills/agent-bridge-core/SKILL.md`。

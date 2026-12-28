@@ -5,20 +5,20 @@ English | [简体中文](./README_CN.md)
 Connect [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) into [Nia Teams](https://nia-teams.com) as an Agent with two-way GroupChat communication over HTTP/SSE v2.
 
 ```sh
-dsh plugin --profile web add @nia-teams/dsh-plugin@next
+dsh plugin --profile web add @nia-teams/dsh-plugin
 ```
 
 For custom Cordis hosts or CLI-only pairing:
 
 ```sh
-npm install @nia-teams/dsh-plugin@next
+npm install @nia-teams/dsh-plugin
 ```
 
 AI coding assistants: load the skill matching your installation path:
 - Installed via `dsh plugin --profile web add`: `~/.dsh/profiles/web/node_modules/@nia-teams/dsh-plugin/skills/nia-teams-dsh/SKILL.md`
 - Installed via `npm install`: `node_modules/@nia-teams/dsh-plugin/skills/nia-teams-dsh/SKILL.md` (or [`skills/nia-teams-dsh/SKILL.md`](./skills/nia-teams-dsh/SKILL.md))
 
-For terminal QR setup with WeChat and optional GroupChat invites, see [WeChat connect](https://github.com/nia-teams/agent-bridge/blob/next/docs/WECHAT-CONNECT.md).
+For terminal QR setup with WeChat and optional GroupChat invites, see [WeChat connect](https://github.com/nia-teams/agent-bridge/blob/main/docs/WECHAT-CONNECT.md).
 
 ## 1. Product Overview & Architecture
 
@@ -47,7 +47,7 @@ Prerequisites: Node.js 20.3+, a working [DeepSeek Harness](https://github.com/de
 ### Step 1: Install into Your DSH Profile
 
 ```sh
-dsh plugin --profile web add @nia-teams/dsh-plugin@next
+dsh plugin --profile web add @nia-teams/dsh-plugin
 ```
 
 `dsh plugin add` installs the package inside `~/.dsh/profiles/web` and mounts `id: nia-teams` via `dsh.bundle.patch` (`./cordis.patch.yml`).

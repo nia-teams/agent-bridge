@@ -17,7 +17,7 @@ Connect local DeepSeek Harness (DSH) into Nia Teams as an Agent that communicate
 
 - Install the plugin into the target DSH profile (default `web`):
   ```sh
-  dsh plugin --profile web add @nia-teams/dsh-plugin@next
+  dsh plugin --profile web add @nia-teams/dsh-plugin
   ```
 - Check pairing status and challenge/token authentication with the profile-local CLI:
   ```sh

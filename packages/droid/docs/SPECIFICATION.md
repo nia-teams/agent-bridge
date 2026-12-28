@@ -1,6 +1,6 @@
 # Factory Droid HTTP/SSE v2 adapter specification
 
-`@nia-teams/droid-bridge` uses `@nia-teams/agent-bridge-core@0.4.0-next.16` for Ed25519 pairing, scoped bearer authentication, SSE delivery, HTTP/SSE protocol v2 event sequencing and message assembly, signed TaskBar cards, and stdio MCP. The adapter uses `@factory/droid-sdk` (`@factory/droid-sdk/node`).
+`@nia-teams/droid-bridge` uses `@nia-teams/agent-bridge-core@0.4.0` for Ed25519 pairing, scoped bearer authentication, SSE delivery, HTTP/SSE protocol v2 event sequencing and message assembly, signed TaskBar cards, and stdio MCP. The adapter uses `@factory/droid-sdk` (`@factory/droid-sdk/node`).
 
 ## Process and authentication
 
