@@ -127,11 +127,12 @@ export async function verifyConfirmationToken(meta: Record<string, unknown> | un
     !nonblank(claims.jti) || claims.confirmation_card_id !== expected.cardId || claims.context_server !== 'agent-bridge' ||
     claims.context_destination !== 'https://nia-teams.com/ws/agent-bridge' || claims.context_tool !== expected.tool ||
     claims.context_arguments_sha256 !== canonicalJsonSha256(expected.arguments)) throw invalidConfirmation();
+  const CLOCK_SKEW_SEC = 30;
   const checkLifetime = () => {
     const now = Math.floor(Date.now() / 1000), { iat, exp, nbf } = claims;
     if (typeof iat !== 'number' || !Number.isSafeInteger(iat) || typeof exp !== 'number' ||
       !Number.isSafeInteger(exp) || exp <= now || exp - iat > 300 ||
-      (nbf !== undefined && (typeof nbf !== 'number' || !Number.isSafeInteger(nbf) || nbf > now))) throw invalidConfirmation();
+      (nbf !== undefined && (typeof nbf !== 'number' || !Number.isSafeInteger(nbf) || nbf > now + CLOCK_SKEW_SEC))) throw invalidConfirmation();
   };
   checkLifetime();
   // The issuer comes from trusted bridge configuration/contract, never the token header or claims.

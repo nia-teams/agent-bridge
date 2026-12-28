@@ -8,7 +8,9 @@ import { sse, session, temp } from './helpers.mjs';
 
 const cardId = `agent_bridge:${session}:unique-card`;
 
-test('RS256 confirmation binds the exact operation and rejects forged, expired or malformed proofs', async () => {
+test('RS256 confirmation binds the exact operation and rejects forged, expired or malformed proofs', async t => {
+  const fixedNowSec = 1_800_000_000;
+  t.mock.method(Date, 'now', () => fixedNowSec * 1000);
   const fixture = confirmationFixture();
   const expected = { issuer: 'https://issuer.invalid', cardId, tool: 'agy.approval', arguments: { x: ['foo', { z: 2, a: 1 }], a: true } };
   const options = { fetchImpl: async (url, init) => {
@@ -20,8 +22,10 @@ test('RS256 confirmation binds the exact operation and rejects forged, expired o
   const meta = token => ({ 'nia/confirmationToken': token });
   const valid = fixture.token(expected);
   await verifyConfirmationToken(meta(valid), { ...expected, arguments: { a: true, x: ['foo', { a: 1, z: 2 }] } }, options);
-  const aheadClock = fixture.token(expected, { iat: Math.floor(Date.now() / 1000) + 5, exp: Math.floor(Date.now() / 1000) + 305 });
+  const aheadClock = fixture.token(expected, { iat: fixedNowSec + 5, nbf: fixedNowSec + 5, exp: fixedNowSec + 305 });
   await verifyConfirmationToken(meta(aheadClock), expected, options);
+  const edgeClock = fixture.token(expected, { iat: fixedNowSec + 30, nbf: fixedNowSec + 30, exp: fixedNowSec + 330 });
+  await verifyConfirmationToken(meta(edgeClock), expected, options);
   await assert.rejects(verifyConfirmationToken(undefined, expected, options));
   await assert.rejects(verifyConfirmationToken(meta(valid), { ...expected, arguments: { x: 'foo', a: true } }, options));
   await assert.rejects(verifyConfirmationToken(meta(valid), { ...expected, cardId: `${cardId}-other` }, options));
@@ -30,13 +34,13 @@ test('RS256 confirmation binds the exact operation and rejects forged, expired o
     fixture.token(expected, { context_tool: 'other' }),
     fixture.token(expected, { context_destination: 'https://other.invalid/' }),
     fixture.token(expected, { exp: 0 }),
-    fixture.token(expected, { iat: Math.floor(Date.now() / 1000) - 10 }),
+    fixture.token(expected, { iat: fixedNowSec - 10 }),
     fixture.token(expected, { human_confirmed: false }),
     fixture.token(expected, { iss: 'https://other.invalid' }),
     fixture.token(expected, { aud: 'https://nia-teams.com/ws/agent-bridge' }),
     fixture.token(expected, { sub: 'other' }),
     fixture.token(expected, { principal_type: 'user' }),
-    fixture.token(expected, { nbf: Math.floor(Date.now() / 1000) + 30 }),
+    fixture.token(expected, { nbf: fixedNowSec + 31 }),
     fixture.token(expected, { confirmed_by: 'bad' }),
     fixture.token(expected, {}, { alg: 'HS256' }),
     fixture.token(expected, {}, { kid: 'wrong' }),

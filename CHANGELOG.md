@@ -2,6 +2,12 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.4.2] - 2026-12-28
+
+### Fixed
+- **Confirmation token `nbf` clock-skew tolerance (`@nia-teams/agent-bridge-core`)**: Allow up to 30 seconds of clock skew on `nbf` in `verifyConfirmationToken` (while preserving the 300-second `exp - iat` maximum lifetime) so hosts whose local clock lags slightly behind the server do not reject valid signed TaskBar approval cards.
+- Aligned all 9 adapter packages to `@nia-teams/agent-bridge-core@0.4.2`.
+
 ## [0.4.1] - 2026-12-28
 
 ### Fixed
