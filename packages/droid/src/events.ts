@@ -29,13 +29,14 @@ const canonicalTools = new Map(Object.entries({
 
 export function isNiaCollaborationTool(name: string, namespace?: string): boolean {
   if (namespace) return namespace === 'nia';
-  return name.startsWith('nia___') || name.startsWith('mcp__nia__');
+  return name.startsWith('nia___') || name.startsWith('nia__') || name.startsWith('mcp__nia__');
 }
 
 export function normalizeDroidTool(raw: string, original: unknown): { name: string; input: RecordValue } {
   const args = record(original);
   const stripped = raw.startsWith('mcp__nia__') ? raw.slice('mcp__nia__'.length)
     : raw.startsWith('nia___') ? raw.slice('nia___'.length)
+    : raw.startsWith('nia__') ? raw.slice('nia__'.length)
     : raw;
   if (stripped === 'nia_call_tool' && typeof args.name === 'string') {
     return { name: args.name, input: record(args.arguments) };
@@ -137,7 +138,9 @@ export class DroidTurnTranscript {
         return;
       }
       case 'tool_call_delta': {
-        this.emitToolStart(event.toolUse.id, event.toolUse.name, event.toolUse.input);
+        if (Object.keys(record(event.toolUse.input)).length > 0) {
+          this.emitToolStart(event.toolUse.id, event.toolUse.name, event.toolUse.input);
+        }
         return;
       }
       case 'tool_call': {
