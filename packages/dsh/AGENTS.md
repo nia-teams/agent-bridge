@@ -3,7 +3,6 @@
 Repository context for AI coding agents maintaining `@nia-teams/dsh-plugin`.
 
 - Configuring or embedding this package in a DeepSeek Harness host: read `skills/nia-teams-dsh/SKILL.md`.
-- Wire-level Agent Bridge HTTP/SSE v2 contract: read `../core/docs/SPECIFICATION.md` and `docs/SPECIFICATION.md`.
 
 ## Scope & Layering
 

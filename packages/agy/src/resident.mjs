@@ -341,27 +341,10 @@ function terminateChild(child, signal = 'SIGTERM') {
   child.kill(signal);
 }
 
-const HOSTED_AGY_MODEL_PREFIXES = [
-  ['gemini-4-hydrogen', 'agy-sandbox/gemini-4-hydrogen'],
-  ['gemini-3.5-flash-lite', 'agy-sandbox/gemini-3.5-flash-lite'],
-  ['gemini-4-neon', 'agy-sandbox/gemini-4-neon'],
-  ['gemini-4-carbon', 'agy-sandbox/gemini-4-carbon'],
-  ['gemini-4-helium', 'agy-sandbox/gemini-helium'],
-  ['gemini-helium', 'agy-sandbox/gemini-helium'],
-];
-
-export function resolveHostedAgyModelKey(rawModel) {
-  if (typeof rawModel !== 'string') return undefined;
-  const normalized = rawModel.trim().toLowerCase();
-  if (!normalized) return undefined;
-  for (const [prefix, modelKey] of HOSTED_AGY_MODEL_PREFIXES) {
-    if (normalized === prefix || normalized.startsWith(`${prefix}-`)) return modelKey;
-  }
-  return undefined;
-}
-
 export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawnAgy,
-  stateDir, uplink, hosted = false, hostedModel = false, approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
+  stateDir, uplink, omitSystemPromptOnResume = false, resolveModelKey = /** @type {((rawModel: string) => string | undefined) | undefined} */ (undefined),
+  normalizeCliModel = /** @type {((model: string) => string) | undefined} */ (undefined),
+  approval = /** @type {ReturnType<typeof import('./approval.mjs').createAgyApprovals> | undefined} */ (undefined),
   approvalTimeoutMs = 300_000, dangerouslySkipPermissions = false, scanMs = 1500, heartbeatMs = 12_000,
   sqlite = { readConversationStates, readConversationSummaries, readRootConversation, readTrajectoryMetadata, readUsagePage, readUsageTail }, logger = console }) {
   if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs <= 0 || approvalTimeoutMs > 2_147_483_647) {
@@ -926,7 +909,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
             const opaqueId = requestId.startsWith(`${sid}:`) ? createHash('sha256').update(requestId).digest('hex') : requestId;
             const usage = { requestId: opaqueId, model, uncachedInput, cachedRead, output, thought, durationMs };
             if (run.stream) {
-              const modelKey = hostedModel ? resolveHostedAgyModelKey(model) : undefined;
+              const modelKey = resolveModelKey ? resolveModelKey(model) : undefined;
               run.modelKey = modelKey;
               emitChild(run, 'usage', modelKey ? { ...usage, modelKey } : usage);
             } else {
@@ -1337,8 +1320,8 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       try { saved = readFileSync(cursor, 'utf8').trim(); } catch (err) { if (err.code !== 'ENOENT') throw err; }
       if (isCascadeId(saved)) {
         try {
-          // Hosted AGY persists the opening append. Re-appending stacks it with the saved prompt.
-          const result = await request('session/resume', { sessionId: saved, ...baseParams(hosted ? undefined : cmd.systemPrompt) });
+          // When omitSystemPromptOnResume is enabled, reuse the persisted opening prompt without re-appending.
+          const result = await request('session/resume', { sessionId: saved, ...baseParams(omitSystemPromptOnResume ? undefined : cmd.systemPrompt) });
           cascadeId = result.sessionId ?? saved;
         } catch (error) { if (!isMissingSession(error)) throw error; }
         checkCurrent();
@@ -1377,7 +1360,7 @@ export function createResidentRunner({ sessionId, agyHome, cwd, mcpServer, spawn
       mainId = lastMainId = cascadeId;
       mainIdx = idx;
     }
-    const cliModel = cmd.model?.replace(/^agy-sandbox\//, '');
+    const cliModel = cmd.model && normalizeCliModel ? normalizeCliModel(cmd.model) : cmd.model;
     if (cliModel && model !== cliModel) {
       // An in-flight model change invalidates the cached value even if its
       // dispatch is canceled before ACP replies.

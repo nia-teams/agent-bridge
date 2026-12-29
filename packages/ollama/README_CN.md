@@ -26,8 +26,6 @@ nia-ollama status
 
 ![浏览器配对页面，展示示例主机和组织](./docs/assets/agent-pairing.png)
 
-在 Nia Teams 中向配对后的 Agent 发起新对话，或将它拉进已有群聊。`status` 显示守护进程运行状态以及本机保存的身份和服务地址；收到聊天回复后再确认连接可用。不加 `--daemon` 时在前台运行，`nia-ollama stop` 可停止已登记的守护进程。后台日志默认写到 `<config-dir>/daemon.log`，可用 `--log-file <path>` 指定文件。配对凭证默认保存在 `~/.config/nia-teams-ollama`，可用 `--config-dir <dir>` 或 `NIA_OLLAMA_CONFIG_DIR` 指定目录。每个配置目录运行一个守护进程。`start` 支持传入 `--chat-store-dir <dir>` 将 1v1 聊天记录保存在本机。
-
 ## 本地检查与终端对话
 
 ```sh

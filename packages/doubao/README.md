@@ -161,17 +161,14 @@ nia-doubao connect [--server <url>] [--invite <url>] [--agent-name <name>]
                    [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start]
                    [--cwd <dir>] [--model <model>] [--platform auto|work|doubao|cli|headless]
                    [--runtime local|cloud] [--require-approval] [--restart-app]
-                   [--doubao-bin <official-binary>] [--chat-store-dir <dir>]
                    [--daemon] [--log-file <path>]
 nia-doubao pair [--server <origin>] [--config-dir <dir>] [--name <label>]
 nia-doubao status [--config-dir <dir>]
 nia-doubao stop [--config-dir <dir>]
-nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>]
                  [--config-dir <dir>] [--model <model>]
                  [--platform auto|work|doubao|cli|headless]
                  [--runtime local|cloud] [--require-approval] [--restart-app]
                  [--doubao-bin <official-binary>] [--server <url>]
-                 [--session <id>] [--token-file <path>] [--log-file <path>]
 nia-doubao --help
 ```
 
@@ -179,7 +176,6 @@ nia-doubao --help
 - `--config-dir`: Explicit path overrides `NIA_DOUBAO_CONFIG_DIR` and defaults to `~/.config/nia-teams-doubao`. Use the same directory for pair, status, and start.
 - `--name`: Pairing host label shown in browser and handshake; omission generates a host-prefixed machine label. The Agent display name can be changed in the browser.
 - `--cwd`: Project working directory; defaults to the current directory and resolves to an absolute path. It does not move credentials.
-- `--chat-store-dir <dir>`: Local chat storage directory for `start` or `connect`. The flag overrides `NIA_CHAT_STORE_DIR`.
 - `--model`: Model name passed to the selected Doubao runtime; available models depend on the Doubao account and settings.
 - `--help` / `-h`: Show command overview; no command also displays help.
 - `--platform`: `auto` (default), `work`, `doubao`, `cli`, or `headless`.
@@ -203,7 +199,7 @@ For compatibility, `--full-auto` matches the default and cannot be combined with
 | `resumeForBackend / sessionState` | Resume backend-specific sessions and persist per-session state |
 | `dist/**/*.d.ts` | Exported functions, options, and runtime interfaces |
 
-The root module provides named exports; public export-map path is `.`. Read declarations for exact signatures and [docs/SPECIFICATION.md](./docs/SPECIFICATION.md) for runtime and Doubao contracts.
+The root module provides named exports; public export-map path is `.`. Read declarations for exact signatures for runtime and Doubao contracts.
 
 For embedding, create `createDoubaoRuntime(options)`, await `runtime.ready()` for Doubao authentication, then wire `createDoubaoAdapter(adapterOptions, { stateDir, runtime })` into `BridgeSupervisor` from `@nia-teams/agent-bridge-core`. `resumeForBackend` accepts only the selected backend prefix; Nia `sessionId` is not a Doubao conversation ID.
 

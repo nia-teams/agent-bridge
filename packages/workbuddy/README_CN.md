@@ -149,7 +149,6 @@ SDK 的 `stream_event`、`assistant`、`user`、`tool_progress`、`system` 与 `
 ```text
 nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
 nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
-nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
                     [--config-dir <dir>] [--cwd <dir>] [--model <model-id>] [--codebuddy-bin <path>] [--require-approval]
 nia-workbuddy status [--config-dir <dir>]
 nia-workbuddy stop [--config-dir <dir>]
@@ -161,8 +160,6 @@ nia-workbuddy --help
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
 - `--foreground`：在前台运行，不脱离终端转入后台守护进程。
-- `--chat-store-dir <path>`：在 `start` 时指定本地群聊/文档存储目录（与 `--session` 互斥），优先于 `NIA_CHAT_STORE_DIR`。
-- `--session <id>` / `--token-file <path>`：单会话托管模式，使用挂载的 bearer token。
 - `--model` / `CODEBUDDY_MODEL`：本地运行 `start` 时必须指定账号可用的具体模型 ID。`--model` 优先于 `CODEBUDDY_MODEL`，会自动去除首尾空白。拒绝 Auto 路由（`auto`、`auto-chat`、`fast-model`、`balanced-model`、`deep-model`）与通用别名（`default-model`、`primary-model`）。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
 - `--codebuddy-bin` / `NIA_WORKBUDDY_BIN` / `CODEBUDDY_BIN`：指定 CodeBuddy 可执行文件或可读的 `.mjs` / `.js` 入口。Windows 上会自动查找 Program Files 和 Local AppData 中按默认路径安装的 WorkBuddy。

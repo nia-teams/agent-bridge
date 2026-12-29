@@ -1,4 +1,3 @@
-import { access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -6,19 +5,15 @@ import {
   BridgeSupervisor,
   Ed25519TokenRefresher,
   bridgeDaemonPid,
-  chatStoreCliOptions,
   configDirectory,
   defaultConfigDir,
   formatError,
-  isBridgeSessionId,
   loadCredentials,
   loadLocalMcpConfig,
   localMcpCliOptions,
   maybeRespawnDaemon,
-  normalizeChatStoreArgs,
   normalizeLocalMcpArgs,
   normalizeServerUrl,
-  resolveChatStoreDir,
   resolveLocalMcpConfigPath,
   runBridgeDaemon,
   runConnectCli,
@@ -31,8 +26,7 @@ import { OllamaClient } from './ollama.js';
 
 const usage = `nia-ollama connect [model options] [--group-link <url-or-token>] [--agent-name <name>] [--server <url>] [--mcp-config <config.json>] [--no-browser] [--no-start]
 nia-ollama pair [--name <label>] [--server <url>]
-nia-ollama start [model options] [--daemon] [--foreground] [--log-file <path>] [--chat-store-dir <dir>] [--mcp-config <config.json>]
-                 [--server <url>] [--session <id>] [--token-file <path>]
+nia-ollama start [model options] [--daemon] [--foreground] [--log-file <path>] [--mcp-config <config.json>] [--server <url>]
 nia-ollama status
 nia-ollama stop
 nia-ollama check [model options] [--prompt <text>]
@@ -151,7 +145,6 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
           ...helpOption,
           ...modelOptions,
           ...localMcpCliOptions,
-          ...chatStoreCliOptions,
           'config-dir': string,
           server: string,
           'server-url': string,
@@ -184,7 +177,6 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         return;
       }
       const { client, model } = buildRuntime(values);
-      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], false);
       const localMcpPath = resolveLocalMcpConfigPath(values, false);
       if (localMcpPath) await loadLocalMcpConfig(localMcpPath);
       requireModel(await client.models(), model);
@@ -199,7 +191,6 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         const value = values[key];
         if (typeof value === 'string') forwarded.push(`--${key}=${value}`);
       }
-      if (chatStoreDir) forwarded.push(`--chat-store-dir=${chatStoreDir}`);
       if (localMcpPath) forwarded.push(`--mcp-config=${localMcpPath}`);
       await maybeRespawnDaemon(forwarded, resolve(configDir, 'daemon.log'));
       return;
@@ -212,61 +203,35 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
           ...helpOption,
           ...modelOptions,
           ...localMcpCliOptions,
-          ...chatStoreCliOptions,
           'config-dir': string,
           server: string,
           'server-url': string,
           'log-file': string,
           daemon: boolean,
           foreground: boolean,
-          session: string,
-          'token-file': string,
         },
       });
       if (values.help) { console.log(usage); return; }
       const configDir = resolveConfigDir(values['config-dir']);
       const { client, runtime } = buildRuntime(values);
-      const scoped = values.session !== undefined;
-      if (scoped && !isBridgeSessionId(values.session)) {
-        throw new Error('--session must be a 24-character hex session ID');
-      }
-      if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) {
-        throw new Error('--token-file requires a nonempty path and --session');
-      }
-      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
-      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, false);
       const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
-      let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
-      if (scoped && !scopedTokenFile) {
-        const injected = '/var/run/nia/mcp/token';
-        try {
-          await access(injected);
-          scopedTokenFile = injected;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-      }
 
-      const credentials = scopedTokenFile ? undefined : await loadCredentials(configDir);
+      const credentials = await loadCredentials(configDir);
       const serverUrl = values.server ?? values['server-url'];
-      const baseUrl = normalizeServerUrl(
-        serverUrl ?? credentials?.serverUrl ?? process.env.NIA_TEAMS_URL ?? 'https://nia-teams.com',
-      );
-      if (credentials && baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
+      const baseUrl = normalizeServerUrl(serverUrl ?? credentials.serverUrl);
+      if (baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
         throw new Error('--server must match the saved pairing; pair with the new server first');
       }
 
       const dir = await configDirectory(configDir, true);
-      const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
+      const tokenFile = join(dir, 'token');
       if (await bridgeDaemonPid(dir)) {
         throw new Error('Bridge daemon is already running');
       }
 
       const daemonArgs = normalizeLocalMcpArgs(
-        normalizeChatStoreArgs(
-          argv.filter(arg => arg !== '--daemon'),
-          chatStoreDir,
-        ),
+        argv.filter(arg => arg !== '--daemon'),
         localMcpPath,
       );
       const log = resolve(configDir, 'daemon.log');
@@ -280,16 +245,14 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
 
       const conversations = new Map<string, Conversation>();
       await runBridgeDaemon(dir, async signal => {
-        const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
+        const refresher = new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({
           baseUrl,
           tokenFile,
-          sessionId: values.session?.toLowerCase(),
-          chatStoreDir,
           localMcpConfig,
           capabilities: ['no-session-transcript'],
           onError,
-          refreshToken: refresher ? () => refresher.refresh() : undefined,
+          refreshToken: () => refresher.refresh(),
           createAdapter: adapterOptions =>
             createOllamaAdapter(adapterOptions, {
               client,
@@ -301,17 +264,17 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         });
         const stop = () => {
           void supervisor.close().catch(onError);
-          void refresher?.close().catch(onError);
+          void refresher.close().catch(onError);
         };
         signal.addEventListener('abort', stop, { once: true });
         try {
-          if (!signal.aborted) await refresher?.start();
+          if (!signal.aborted) await refresher.start();
           if (!signal.aborted) await supervisor.start();
         } catch (error) {
           if (!signal.aborted) throw error;
         } finally {
           signal.removeEventListener('abort', stop);
-          await Promise.all([supervisor.close(), refresher?.close()]);
+          await Promise.all([supervisor.close(), refresher.close()]);
         }
       });
       return;

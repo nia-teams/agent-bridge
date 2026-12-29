@@ -47,20 +47,7 @@ AGY MCP 调用  -> 标准输入输出 MCP    -> Nia Teams 协作工具
 
 ![Claude Code 的 TaskBar 确认示例](./docs/assets/taskbar-approval.png)
 
-若可信的隔离沙箱需要无人值守运行，操作者可为 `start` 加上 `--dangerously-skip-permissions`。该参数会传给 AGY，跳过权限提示。个人或共用主机上请保留默认设置。限制会话范围不会隔离操作系统资源或工作区。
-
-## 托管沙箱
-
-使用宿主服务给出的会话 ID 和签发方挂载的 Bearer Token 文件：
-
-```sh
-nia-agy start --foreground --session "$SESSION_ID" \
-  --token-file /var/run/nia/mcp/token --server https://nia-teams.com
-```
-
-`--session` 接受 24 位十六进制的 Nia Teams 会话 ID。指定会话时，Token 文件依次取 `--token-file`、`NIA_MCP_TOKEN_FILE` 和存在的 `/var/run/nia/mcp/token`。选中挂载文件后，不使用本地配对凭证；每次 HTTP 请求读取该文件。若未选中文件，则用已保存的配对凭证刷新 Token。省略 `--session` 时，使用本地配对，接收该 Agent 各会话的投递。宿主仍需具备可用的 AGY 登录。
-
-使用挂载 Token 的单会话沙箱只在新建 AGY 对话时追加 Nia 提示词。恢复时沿用开头的提示词和历史；修改开场提示词后，需新建对话才能生效。服务端提供原生 Skill 清单时，AGY 直接读取工作区 `AGENTS.md`，并从原生入口发现清单中的中央和本地 Skill。已有内嵌索引的对话沿用原索引直到结束。
+若可信的隔离环境需要无人值守运行，操作者可为 `start` 加上 `--dangerously-skip-permissions`。该参数会传给 AGY，跳过权限提示。个人或共用主机上请保留默认设置。
 
 ## 命令与环境变量
 
@@ -68,7 +55,7 @@ nia-agy start --foreground --session "$SESSION_ID" \
 | --- | --- |
 | `connect` | `--server <url>`、`--invite <url>`、`--agent-name <name>`。微信扫码接入或复用已配对 Agent，不启动守护进程。 |
 | `pair` | `--server <url>`。打印用于配对或重绑的浏览器链接，不启动守护进程。 |
-| `start` | `--foreground`、`--dangerously-skip-permissions`、`--model <model>`、`--chat-store-dir <path>`、`--session <id>`、`--token-file <path>`、`--server <url>`。默认在后台运行。`--model <model>` 用于在会话契约未指定模型时设置备选模型，优先于 `NIA_AGY_DEFAULT_MODEL`。显式指定 Token 文件时需同时指定 `--session`。`--chat-store-dir <path>` 优先于 `NIA_CHAT_STORE_DIR`，仅用于未传 `--session` 的外部主机模式，启用后与该外部 Agent 的 1v1 私聊存本地，与 `--session` 互斥。 |
+| `start` | `--foreground`、`--dangerously-skip-permissions`、`--model <model>`、`--mcp-config <config.json>`、`--server <url>`。默认在后台运行。`--model <model>` 用于在会话契约未指定模型时设置备选模型，优先于 `NIA_AGY_DEFAULT_MODEL`。 |
 | `status` | 显示 `Running (PID …)` 或 `Stopped`，不检查 Nia Teams 连通性。 |
 | `stop` | 停止配置目录中登记的守护进程，保留配对凭证。 |
 
@@ -80,12 +67,10 @@ nia-agy start --foreground --session "$SESSION_ID" \
 | `NIA_AGY_CONFIG_DIR` | 覆盖 `~/.nia-agy/`。目录按需保存配对凭证、本地刷新的 `token`、`daemon.pid`、`bridge.log` 和 `sessions/` 映射。每个目录运行一个守护进程。 |
 | `NIA_AGY_DEFAULT_MODEL` | `start` 在会话契约未指定模型时的备选模型。`--model` 优先；空白值会被忽略。 |
 | `NIA_TEAMS_URL` | 服务器源地址的备选值。`--server` 优先；使用已有配对凭证启动时优先取配对地址，且不接受与其冲突的 `--server`。无其他地址时使用 `https://nia-teams.com`。 |
-| `NIA_MCP_TOKEN_FILE` | 指定会话启动时，未传 `--token-file` 则用此变量指定挂载的 Token 文件。 |
-| `NIA_CHAT_STORE_DIR` | 未传 `--session` 的外部主机模式下本地群聊存储目录备选值。`--chat-store-dir` 优先，与 `--session` 互斥。 |
 
 ## 嵌入与开发
 
-`createAgyAdapter(options, agy)` 实现核心库的 `SessionAdapter`。从 `@nia-teams/agy-bridge` 导入该函数和 `AgyAdapterOptions`；包没有子路径导出。ACP 和 MCP 接口见[协议规范](./docs/SPECIFICATION.md)。
+`createAgyAdapter(options, agy)` 实现核心库的 `SessionAdapter`。从 `@nia-teams/agy-bridge` 导入该函数和 `AgyAdapterOptions`；包没有子路径导出。
 
 在仓库根目录运行 `npm ci`、`npm run build` 和 `npm test`。
 

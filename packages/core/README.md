@@ -30,15 +30,13 @@ Nia Teams SSE -> BridgeSupervisor -> SessionWorker -> SessionAdapter
 Agent's stdio MCP -> local catalog and turn lookup -> Nia Teams tool-call HTTP
 ```
 
-The supervisor owns one stream and creates workers on demand. Pass `sessionId` for a single-session runner; omit it for Agent-wide deliveries. A hosted runner supplies a mounted `tokenFile` and skips pairing and refresh. The token issuer rotates that file; HTTP requests read it on demand.
+The supervisor owns one stream and creates workers on demand. `Ed25519TokenRefresher` rotates the bearer token file; HTTP requests read it on demand.
 
 ## Adapter interface
 
 `BridgeSupervisor` takes `BridgeSupervisorOptions`. Its `createAdapter(options, signal)` callback receives `SessionAdapterOptions`: the `sessionId`, `baseUrl`, `tokenFile`, `contract` and a session `uplink`. Return a `SessionAdapter` with `dispatch`, `cancel`, `isActive` and `close`. Consume `BridgeDispatch.deliveries` and respect the dispatch signal. Acknowledge each accepted delivery by emitting `ack` with its `deliveryId`. `uplink.waitForAck(seq)` waits for Nia Teams to accept the corresponding event sequence. Let `isActive()` reflect work that continues after `dispatch()` returns.
 
 `contract.systemPrompt` and optional `contract.model` belong to Nia Teams. Give the runtime the supplied instructions and consult the contract's `BridgeTool` schemas for available collaboration actions. Use `HttpUplink.mcpCall` for callers that own an uplink, or `callBridgeTool` with a `BridgeHttp` client, session ID and `ToolCall`. A `ToolResult` contains a string or an array of content objects and may set `isError`.
-
-A runner that supports native Skill discovery may opt in with `requestNativeSkills(sessionId)`. When the server returns `contract.nativeSkills`, the runner supplies workspace rules and the selected Skill directories to the runtime. Otherwise the server supplies the inline prompt.
 
 ## Pairing and credentials
 
@@ -48,17 +46,9 @@ Use `pairHost` to surface a browser pairing URL in your UI, or `runPairingCli` t
 
 ## MCP
 
-`createMcpSession({ tools, getTurnId })` serves the catalog and current turn ID on a local socket. Wire `mcpEntry` to a Node.js stdio subprocess using the [MCP configuration](./docs/SPECIFICATION.md#stdio-mcp), or call `runStdioMcp` with `StdioMcpOptions`. Keep `getTurnId` tied to an active turn, and close the socket when the adapter retires. `nia_search_tools` discovers deferred tools; `nia_call_tool` invokes a tool by catalog name and arguments.
+`createMcpSession({ tools, getTurnId })` serves the catalog and current turn ID on a local socket. Wire `mcpEntry` to a Node.js stdio subprocess, or call `runStdioMcp` with `StdioMcpOptions`. Keep `getTurnId` tied to an active turn, and close the socket when the adapter retires. `nia_search_tools` discovers deferred tools; `nia_call_tool` invokes a tool by catalog name and arguments.
 
 Use `upsertBridgeCard` and `cancelBridgeCard` to manage signed TaskBar approval cards. Handle `card_action` with the adapter’s optional `cardAction` callback and call `verifyConfirmationToken` with the stored approval binding before executing.
-
-## Local chat storage
-
-In unscoped external host mode, set `chatStoreDir` in `BridgeSupervisorOptions` (overrides `NIA_CHAT_STORE_DIR`; mutually exclusive with `sessionId`) to advertise the `external-chat-storage` capability on `GET /api/bridge/stream`. Read-only workspace serving (`live-origin`) automatically excludes the configured chat store directory.
-
-Local storage applies to 1-on-1 private chats bound to that external Agent. If the host is offline or lacks the capability, Nia Teams returns HTTP `424`.
-
-Messages are stored at `<dir>/<groupChatId>/messages.jsonl` and attachments in `<dir>/<groupChatId>/attachments/`. The host holds the only long-term copy of the chat history and attachments; back up the directory separately. See [the protocol specification](./docs/SPECIFICATION.md#origin-results-and-file-streaming) for stream capability and origin-result details.
 
 ## Runtime boundaries
 
@@ -66,7 +56,7 @@ Core handles HTTP, credentials, delivery routing and event sequencing. The adapt
 
 ## Package exports
 
-Import from `@nia-teams/agent-bridge-core`; there are no subpath exports. Signatures are in `dist/**/*.d.ts`. The `nia-bridge-mcp` executable runs the stdio server. See the [protocol specification](./docs/SPECIFICATION.md) for wire formats and the [example](./examples/bridge.mjs) for initialization.
+Import from `@nia-teams/agent-bridge-core`; there are no subpath exports. Signatures are in `dist/**/*.d.ts`. The `nia-bridge-mcp` executable runs the stdio server. See the [example](./examples/bridge.mjs) for initialization.
 
 ## Development
 

@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { createResidentRunner, formatErrorDetail, isModelNotFoundError, resolveHostedAgyModelKey } from '../dist/resident.mjs';
+import { createResidentRunner, formatErrorDetail, isModelNotFoundError } from '../dist/resident.mjs';
 
 async function waitFor(predicate) {
   for (let i = 0; i < 100; i++) {
@@ -3193,7 +3193,7 @@ test('stops ACP child and settles Unknown model ID from session/set_model as aut
             error: {
               code: -32602,
               message: 'Invalid params',
-              data: { details: 'Unknown model ID: gemini-4-neon-medium' },
+              data: { details: 'Unknown model ID: example-model-medium' },
             },
           });
           return;
@@ -3208,7 +3208,7 @@ test('stops ACP child and settles Unknown model ID from session/set_model as aut
   });
   try {
     await runner.accept({
-      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-sandbox/gemini-4-neon-medium',
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'example-model-medium',
       deliveries: [{ id: 'd1', text: 'hello' }],
     });
     assert.equal(processes.length, 1);
@@ -3219,12 +3219,12 @@ test('stops ACP child and settles Unknown model ID from session/set_model as aut
     assert.deepEqual(turn1Events.map(e => e.type), ['error', 'turn_end', 'idle']);
     assert.equal(turn1Events[0].data.errorCode, 'auth_invalid');
     assert.deepEqual(turn1Events[0].data.deliveryIds, ['d1']);
-    assert.match(turn1Events[0].data.message, /Unknown model ID: gemini-4-neon-medium/);
+    assert.match(turn1Events[0].data.message, /Unknown model ID: example-model-medium/);
     assert.equal(turn1Events[1].data.stopReason, 'error');
 
     // Replaying the same deliveryId must be ignored without respawning.
     await runner.accept({
-      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'agy-sandbox/gemini-4-neon-medium',
+      type: 'dispatch', sessionId, turnId: 'turn-1', model: 'example-model-medium',
       deliveries: [{ id: 'd1', text: 'hello' }],
     });
     assert.equal(processes.length, 1);
@@ -4808,38 +4808,19 @@ test('upgrades split send_message whose first tool_call has no rawInput and prot
   } finally { await runner.close(); acp?.stdin.end(); acp?.stdout.end(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('resolveHostedAgyModelKey maps whitelisted AGY raw models case-insensitively and ignores unknown models', () => {
-  assert.equal(resolveHostedAgyModelKey('gemini-4-hydrogen'), 'agy-sandbox/gemini-4-hydrogen');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-hydrogen-tiered-high'), 'agy-sandbox/gemini-4-hydrogen');
-  assert.equal(resolveHostedAgyModelKey('  GEMINI-4-HYDROGEN-TIERED-XHIGH  '), 'agy-sandbox/gemini-4-hydrogen');
-  assert.equal(resolveHostedAgyModelKey('gemini-3.5-flash-lite'), 'agy-sandbox/gemini-3.5-flash-lite');
-  assert.equal(resolveHostedAgyModelKey('gemini-3.5-flash-lite-preview'), 'agy-sandbox/gemini-3.5-flash-lite');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-neon'), 'agy-sandbox/gemini-4-neon');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-neon-high'), 'agy-sandbox/gemini-4-neon');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-carbon'), 'agy-sandbox/gemini-4-carbon');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-carbon-low'), 'agy-sandbox/gemini-4-carbon');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-helium'), 'agy-sandbox/gemini-helium');
-  assert.equal(resolveHostedAgyModelKey('gemini-4-helium-high'), 'agy-sandbox/gemini-helium');
-  assert.equal(resolveHostedAgyModelKey('gemini-helium'), 'agy-sandbox/gemini-helium');
-  assert.equal(resolveHostedAgyModelKey('Gemini-Helium-High'), 'agy-sandbox/gemini-helium');
-
-  for (const unknown of [undefined, null, '', '   ', 'claude-opus-4', 'gemini-4-helium2', 'agy-sandbox/gemini-4-neon']) {
-    assert.equal(resolveHostedAgyModelKey(unknown), undefined);
-  }
-});
-
-test('attaches hosted subagent modelKey on usage and error only for whitelisted models in hosted mode', async () => {
-  for (const hostedModel of [true, false]) {
+test('attaches subagent modelKey on usage and error only when resolveModelKey returns a key', async () => {
+  const customResolver = raw => raw.startsWith('model-alpha') ? 'custom/model-alpha' : undefined;
+  for (const withResolver of [true, false]) {
     const sessionId = 'd'.repeat(24);
     const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const subMapped = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const subUnknown = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-    const dir = mkdtempSync(join(tmpdir(), `agy-model-key-${hostedModel ? 'hosted' : 'local'}-`));
+    const dir = mkdtempSync(join(tmpdir(), `agy-model-key-${withResolver ? 'custom' : 'default'}-`));
     const events = [], methods = [];
     const usageByFile = new Map([
-      [`${root}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'main-req', cascadeId: root, rootCascadeId: root, model: 'gemini-4-neon' }) }]],
-      [`${subMapped}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: subMapped, rootCascadeId: root, model: 'gemini-4-hydrogen-tiered-high' }) }]],
-      [`${subUnknown}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: subUnknown, rootCascadeId: root, model: 'gemini-9-unknown' }) }]],
+      [`${root}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'main-req', cascadeId: root, rootCascadeId: root, model: 'model-main' }) }]],
+      [`${subMapped}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: subMapped, rootCascadeId: root, model: 'model-alpha-high' }) }]],
+      [`${subUnknown}.db`, [{ idx: 0, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: subUnknown, rootCascadeId: root, model: 'model-unknown' }) }]],
     ]);
     const summaries = new Map([
       [subMapped, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }],
@@ -4849,7 +4830,8 @@ test('attaches hosted subagent modelKey on usage and error only for whitelisted 
     const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
     const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
     const runner = createResidentRunner({
-      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, hostedModel,
+      sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+      resolveModelKey: withResolver ? customResolver : undefined,
       scanMs: 60_000, heartbeatMs: 60_000,
       uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
       sqlite: {
@@ -4874,7 +4856,7 @@ test('attaches hosted subagent modelKey on usage and error only for whitelisted 
       logger: { info() {}, warn() {} },
     });
     try {
-      const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-sandbox/gemini-4-neon', deliveries: [{ id: 'd1', text: 'Run' }] });
+      const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'model-main', deliveries: [{ id: 'd1', text: 'Run' }] });
       await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
       const prompt = methods.find(rpc => rpc.method === 'session/prompt');
       update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-mapped', title: 'Run invoke_subagent', rawInput: { Role: 'Mapped', Prompt: 'Mapped task' } });
@@ -4902,9 +4884,9 @@ test('attaches hosted subagent modelKey on usage and error only for whitelisted 
       assert.equal('modelKey' in mainError.data, false);
       assert.equal('modelKey' in unknownUsage.data, false);
       assert.equal('modelKey' in unknownError.data, false);
-      if (hostedModel) {
-        assert.equal(mappedUsage.data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
-        assert.equal(mappedError.data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
+      if (withResolver) {
+        assert.equal(mappedUsage.data.modelKey, 'custom/model-alpha');
+        assert.equal(mappedError.data.modelKey, 'custom/model-alpha');
       } else {
         assert.equal('modelKey' in mappedUsage.data, false);
         assert.equal('modelKey' in mappedError.data, false);
@@ -4913,22 +4895,23 @@ test('attaches hosted subagent modelKey on usage and error only for whitelisted 
   }
 });
 
-test('clears subagent modelKey when a hosted subagent switches from a whitelisted model to an unknown model before failing', async () => {
+test('clears subagent modelKey when a subagent switches from a resolved model to an unknown model before failing', async () => {
   const sessionId = 'e'.repeat(24);
   const root = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const sub = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const dir = mkdtempSync(join(tmpdir(), 'agy-model-key-switch-'));
   const events = [], methods = [];
   const usageRows = [
-    { idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: sub, rootCascadeId: root, model: 'gemini-4-hydrogen-tiered-high' }) },
-    { idx: 1, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: sub, rootCascadeId: root, model: 'gemini-9-unknown' }) },
+    { idx: 0, data: encodeGenMetadata({ requestId: 'sub-mapped-req', cascadeId: sub, rootCascadeId: root, model: 'model-alpha-high' }) },
+    { idx: 1, data: encodeGenMetadata({ requestId: 'sub-unknown-req', cascadeId: sub, rootCascadeId: root, model: 'model-unknown' }) },
   ];
   const summaries = new Map([[sub, { status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: '0', killed: '0' }]]);
   let acp;
   const send = frame => acp.stdout.write(JSON.stringify(frame) + '\n');
   const update = (sid, value) => send({ method: 'session/update', params: { sessionId: sid, update: value } });
   const runner = createResidentRunner({
-    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, hostedModel: true,
+    sessionId, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {},
+    resolveModelKey: raw => raw.startsWith('model-alpha') ? 'custom/model-alpha' : undefined,
     scanMs: 60_000, heartbeatMs: 60_000,
     uplink: { emit: (type, data) => events.push({ type, data: JSON.parse(JSON.stringify(data)) }) },
     sqlite: {
@@ -4949,7 +4932,7 @@ test('clears subagent modelKey when a hosted subagent switches from a whiteliste
     logger: { info() {}, warn() {} },
   });
   try {
-    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'agy-sandbox/gemini-4-neon', deliveries: [{ id: 'd1', text: 'Run' }] });
+    const admitted = runner.accept({ type: 'dispatch', sessionId, turnId: 'turn1', model: 'model-main', deliveries: [{ id: 'd1', text: 'Run' }] });
     await waitFor(() => methods.some(rpc => rpc.method === 'session/prompt'));
     const prompt = methods.find(rpc => rpc.method === 'session/prompt');
     update(root, { sessionUpdate: 'tool_call', toolCallId: 'invoke-switch', title: 'Run invoke_subagent', rawInput: { Role: 'Switcher', Prompt: 'Switch task' } });
@@ -4967,7 +4950,7 @@ test('clears subagent modelKey when a hosted subagent switches from a whiteliste
 
     assert.equal(subUsages.length, 2);
     assert.equal(subUsages[0].data.requestId, 'sub-mapped-req');
-    assert.equal(subUsages[0].data.modelKey, 'agy-sandbox/gemini-4-hydrogen');
+    assert.equal(subUsages[0].data.modelKey, 'custom/model-alpha');
     assert.equal(subUsages[1].data.requestId, 'sub-unknown-req');
     assert.equal('modelKey' in subUsages[1].data, false);
     assert.ok(subError);

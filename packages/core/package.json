@@ -1,13 +1,12 @@
 {
   "name": "@nia-teams/agent-bridge-core",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "type": "module",
   "license": "MIT",
   "files": [
     "dist",
     "README.md",
     "README_CN.md",
-    "docs",
     "skills",
     "examples"
   ],

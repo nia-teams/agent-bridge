@@ -13,11 +13,12 @@ const posix = ['linux', 'darwin'].includes(process.platform);
 const windows = process.platform === 'win32';
 const supported = posix || windows;
 
-async function setup(t, { cwdName = 'workspace', create = true, chatStoreSubdir } = {}) {
+async function setup(t, { cwdName = 'workspace', create = true, excludedSubdir } = {}) {
   const dir = await realpath(await temp(t));
   const cwd = join(dir, cwdName);
   if (create) await mkdir(cwd);
-  const chatStoreDir = chatStoreSubdir ? join(cwd, chatStoreSubdir) : undefined;
+  const excludedDir = excludedSubdir ? join(cwd, excludedSubdir) : undefined;
+  if (excludedDir) await mkdir(excludedDir, { recursive: true });
   const tokenFile = join(dir, 'token');
   await writeFile(tokenFile, 'bearer', { mode: 0o600 });
 
@@ -50,8 +51,11 @@ async function setup(t, { cwdName = 'workspace', create = true, chatStoreSubdir 
   });
 
   const dispatches = [];
+  const originPlugins = excludedDir ? [() => ({
+    excludesWorkspaceTarget: target => target === excludedDir || target.startsWith(`${excludedDir}/`),
+  })] : undefined;
   const supervisor = new BridgeSupervisor({
-    baseUrl, tokenFile, cwd, chatStoreDir,
+    baseUrl, tokenFile, cwd, originPlugins,
     createAdapter: ({ uplink }) => ({
       async dispatch(command) {
         dispatches.push(command.deliveries[0].id);
@@ -115,8 +119,8 @@ test('workspace.stat opens files with platform openWorkspaceFlags', { skip: !sup
   } finally { hook.mock.restore(); syncBuiltinESMExports(); }
 });
 
-test('workspace.stat reports metadata, confines POSIX paths/symlinks, and excludes chatStoreDir', { skip: !posix }, async t => {
-  const { dir, cwd, request, expectError } = await setup(t, { chatStoreSubdir: 'chat-store' });
+test('workspace.stat reports metadata, confines POSIX paths/symlinks, and honors plugin exclusions', { skip: !posix }, async t => {
+  const { dir, cwd, request, expectError } = await setup(t, { excludedSubdir: 'chat-store' });
   const folder = join(cwd, 'shared');
   const file = join(folder, 'report.txt');
   await mkdir(folder); await writeFile(file, 'target');

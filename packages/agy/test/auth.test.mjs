@@ -17,7 +17,7 @@ for (const scenario of ['between turns', 'auth expired', 'multiple rotations', '
   const cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const events = [], prompts = [], methods = [], appends = [];
   let children = 0;
-  const runner = createResidentRunner({ hosted: !mac, sessionId: session, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 15,
+  const runner = createResidentRunner({ omitSystemPromptOnResume: !mac, sessionId: session, agyHome: dir, stateDir: dir, cwd: dir, mcpServer: {}, scanMs: 15,
     uplink: { emit: (type, data) => events.push({ type, ...data }) },
     sqlite: { readUsageTail: async () => -1, readUsagePage: async () => [], readConversationStates: async () => new Map() },
     spawnAgy() {

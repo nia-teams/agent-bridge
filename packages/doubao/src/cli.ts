@@ -1,23 +1,18 @@
-import { access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   BridgeSupervisor,
   Ed25519TokenRefresher,
   bridgeDaemonPid,
-  chatStoreCliOptions,
   configDirectory,
   defaultConfigDir,
   formatError,
-  isBridgeSessionId,
   loadCredentials,
   loadLocalMcpConfig,
   localMcpCliOptions,
   maybeRespawnDaemon,
-  normalizeChatStoreArgs,
   normalizeLocalMcpArgs,
   normalizeServerUrl,
-  resolveChatStoreDir,
   resolveLocalMcpConfigPath,
   runBridgeDaemon,
   runConnectCli,
@@ -36,12 +31,12 @@ const usage = `Usage:
                      [--label <label>] [--no-browser] [--no-start] [--cwd <dir>] [--model <model>]
                      [--platform auto|work|doubao|cli|headless] [--runtime local|cloud]
                      [--require-approval] [--restart-app] [--doubao-bin <path>]
-                     [--chat-store-dir <dir>] [--mcp-config <config.json>] [--daemon] [--log-file <path>]
+                     [--mcp-config <config.json>] [--daemon] [--log-file <path>]
   nia-doubao pair [--server <url>] [--config-dir <dir>] [--name <label>]
-  nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--mcp-config <config.json>] [--cwd <dir>] [--config-dir <dir>]
+  nia-doubao start [--daemon] [--foreground] [--mcp-config <config.json>] [--cwd <dir>] [--config-dir <dir>]
                    [--model <model>] [--platform auto|work|doubao|cli|headless] [--runtime local|cloud]
                    [--require-approval] [--restart-app] [--doubao-bin <path>]
-                   [--server <url>] [--session <id>] [--token-file <path>] [--log-file <path>]
+                   [--server <url>] [--log-file <path>]
   nia-doubao status [--config-dir <dir>]
   nia-doubao stop [--config-dir <dir>]
 
@@ -112,7 +107,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           'restart-app': boolean,
           'doubao-bin': string,
           ...localMcpCliOptions,
-          ...chatStoreCliOptions,
         },
       });
       if (values['require-approval'] && values['full-auto']) {
@@ -130,7 +124,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const logFile = requireNonEmpty('--log-file', values['log-file']);
       const doubaoBin = resolveDoubaoBinOption(values['doubao-bin']);
       const cwd = resolve(cwdOption ?? process.cwd());
-      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], false);
       const localMcpPath = resolveLocalMcpConfigPath(values, false);
       if (localMcpPath && !values['no-start']) await loadLocalMcpConfig(localMcpPath);
 
@@ -165,7 +158,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         if (values['require-approval']) startArgs.push('--require-approval');
         if (values['restart-app']) startArgs.push('--restart-app');
         if (doubaoBin) startArgs.push('--doubao-bin', doubaoBin);
-        if (chatStoreDir) startArgs.push('--chat-store-dir', chatStoreDir);
         if (localMcpPath) startArgs.push('--mcp-config', localMcpPath);
         if (logFile) startArgs.push('--log-file', logFile);
         startArgs.push('--foreground', '--daemon');
@@ -233,8 +225,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           foreground: boolean,
           daemon: boolean,
           'log-file': string,
-          session: string,
-          'token-file': string,
           'config-dir': string,
           cwd: string,
           model: string,
@@ -245,22 +235,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           'restart-app': boolean,
           'doubao-bin': string,
           ...localMcpCliOptions,
-          ...chatStoreCliOptions,
         },
       });
       if (values['require-approval'] && values['full-auto']) {
         throw new Error('--require-approval cannot be combined with --full-auto');
       }
       const fullAuto = !values['require-approval'];
-      const scoped = values.session !== undefined;
-      if (scoped && !isBridgeSessionId(values.session)) {
-        throw new Error('--session must be a 24-character hex session ID');
-      }
-      if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) {
-        throw new Error('--token-file requires a nonempty path and --session');
-      }
-      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
-      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, false);
       const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       const configDir = resolveConfigDir(values['config-dir']);
       const selectedPlatform = validatePlatform(values.platform);
@@ -271,28 +252,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       const doubaoBin = resolveDoubaoBinOption(values['doubao-bin']);
       const cwd = resolve(cwdOption ?? process.cwd());
 
-      let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
-      if (scoped && !scopedTokenFile) {
-        const injected = '/var/run/nia/mcp/token';
-        try {
-          await access(injected);
-          scopedTokenFile = injected;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-      }
-
-      const credentials = scopedTokenFile ? undefined : await loadCredentials(configDir);
+      const credentials = await loadCredentials(configDir);
       const serverFlag = values.server ?? values['server-url'];
-      const baseUrl = normalizeServerUrl(
-        serverFlag ?? credentials?.serverUrl ?? process.env.NIA_TEAMS_URL ?? 'https://nia-teams.com',
-      );
-      if (credentials && baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
+      const baseUrl = normalizeServerUrl(serverFlag ?? credentials.serverUrl);
+      if (baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
         throw new Error('--server must match the saved pairing; pair with the new server first');
       }
 
       const dir = await configDirectory(configDir, true);
-      const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
+      const tokenFile = join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia Doubao bridge is already running');
 
       const runtime = createDoubaoRuntime({
@@ -307,10 +275,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       await runtime.ready();
 
       const daemonArgs = normalizeLocalMcpArgs(
-        normalizeChatStoreArgs(
-          args.filter(arg => arg !== '--daemon'),
-          chatStoreDir,
-        ),
+        args.filter(arg => arg !== '--daemon'),
         localMcpPath,
       );
       if (
@@ -322,17 +287,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       }
 
       await runBridgeDaemon(dir, async signal => {
-        const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
+        const refresher = new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({
           baseUrl,
           tokenFile,
-          sessionId: values.session?.toLowerCase(),
-          chatStoreDir,
           localMcpConfig,
           cwd,
           capabilities: ['no-session-transcript'],
           onError,
-          refreshToken: refresher ? () => refresher.refresh() : undefined,
+          refreshToken: () => refresher.refresh(),
           createAdapter: options =>
             createDoubaoAdapter(options, {
               stateDir: dir,
@@ -343,17 +306,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         });
         const stop = () => {
           void supervisor.close().catch(onError);
-          void refresher?.close().catch(onError);
+          void refresher.close().catch(onError);
         };
         signal.addEventListener('abort', stop, { once: true });
         try {
-          if (!signal.aborted) await refresher?.start();
+          if (!signal.aborted) await refresher.start();
           if (!signal.aborted) await supervisor.start();
         } catch (error) {
           if (!signal.aborted) throw error;
         } finally {
           signal.removeEventListener('abort', stop);
-          await Promise.all([supervisor.close(), refresher?.close()]);
+          await Promise.all([supervisor.close(), refresher.close()]);
         }
       });
       return;

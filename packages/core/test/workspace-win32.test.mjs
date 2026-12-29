@@ -7,14 +7,10 @@ import test from 'node:test';
 // Load the actual Windows branch in this isolated test file without depending on
 // a Windows filesystem or symlink-creation privileges on the test runner.
 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
-const { workspaceHandler, liveOriginSupported, openWorkspaceFlags, ChatStore } = await (async () => {
+const { workspaceHandler, liveOriginSupported, openWorkspaceFlags } = await (async () => {
   Object.defineProperty(process, 'platform', { value: 'win32' });
   try {
-    const [workspace, chatStore] = await Promise.all([
-      import('../dist/workspace.js'),
-      import('../dist/chat-store.js'),
-    ]);
-    return { ...workspace, ...chatStore };
+    return await import('../dist/workspace.js');
   } finally { Object.defineProperty(process, 'platform', originalPlatform); }
 })();
 const w = String.raw;
@@ -199,88 +195,6 @@ for (const [name, { opened = file, current = file, resolved } = {}] of [
     } finally { openHook.mock.restore(); realpathHook.mock.restore(); syncBuiltinESMExports(); }
   });
 }
-
-test('Windows ChatStore.excludesWorkspaceTarget blocks extended paths and does not falsely exclude cross-drive targets', async t => {
-  const uid = process.getuid?.() ?? 0;
-  const privateDir = {
-    isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false,
-    uid, mode: 0o700, ino: 10n, dev: 4n, size: 0, mtimeMs: 1234,
-  };
-  const makeStore = (configuredDir, canonicalRoot = configuredDir) => {
-    const hooks = [
-      t.mock.method(fs, 'mkdir', async () => undefined),
-      t.mock.method(fs, 'lstat', async () => privateDir),
-      t.mock.method(fs, 'realpath', async () => canonicalRoot),
-    ];
-    syncBuiltinESMExports();
-    const restore = () => { hooks.forEach(hook => hook.mock.restore()); syncBuiltinESMExports(); };
-    const store = new ChatStore(configuredDir, serverUrl, new AbortController().signal, () => {});
-    return { store, restore };
-  };
-
-  {
-    const { store, restore } = makeStore(w`C:\work\chat-store`);
-    try {
-      assert.equal(await store.excludesWorkspaceTarget(w`\\?\C:\work\chat-store\group1\messages.jsonl`), true);
-      assert.equal(await store.excludesWorkspaceTarget(w`\\?\C:\work\chat-store`), true);
-      assert.equal(await store.excludesWorkspaceTarget(w`c:/WORK/CHAT-STORE/group1/messages.jsonl`), true);
-      assert.equal(await store.excludesWorkspaceTarget(w`C:\work\chat-store-sibling\file.txt`), false);
-      assert.equal(await store.excludesWorkspaceTarget(w`C:\work\readme.md`), false);
-    } finally { restore(); }
-  }
-
-  {
-    const { store, restore } = makeStore(w`C:\work\chat-store`, w`\\?\C:\work\chat-store`);
-    try {
-      assert.equal(await store.excludesWorkspaceTarget(w`C:\work\chat-store\group1\messages.jsonl`), true);
-      assert.equal(await store.excludesWorkspaceTarget(w`D:\projects\repo\readme.md`), false);
-    } finally { restore(); }
-  }
-
-  {
-    const { store, restore } = makeStore(w`\\Server\Share\chat-store`);
-    try {
-      assert.equal(await store.excludesWorkspaceTarget(w`\\?\UNC\server\SHARE\chat-store\group1\messages.jsonl`), true);
-      assert.equal(await store.excludesWorkspaceTarget(w`\\Server\OtherShare\chat-store\group1\messages.jsonl`), false);
-      assert.equal(await store.excludesWorkspaceTarget(w`\\OtherServer\Share\chat-store\group1\messages.jsonl`), false);
-    } finally { restore(); }
-  }
-
-  {
-    const { store, restore } = makeStore(w`C:\Users\alice\.nia-chat-store`);
-    try {
-      assert.equal(await store.excludesWorkspaceTarget(w`D:\projects\repo\readme.md`), false);
-      assert.equal(await store.excludesWorkspaceTarget(w`\\?\D:\projects\repo\readme.md`), false);
-      assert.equal(await store.excludesWorkspaceTarget(w`\\?\C:\Users\alice\.nia-chat-store\group1\messages.jsonl`), true);
-    } finally { restore(); }
-  }
-
-  // End-to-end with workspaceHandler: cross-drive workspace allowed, extended-path chat-store blocked
-  {
-    const { store, restore } = makeStore(w`C:\Users\alice\.nia-chat-store`);
-    await store.initialize();
-    restore();
-    const mock = mockFs(t, w`D:\projects\repo`, w`D:\projects\repo`, {
-      exclude: target => store.excludesWorkspaceTarget(target),
-    });
-    mock.set(w`D:\projects\repo\readme.md`, file);
-    assert.equal((await mock.stat('readme.md')).ok, true);
-  }
-
-  {
-    const { store, restore } = makeStore(w`C:\Work\chat-store`);
-    await store.initialize();
-    restore();
-    const mock = mockFs(t, w`C:\Work`, w`\\?\C:\Work`, {
-      exclude: target => store.excludesWorkspaceTarget(target),
-    });
-    mock.set(w`C:\Work\chat-store`, dir);
-    mock.set(w`C:\Work\chat-store\group1`, dir);
-    mock.set(w`C:\Work\chat-store\group1\messages.jsonl`, file);
-    assert.equal((await mock.stat('chat-store/group1/messages.jsonl')).errorCode, 'forbidden');
-    assert.deepEqual(mock.opens, []);
-  }
-});
 
 test('Windows workspaceHandler supports ranged workspace.read on files larger than maxBytes', async t => {
   const payload = Buffer.from('0123456789abcdef');

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { challengeMessage, loadCredentials, registrationMessage } from '@nia-teams/agent-bridge-core';
+import { challengeMessage, generateEd25519KeyPair, loadCredentials, registrationMessage, saveCredentials } from '@nia-teams/agent-bridge-core';
 import { json, readJson, server, session, secondSession, sse, temp, waitFor } from '../../core/test/helpers.mjs';
 
 const cli = fileURLToPath(new URL('../bin/nia-codex.mjs', import.meta.url));
@@ -50,19 +50,23 @@ const dispatch = (res, turnId, id, text, sessionId = session, type = 'dispatch')
   { sessionId, turnId, deliveries: [{ id, text, messageId: `msg-${id}` }] }));
 const cancel = (res, deliveryId) => res.write(sse('cancel', { sessionId: session, deliveryId }));
 
-async function host(t, authorization = 'Bearer fixture-mounted') {
+async function host(t, stateDir, authorization = 'Bearer fixture-mounted') {
   const events = [], calls = [], requests = [], streams = [];
   let expectedToken = authorization;
   let cursor = eventSeq;
   const url = await server(t, async (req, res, request) => {
     requests.push(request.pathname);
+    if (request.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: 'c1', nonce: 'n1', expiresInSeconds: 60 });
+    }
+    if (request.pathname === '/api/bridge/token') {
+      return json(res, { token: expectedToken.replace(/^Bearer /, ''), expiresAt: Date.now() + 300_000 });
+    }
     assert.equal(req.headers.authorization, expectedToken);
     if (request.pathname === '/api/bridge/stream') {
-      assert.equal(request.searchParams.get('sessionId'), session);
       stream(res, cursor); streams.push(res); return;
     }
     if (request.pathname === '/api/bridge/contract') {
-      assert.equal(request.searchParams.get('sessionId'), session);
       return json(res, { ...contract, eventSeq: cursor });
     }
     const body = await readJson(req);
@@ -81,19 +85,26 @@ async function host(t, authorization = 'Bearer fixture-mounted') {
     }
     assert.fail(`Unexpected route ${request.pathname}`);
   });
+  if (stateDir) {
+    await saveCredentials({
+      ...generateEd25519KeyPair(), serverUrl: url, teamId: session, agentSlug: 'codex', agentName: 'Codex',
+      issuer: url, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+    }, stateDir);
+  }
   return { events, calls, requests, url, streams, token: value => { expectedToken = `Bearer ${value}`; },
     nextStream: async index => waitFor(() => streams[index], 5000) };
 }
 
-test('CLI shows usage and stopped state; rejects invalid flags and a non-session token file', timeout, async t => {
+test('CLI shows usage and stopped state; rejects removed and invalid flags', timeout, async t => {
   const f = await fixture(t);
   const help = (await f.run('--help')).stdout;
   assert.match(help, /--dangerously-skip-permissions/);
-  assert.doesNotMatch(help, /--ask-for-approval|--sandbox|--dangerously-bypass-approvals-and-sandbox/);
+  assert.doesNotMatch(help, /--ask-for-approval|--sandbox|--dangerously-bypass-approvals-and-sandbox|--session|--token-file|--chat-store-dir/);
   assert.equal((await f.run('status')).stdout.trim(), 'Stopped');
   assert.equal((await f.run('stop')).stdout.trim(), 'Stopped');
-  await assert.rejects(f.run('start', '--session', '../invalid'), /24-character hex/);
-  await assert.rejects(f.run('start', '--token-file', 'fixture'), /requires a nonempty path and --session/);
+  await assert.rejects(f.run('start', '--session', session), /Unknown option/);
+  await assert.rejects(f.run('start', '--token-file', 'fixture'), /Unknown option/);
+  await assert.rejects(f.run('start', '--chat-store-dir', join(f.dir, 'store')), /Unknown option/);
   await assert.rejects(f.run('status', '--session', session), /Unknown option/);
   await assert.rejects(f.run('bogus'), /Unknown command/);
   for (const flag of ['--ask-for-approval', '-a', '--sandbox', '-s', '--dangerously-bypass-approvals-and-sandbox']) {
@@ -101,19 +112,14 @@ test('CLI shows usage and stopped state; rejects invalid flags and a non-session
   }
 });
 
-test('hosted CLI scopes SSE and MCP to the mounted token; streams, steers, cancels and resumes Codex', timeout, async t => {
+test('paired CLI streams, steers, cancels and resumes Codex', timeout, async t => {
   const f = await fixture(t);
-  const h = await host(t);
-  const args = ['--session', session.toUpperCase(), '--server', h.url, '--token-file', f.tokenFile, '--dangerously-skip-permissions'];
+  const h = await host(t, f.state);
+  const args = ['--dangerously-skip-permissions'];
   const daemon = f.start(...args);
   const down = await h.nextStream(0);
   assert.equal((await f.run('status')).stdout.trim(), `Running (PID ${daemon.proc.pid})`);
   await assert.rejects(f.run('start', ...args), /already running/);
-  // Feed a foreign session even though the stream itself is scoped.
-  dispatch(down, 'wrong', 'd0', 'ignored', secondSession);
-  // Core rereads the token for each HTTP request; Codex receives only its path.
-  await writeFile(f.tokenFile, 'fixture-rotated\n');
-  h.token('fixture-rotated');
   dispatch(down, 'turn1', 'd1', 'run tools');
   await waitFor(() => h.events.some(e => e.type === 'text_delta'), 5000);
   assert.deepEqual(h.calls.map(c => [c.name, c.turnId, c.arguments]), [
@@ -124,8 +130,8 @@ test('hosted CLI scopes SSE and MCP to the mounted token; streams, steers, cance
   assert.equal(boot.home, f.home);
   assert.equal(boot.codexHome, join(f.home, '.codex'));
   assert.equal(boot.cwd, f.cwd);
-  assert.equal(boot.environment.NIA_BRIDGE_TOKEN_FILE, f.tokenFile);
-  assert.ok(!boot.config.includes('fixture-rotated'));
+  assert.equal(boot.environment.NIA_BRIDGE_TOKEN_FILE, join(f.state, 'token'));
+  assert.ok(!boot.config.includes('fixture-mounted'));
   const thread = initial.find(e => e.method === 'thread/start').params;
   assert.equal(thread.sandbox, 'danger-full-access');
   assert.equal(thread.approvalPolicy, 'never');
@@ -178,15 +184,14 @@ test('hosted CLI scopes SSE and MCP to the mounted token; streams, steers, cance
   assert.equal(resume.sandbox, 'danger-full-access');
   assert.equal(resume.approvalPolicy, 'never');
   assert.equal(logs.filter(e => e.process).at(-1).codexHome, f.env.CODEX_HOME);
-  assert.ok(h.requests.every(route => !route.includes('challenge') && !route.endsWith('/token')));
-  next.write(sse('supersede', { sessionId: session }));
+  next.write(sse('supersede'));
   assert.deepEqual(await resumed.exited, [0, null], resumed.output());
 });
 
 test('default permissions auto-accept nia MCP elicitation by server name', timeout, async t => {
   const f = await fixture(t);
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   dispatch(down, 'turn1', 'd1', 'mcp elicitation');
   const initialReplies = await waitFor(async () => {
@@ -211,7 +216,7 @@ test('default permissions auto-accept nia MCP elicitation by server name', timeo
   assert.equal(Object.hasOwn(thread, 'sandbox'), false);
   assert.equal(thread.approvalsReviewer, 'user');
   assert.ok(h.calls.some(call => call.name === 'send_message' && call.turnId === 'turn1' && call.arguments.text === 'Hello from Codex'));
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
@@ -299,12 +304,11 @@ test('local pairing signs registration and refresh, stays stopped until start, a
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
-test('hosted environment token, classified auth/rate errors and process failure without prompt replay', timeout, async t => {
+test('classified auth/rate errors and process failure without prompt replay', timeout, async t => {
   const f = await fixture(t);
-  f.env.NIA_MCP_TOKEN_FILE = f.tokenFile;
   f.env.MOCK_EXIT_ON_CONTINUE = '1';
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   for (const [turnId, expected] of [['auth', 'auth_invalid'], ['rate', 'quota_exhausted']]) {
     dispatch(down, turnId, turnId, turnId);
@@ -330,15 +334,15 @@ test('hosted environment token, classified auth/rate errors and process failure 
   assert.deepEqual([turnStarts[0], turnStarts[1], turnStarts[2], turnStarts[4]], ['auth', 'rate', 'exit', 'finish']);
   assert.match(turnStarts[3], /^\[System\] Codex restarted/);
   assert.equal(h.events.filter(e => e.type === 'ack' && e.deliveryId === 'exit').length, 1);
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
 test('cancelling while thread setup is pending retires the process before a prompt can be submitted', timeout, async t => {
   const f = await fixture(t);
   f.env.MOCK_DELAY_THREAD = '1';
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   dispatch(down, 'pending', 'd1', 'no prompt');
   await waitFor(async () => (await f.log()).some(e => e.method === 'thread/start'));
@@ -346,7 +350,7 @@ test('cancelling while thread setup is pending retires the process before a prom
   await waitFor(() => h.events.some(e => e.type === 'turn_end' && e.stopReason === 'cancelled'));
   assert.equal((await f.log()).some(e => e.method === 'turn/start'), false);
   assert.equal(h.events.some(e => e.deliveryId === 'd1'), false);
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
@@ -354,23 +358,23 @@ test('cancelling while thread setup is pending retires the process before a prom
 test('setup failures produce a terminal receipt without submitting a Codex prompt', timeout, async t => {
   const f = await fixture(t);
   f.env.MOCK_SETUP_FAILURE = '1';
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   dispatch(down, 'setup', 'd1', 'no prompt');
   await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'setup'));
   assert.ok(h.events.some(e => e.type === 'ack' && e.deliveryId === 'd1'));
   assert.ok(h.events.some(e => e.type === 'error' && e.errorCode === 'auth_invalid'));
   assert.equal((await f.log()).some(e => e.method === 'turn/start'), false);
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
 for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close']) {
   test(`native Codex subagent ${scenario}: one card and isolated child transcript`, timeout, async t => {
     const f = await fixture(t);
-    const h = await host(t);
-    const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+    const h = await host(t, f.state);
+    const daemon = f.start();
     const down = await h.nextStream(0);
     dispatch(down, 'bridge-parent', 'd1', `subagent ${scenario}`);
     await waitFor(() => h.events.some(event => event.subagentToolCallId === 'spawn-child' && event.toolCallId === 'child-tool'));
@@ -387,7 +391,7 @@ for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close'
     if (scenario === 'close') {
       // Supersede must still stop promptly while a detached child is live.
       await waitFor(() => h.events.some(event => event.type === 'idle'));
-      down.write(sse('supersede', { sessionId: session }));
+      down.write(sse('supersede'));
       assert.deepEqual(await daemon.exited, [0, null], daemon.output());
       assert.equal((await f.run('status')).stdout.trim(), 'Stopped');
       return;
@@ -439,7 +443,7 @@ for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close'
       assert.equal(cardEnd[0].error, 'Codex subagent cancelled');
       assert.ok((await f.log()).some(entry => entry.method === 'turn/interrupt' && entry.params.turnId === 'child-native'));
     }
-    down.write(sse('supersede', { sessionId: session }));
+    down.write(sse('supersede'));
     assert.deepEqual(await daemon.exited, [0, null], daemon.output());
   });
 }
@@ -447,7 +451,7 @@ for (const scenario of ['v1', 'v2', 'failure', 'root-failure', 'cancel', 'close'
 async function stopped(pid) {
   if (process.platform === 'linux') {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(error => {
-      if (error.code !== 'ENOENT') throw error;
+      if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
       return '';
     });
     // A sandbox PID 1 may not reap a dead grandchild immediately.
@@ -461,8 +465,8 @@ test('crash reports failure, terminates descendants and resumes only on the next
   const f = await fixture(t);
   f.env.MOCK_RESUME_USAGE = '1';
   f.env.MOCK_EXIT_ON_CONTINUE = '1';
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   dispatch(down, 'crashed', 'initial', 'crash with usage');
   await waitFor(() => h.events.some(e => e.type === 'idle' && e.turnId === 'crashed'), 6000);
@@ -487,14 +491,14 @@ test('crash reports failure, terminates descendants and resumes only on the next
   assert.deepEqual(bills.map(e => [e.uncachedInput, e.cachedRead, e.output, e.thought, e.model]), [
     [12, 8, 4, 2, 'fixture-model'], [17, 7, 6, 2, 'fixture-model'],
   ]);
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
 });
 
 for (const action of ['cancel', 'close']) test(`${action} terminates the Codex app-server process group`, timeout, async t => {
   const f = await fixture(t);
-  const h = await host(t);
-  const daemon = f.start('--session', session, '--server', h.url, '--token-file', f.tokenFile);
+  const h = await host(t, f.state);
+  const daemon = f.start();
   const down = await h.nextStream(0);
   dispatch(down, 'leave', 'leave', 'leave descendant');
   const child = await waitFor(async () => (await f.log()).find(e => e.descendant));
@@ -504,7 +508,7 @@ for (const action of ['cancel', 'close']) test(`${action} terminates the Codex a
     assert.equal((await f.log()).filter(e => e.method === 'turn/start').length, 1);
     if (process.platform !== 'win32') await waitFor(() => stopped(child.descendant));
   }
-  down.write(sse('supersede', { sessionId: session }));
+  down.write(sse('supersede'));
   assert.deepEqual(await daemon.exited, [0, null], daemon.output());
   if (process.platform !== 'win32') await waitFor(() => stopped(child.descendant));
 });
@@ -535,64 +539,7 @@ test('connect, pair, and start reject an older or unparseable Codex CLI before c
   );
 });
 
-test('start documents --chat-store-dir, enforces --session exclusion, and advertises external-chat-storage', timeout, async t => {
-  const f = await fixture(t);
-  const help = (await f.run('--help')).stdout;
-  assert.match(help, /--chat-store-dir/);
-  await assert.rejects(f.run('start', '--session', session, '--chat-store-dir', join(f.dir, 'store')), /--chat-store-dir cannot be used with --session/);
-  await assert.rejects(f.run('start', '--chat-store-dir', ''), /--chat-store-dir requires a nonempty path/);
-
-  // Scoped mode ignores NIA_CHAT_STORE_DIR and omits capabilities
-  const scopedQueries = [];
-  const scopedUrl = await server(t, (_req, res, request) => {
-    if (request.pathname === '/api/bridge/stream') {
-      scopedQueries.push(request.search);
-      stream(res);
-      res.write(sse('supersede', { sessionId: session }));
-      return;
-    }
-    res.writeHead(404).end();
-  });
-  f.env.NIA_CHAT_STORE_DIR = join(f.dir, 'env-store');
-  const scopedDaemon = f.start('--session', session, '--server', scopedUrl, '--token-file', f.tokenFile);
-  assert.deepEqual(await scopedDaemon.exited, [0, null], scopedDaemon.output());
-  assert.deepEqual(scopedQueries, [`?sessionId=${session}`]);
-
-  // Unscoped paired mode advertises live-origin,external-chat-storage when --chat-store-dir is passed
-  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
-  const liveOriginSupported = ['linux', 'darwin', 'win32'].includes(process.platform);
-  const keys = generateEd25519KeyPair();
-  const unscopedQueries = [];
-  const unscopedUrl = await server(t, async (req, res, request) => {
-    if (request.pathname === '/api/agent-bridge/challenge') {
-      return json(res, { teamId: session, keyGeneration: 1, challengeId: 'c1', nonce: 'n1', expiresInSeconds: 60 });
-    }
-    if (request.pathname === '/api/bridge/token') {
-      return json(res, { token: 'paired-token', expiresAt: Date.now() + 300_000 });
-    }
-    if (request.pathname === '/api/bridge/stream') {
-      unscopedQueries.push(request.searchParams.get('capabilities'));
-      stream(res);
-      res.write(sse('supersede'));
-      return;
-    }
-    res.writeHead(404).end();
-  });
-  delete f.env.NIA_CHAT_STORE_DIR;
-  await saveCredentials({
-    ...keys, serverUrl: unscopedUrl, teamId: session, agentSlug: 'codex', agentName: 'Codex',
-    issuer: unscopedUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
-  }, f.state);
-  const storeDir = join(f.dir, 'codex-chat-store');
-  const unscopedDaemon = f.start('--chat-store-dir', storeDir);
-  assert.deepEqual(await unscopedDaemon.exited, [0, null], unscopedDaemon.output());
-  assert.deepEqual(unscopedQueries, [liveOriginSupported ? 'live-origin,live-origin-range,external-chat-storage,external-doc-store' : 'external-chat-storage,external-doc-store']);
-});
-
-test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', timeout, async t => {
-  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
-
-  // Paired mode: 401 on stream triggers refresher.refresh() and recovers with the rotated token
+test('start refreshes token on 401 in paired mode', timeout, async t => {
   const pairedFixture = await fixture(t);
   let tokenCount = 0;
   const pairedAuths = [];
@@ -620,18 +567,4 @@ test('start refreshes token on 401 in paired mode and exits cleanly on persisten
   assert.deepEqual(await pairedDaemon.exited, [0, null], pairedDaemon.output());
   assert.equal(tokenCount, 2);
   assert.deepEqual(pairedAuths, ['Bearer paired-1', 'Bearer paired-2']);
-
-  // Scoped --token-file mode: persistent 401 retries once and exits cleanly without refreshing
-  const scopedFixture = await fixture(t);
-  const scopedAuths = [];
-  const scopedUrl = await server(t, (req, res, request) => {
-    assert.equal(request.pathname, '/api/bridge/stream');
-    scopedAuths.push(req.headers.authorization);
-    res.writeHead(401).end();
-  });
-  const scopedDaemon = scopedFixture.start('--session', session, '--server', scopedUrl, '--token-file', scopedFixture.tokenFile);
-  const scopedClosed = once(scopedDaemon.proc, 'close');
-  assert.deepEqual(await scopedClosed, [0, null], scopedDaemon.output());
-  assert.deepEqual(scopedAuths, ['Bearer fixture-mounted', 'Bearer fixture-mounted']);
-  assert.match(scopedDaemon.output(), /HTTP 401/);
 });

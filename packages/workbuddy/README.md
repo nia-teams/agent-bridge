@@ -149,7 +149,6 @@ Type `@` in the composer and select the external Agent. Its activity becomes exe
 ```text
 nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
 nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
-nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
                     [--config-dir <dir>] [--cwd <dir>] [--model <model-id>] [--codebuddy-bin <path>] [--require-approval]
 nia-workbuddy status [--config-dir <dir>]
 nia-workbuddy stop [--config-dir <dir>]
@@ -161,8 +160,6 @@ nia-workbuddy --help
 - `--name`: Pairing host label shown in browser and handshake; omission generates a host-prefixed machine label. The Agent display name can be changed in the browser.
 - `--cwd`: Project working directory; defaults to the current directory and resolves to an absolute path. It does not move credentials.
 - `--foreground`: Run in the foreground instead of respawning into a background daemon.
-- `--chat-store-dir <path>`: Local chat/doc storage directory for `start` (mutually exclusive with `--session`). Overrides `NIA_CHAT_STORE_DIR`.
-- `--session <id>` / `--token-file <path>`: Scoped single-session hosted mode using a mounted bearer token.
 - `--model` / `CODEBUDDY_MODEL`: Standalone `start` requires a concrete model ID available to your account. `--model` takes precedence over `CODEBUDDY_MODEL`; surrounding whitespace is trimmed. Auto routing (`auto`, `auto-chat`, `fast-model`, `balanced-model`, `deep-model`) and generic aliases (`default-model`, `primary-model`) are rejected.
 - `--help` / `-h`: Show command overview; no command also displays help.
 - `--codebuddy-bin` / `NIA_WORKBUDDY_BIN` / `CODEBUDDY_BIN`: Select a CodeBuddy executable or readable `.mjs` / `.js` entry. On Windows, standard WorkBuddy installations under Program Files and Local AppData are detected automatically.

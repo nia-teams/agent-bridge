@@ -1,6 +1,6 @@
 # @nia-teams/droid-bridge
 
-English | [简体中文](./README_CN.md) · [Technical specification](./docs/SPECIFICATION.md)
+English | [简体中文](./README_CN.md)
 
 Run **Factory Droid** from a [Nia Teams](https://nia-teams.com) chat while keeping its workspace and Factory authentication on the host. The bridge connects over HTTP/SSE protocol v2, streams thinking, text, and tool activity, mounts the `nia` MCP server, and resumes each chat's Factory Droid session independently.
 
@@ -20,8 +20,6 @@ nia-droid status
 
 Scan the WeChat QR code when prompted by `connect`, then open the GroupChat from the handoff link. To create or rebind an Agent through browser pairing, run `nia-droid pair` and open the printed URL. Both support `--server <url>` and leave startup to `start`.
 
-The daemon runs in the background by default; use `nia-droid start --foreground` for terminal logs, `nia-droid status` to check the local process, or `nia-droid stop` to stop it. In unscoped external host mode, pass `--chat-store-dir <path>` to `nia-droid start` (overrides `NIA_CHAT_STORE_DIR`, mutually exclusive with `--session`) to store 1-on-1 direct chats with this external Agent locally. State and daemon logs live in `~/.nia-droid` or `$NIA_DROID_CONFIG_DIR`.
-
 ![Nia Teams pairing screen](./docs/assets/agent-pairing.png)
 
 ## Permissions and AskUser
@@ -39,7 +37,6 @@ nia-droid start --require-approval
 ```text
 nia-droid connect [--server <url>] [--invite <url>] [--agent-name <name>]
 nia-droid pair [--server <url>]
-nia-droid start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
                 [--cwd <dir>] [--model <model>] [--effort <level>] [--autonomy <off|low|medium|high>]
                 [--require-approval] [--droid-bin <path>]
 nia-droid status
@@ -51,18 +48,6 @@ nia-droid stop
 - `--autonomy <level>`: `off`, `low`, `medium`, or `high`. Explicit `--model`, `--effort`, and `--autonomy` also update resumed sessions via `updateSettings`.
 - `--cwd <dir>`: shared workspace directory for local tools and live-origin reads (defaults to current directory).
 - `--droid-bin <path>`: explicit Droid executable path. Unix scripts require executable permissions and a shebang; Windows requires a native executable rather than `.cmd`/`.bat`/JS shims.
-
-## Hosted or scoped sessions
-
-Use a platform-supplied bearer token file and session ID to start without local pairing. The bridge rereads the token file as needed:
-
-```sh
-nia-droid start --foreground --session "$NIA_SESSION_ID" --token-file "$NIA_MCP_TOKEN_FILE" --server https://nia-teams.com
-```
-
-When `--session` is supplied without `--token-file`, the CLI checks `NIA_MCP_TOKEN_FILE` and then `/var/run/nia/mcp/token` before looking for paired credentials.
-
-![Group chat with Factory Droid](./docs/assets/group-chat-overview.png)
 
 ## Package exports
 

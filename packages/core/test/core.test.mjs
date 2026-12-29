@@ -60,22 +60,21 @@ test('uplink seeds and resumes event sequence; retries exact batch, honors parti
   await uplink.waitForAck(13);
 });
 
-test('native Skills negotiation is opt-in on full contracts only', async t => {
+test('contractQuery appends custom parameters on full contracts only', async t => {
   const tokenFile = join(await temp(t), 'token');
   await writeFile(tokenFile, 'bearer');
   const queries = [];
-  const nativeSkills = { managed: [], local: ['workspace-skill'] };
   const baseUrl = await server(t, (_req, res, url) => {
     queries.push(url.search);
-    json(res, { systemPrompt: 'p', tools: [], ...(url.searchParams.has('nativeSkills') && { nativeSkills }) });
+    json(res, { systemPrompt: 'p', tools: [], ...(url.searchParams.get('mode') === 'ext' && { ext: true }) });
   });
   const ordinary = new HttpUplink({ baseUrl, tokenFile, sessionId: session });
-  const custom = new HttpUplink({ baseUrl, tokenFile, sessionId: session, requestNativeSkills: id => id === session });
+  const custom = new HttpUplink({ baseUrl, tokenFile, sessionId: session, contractQuery: id => (id === session ? { mode: 'ext' } : undefined) });
   t.after(() => { ordinary.close(); custom.close(); });
-  assert.equal((await ordinary.contract()).nativeSkills, undefined);
-  assert.deepEqual((await custom.contract()).nativeSkills, nativeSkills);
+  assert.equal((await ordinary.contract()).ext, undefined);
+  assert.equal((await custom.contract()).ext, true);
   await fetchBridgeTools(new BridgeHttp({ baseUrl, tokenFile }), session);
-  assert.deepEqual(queries, [`?sessionId=${session}`, `?sessionId=${session}&nativeSkills=1`, `?sessionId=${session}&toolsOnly=1`]);
+  assert.deepEqual(queries, [`?sessionId=${session}`, `?sessionId=${session}&mode=ext`, `?sessionId=${session}&toolsOnly=1`]);
 });
 
 test('HttpUplink.contract preserves non-empty effort and omits empty or non-string effort', async t => {

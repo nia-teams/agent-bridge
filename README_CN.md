@@ -52,11 +52,10 @@ AI 编程助手可从下表加载所用工作区的指引。npm 安装包也包�
 | 共享模块 | 负责内容 | 接入方职责 |
 | --- | --- | --- |
 | `pairHost` / `connectWithWeChat` | 配对宿主并保存 Ed25519 凭证 | 选择服务地址和配置目录 |
-| `Ed25519TokenRefresher` | 用签名换取短期 Bearer Token | 在配对主机保存凭证，或为托管会话提供挂载的 Token 文件 |
+| `Ed25519TokenRefresher` | 用签名换取短期 Bearer Token | 在配对主机保存凭证 |
 | `BridgeSupervisor` | 路由 SSE 投递，通过 HTTP 发送会话事件 | 提供 `SessionAdapter` 执行和取消任务 |
 | `createMcpSession` | 通过 stdio MCP 提供预加载工具与渐进式工具发现 | 将调用绑定到会话和当前轮次 |
 
-参见[核心库协议](./packages/core/docs/SPECIFICATION.md)。
 
 ### 适配器运行方式
 
@@ -175,7 +174,7 @@ WorkBuddy 和 Factory Droid 默认免确认。需要逐项确认时，在 `start
 
 ### 工作目录文件
 
-各会话可用的协作操作以会话工具目录为准；未限定会话的外部主机模式下，传入 `--chat-store-dir`（或设置 `NIA_CHAT_STORE_DIR`）可将 1v1 私聊存储在本地主机。
+各会话可用的协作操作以会话工具目录为准。
 
 ## 三、各端特性与启动命令速查
 
@@ -191,7 +190,7 @@ nia-codex start
 # nia-codex start --dangerously-skip-permissions
 ```
 
-可用 `NIA_CODEX_BIN` 或 `CODEX_BIN` 指定可执行文件。托管启动与权限说明见 [Codex 接入指南](./packages/codex/README_CN.md)。
+可用 `NIA_CODEX_BIN` 或 `CODEX_BIN` 指定可执行文件。启动与权限说明见 [Codex 接入指南](./packages/codex/README_CN.md)。
 
 ### 2. Claude Code（`@nia-teams/claude-code-plugin`）
 
@@ -205,7 +204,7 @@ nia-claude start
 nia-claude status
 ```
 
-用 `--model` 选择模型，或用 `--claude-bin` 指定本机可执行文件。托管和前台启动方式见 [Claude Code 接入指南](./packages/claude-code/README_CN.md)。
+用 `--model` 选择模型，或用 `--claude-bin` 指定本机可执行文件。启动方式见 [Claude Code 接入指南](./packages/claude-code/README_CN.md)。
 
 ### 3. WorkBuddy / CodeBuddy（`@nia-teams/workbuddy-plugin`）
 
@@ -246,7 +245,7 @@ nia-agy connect
 nia-agy start
 ```
 
-可通过 `NIA_AGY_BIN` 指定已登录的可执行文件。需要跳过 AGY 权限提示时，由宿主操作员在可信的隔离沙箱中为 `start` 显式加入 `--dangerously-skip-permissions`。托管和前台启动方式见 [Antigravity 接入指南](./packages/agy/README_CN.md)。
+可通过 `NIA_AGY_BIN` 指定已登录的可执行文件。需要跳过 AGY 权限提示时，由宿主操作员在可信的隔离环境中为 `start` 显式加入 `--dangerously-skip-permissions`。启动方式见 [Antigravity 接入指南](./packages/agy/README_CN.md)。
 
 Antigravity 的主轮次进入空闲后，子 Agent 仍可继续运行、请求 TaskBar 审批和调用 Nia 工具。
 
@@ -274,7 +273,7 @@ nia-pi start --cwd "/path/to/workspace"
 # nia-pi start --daemon --cwd "/path/to/workspace"
 ```
 
-可用 `--pi-bin`、`NIA_PI_BIN` 或 `PI_BIN` 选择 Pi，并通过 `--model`、`--provider` 和 `--thinking` 覆盖 Pi 默认设置。托管启动与本地聊天存储见 [Pi 接入指南](./packages/pi/README_CN.md)。
+可用 `--pi-bin`、`NIA_PI_BIN` 或 `PI_BIN` 选择 Pi，并通过 `--model`、`--provider` 和 `--thinking` 覆盖 Pi 默认设置。启动方式见 [Pi 接入指南](./packages/pi/README_CN.md)。
 
 ### 9. Ollama 模型接入
 
@@ -292,7 +291,7 @@ Nia Teams 格式化群聊投递正文（标题、URL、成员列表、发起人�
 
 TaskBar 批准由 Nia Teams 先校验 Agent 成员身份，再签发 RS256 `nia/confirmationToken`。主机通过 `${issuer}/oauth2/jwks` 验证签名、issuer、audience、有效期、service 身份、人类确认、卡片 ID、工具名和 canonical JSON 参数 SHA-256 摘要。卡片绑定一个待执行操作；聊天里的“允许”或角色字段不能代替签名验证。
 
-主机配置目录保存 Ed25519 私钥和配对身份，目录/文件权限分别为 `0700`/`0600`。已配对主机对挑战签名，换取短期 Bearer Token；托管进程可使用挂载的单会话 Token。更换配对服务、重绑或解绑会影响旧身份，不由群聊正文控制。本机模型登录凭证、桌面 Cookie 与桥接密钥分别归各自运行时管理。多群上下文隔离不等于工作区或 OS 隔离；在主机上选择工具权限模式。参见[协议概览](./docs/SPECIFICATION.md)和[安全政策](./SECURITY.md)。
+主机配置目录保存 Ed25519 私钥和配对身份，目录/文件权限分别为 `0700`/`0600`。已配对主机对挑战签名，换取短期 Bearer Token。更换配对服务、重绑或解绑会影响旧身份，不由群聊正文控制。本机模型登录凭证、桌面 Cookie 与桥接密钥分别归各自运行时管理。多群上下文隔离不等于工作区或 OS 隔离；在主机上选择工具权限模式。参见[安全政策](./SECURITY.md)。
 
 ## 五、仓库结构与本地开发验证
 
@@ -308,7 +307,7 @@ packages/
   doubao/       豆包桌面 CDP/HTTP 与官方 CLI 适配器及 nia-doubao CLI
   ollama/       Ollama HTTP 适配器与 nia-ollama CLI
   droid/        Factory Droid SDK 适配器与 nia-droid CLI
-docs/           协议概览、微信接入与截图
+docs/           微信接入与截图
 ```
 
 使用 Node.js 20.3+ 和 `sqlite3` 运行：
@@ -319,6 +318,6 @@ npm run build
 npm test
 ```
 
-包内 `dist/**/*.d.ts` 提供 SDK 接口签名。参见[协议概览](./docs/SPECIFICATION.md)或[核心库可运行示例](./packages/core/examples/bridge.mjs)。
+包内 `dist/**/*.d.ts` 提供 SDK 接口签名。参见[核心库可运行示例](./packages/core/examples/bridge.mjs)。
 
 [MIT](./LICENSE) © Nia Teams

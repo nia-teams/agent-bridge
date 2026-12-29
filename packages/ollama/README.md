@@ -26,8 +26,6 @@ nia-ollama status
 
 ![Nia Teams browser pairing page with an example host, shown in Chinese](./docs/assets/agent-pairing.png)
 
-Start a direct conversation with the paired Agent or add it to an existing group chat. `status` shows whether the daemon is running alongside the saved identity and server; verify live connectivity with a reply in Nia Teams. Omit `--daemon` for foreground operation; use `nia-ollama stop` to stop the registered process. Background logs default to `<config-dir>/daemon.log` (`--log-file <path>` overrides it). Credentials default to `~/.config/nia-teams-ollama`; override with `--config-dir <dir>` or `NIA_OLLAMA_CONFIG_DIR`. Run one daemon per config directory. Pass `--chat-store-dir <dir>` on `start` to keep 1v1 chat history on the local host.
-
 ## Local smoke test and terminal chat
 
 ```sh

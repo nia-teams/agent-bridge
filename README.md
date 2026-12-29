@@ -52,11 +52,10 @@ Model sign-in, workspace access, and local tool permissions stay on your host. T
 | Shared module | Responsibility | Consumer responsibility |
 | --- | --- | --- |
 | `pairHost` / `connectWithWeChat` | Pair a host and save its Ed25519 credentials | Choose the service origin and config directory |
-| `Ed25519TokenRefresher` | Exchange signed challenges for short-lived bearer tokens | Keep paired credentials local, or supply a mounted token file for a hosted session |
+| `Ed25519TokenRefresher` | Exchange signed challenges for short-lived bearer tokens | Keep paired credentials local |
 | `BridgeSupervisor` | Route SSE deliveries and send session events over HTTP | Provide a `SessionAdapter` to execute and cancel work |
 | `createMcpSession` | Expose eager tools and progressive tool discovery over stdio MCP | Bind calls to the session and active turn |
 
-See the [core protocol](./packages/core/docs/SPECIFICATION.md).
 
 ### Adapter runtime comparison
 
@@ -176,7 +175,7 @@ WorkBuddy and Factory Droid default to full-auto. To review each requested permi
 
 ### Workspace files
 
-Each session's tool catalog lists the available collaboration actions, and `--chat-store-dir` (or `NIA_CHAT_STORE_DIR`) stores 1-on-1 direct chats locally on the host in unscoped mode.
+Each session's tool catalog lists the available collaboration actions.
 
 ## 3. Host Features & Launch Reference
 
@@ -192,7 +191,7 @@ nia-codex start
 # nia-codex start --dangerously-skip-permissions
 ```
 
-Select the executable with `NIA_CODEX_BIN` or `CODEX_BIN`. See the [Codex guide](./packages/codex/README.md) for hosted startup and permissions.
+Select the executable with `NIA_CODEX_BIN` or `CODEX_BIN`. See the [Codex guide](./packages/codex/README.md) for startup and permissions.
 
 ### 2. Claude Code (`@nia-teams/claude-code-plugin`)
 
@@ -206,7 +205,7 @@ nia-claude start
 nia-claude status
 ```
 
-Use `--model` to select a model or `--claude-bin` to select a local executable. See the [Claude Code guide](./packages/claude-code/README.md) for hosted and foreground startup.
+Use `--model` to select a model or `--claude-bin` to select a local executable. See the [Claude Code guide](./packages/claude-code/README.md) for startup options.
 
 ### 3. WorkBuddy / CodeBuddy (`@nia-teams/workbuddy-plugin`)
 
@@ -247,7 +246,7 @@ nia-agy connect
 nia-agy start
 ```
 
-Select the signed-in executable with `NIA_AGY_BIN`. To skip AGY permission prompts, a host operator can opt in with `--dangerously-skip-permissions` on `start`; reserve it for trusted, isolated sandboxes. See the [Antigravity guide](./packages/agy/README.md) for hosted and foreground startup.
+Select the signed-in executable with `NIA_AGY_BIN`. To skip AGY permission prompts, a host operator can opt in with `--dangerously-skip-permissions` on `start`; reserve it for trusted, isolated environments. See the [Antigravity guide](./packages/agy/README.md) for startup options.
 
 Antigravity subagents can keep running, request TaskBar approval, and call Nia tools after their parent turn goes idle.
 
@@ -275,7 +274,7 @@ nia-pi start --cwd "/path/to/workspace"
 # nia-pi start --daemon --cwd "/path/to/workspace"
 ```
 
-Select Pi with `--pi-bin`, `NIA_PI_BIN`, or `PI_BIN`. Use `--model`, `--provider`, and `--thinking` to override Pi defaults. See the [Pi guide](./packages/pi/README.md) for hosted startup and local chat storage.
+Select Pi with `--pi-bin`, `NIA_PI_BIN`, or `PI_BIN`. Use `--model`, `--provider`, and `--thinking` to override Pi defaults. See the [Pi guide](./packages/pi/README.md) for startup options.
 
 ### 9. Ollama (`@nia-teams/ollama-bridge`)
 
@@ -293,7 +292,7 @@ Nia Teams formats the GroupChat delivery text (title, URL, members, invoker, and
 
 For TaskBar approval, Nia Teams checks Agent membership before signing an RS256 `nia/confirmationToken`. The host verifies signature, issuer, audience, lifetime, service identity, human confirmation, card ID, tool, and canonical-JSON argument SHA-256 digest against `${issuer}/oauth2/jwks`. Each card binds one pending operation; chat text saying “allow” or a role field does not replace signature validation.
 
-The host config directory stores Ed25519 private keys and paired identity with `0700`/`0600` directory/file permissions. A paired host signs a challenge to obtain a short-lived bearer token; a hosted runner can use a mounted token scoped to one session. Origin changes, rebinding, and unpairing affect that identity and are not controlled by chat bodies. Model login, desktop cookies, and bridge keys belong to their respective runtime boundaries. Per-chat context isolation is not workspace or OS isolation; select tool permission mode on the host. See the [protocol map](./docs/SPECIFICATION.md) and [security policy](./SECURITY.md).
+The host config directory stores Ed25519 private keys and paired identity with `0700`/`0600` directory/file permissions. A paired host signs a challenge to obtain a short-lived bearer token. Origin changes, rebinding, and unpairing affect that identity and are not controlled by chat bodies. Model login, desktop cookies, and bridge keys belong to their respective runtime boundaries. Per-chat context isolation is not workspace or OS isolation; select tool permission mode on the host. See the [security policy](./SECURITY.md).
 
 ## 5. Repository Layout & Local Development
 
@@ -309,7 +308,7 @@ packages/
   doubao/       Doubao desktop CDP/HTTP & official CLI adapter and nia-doubao CLI
   ollama/       Ollama HTTP adapter and nia-ollama CLI
   droid/        Factory Droid SDK adapter and nia-droid CLI
-docs/           protocol map, WeChat setup, and screenshots
+docs/           WeChat setup and screenshots
 ```
 
 With Node.js 20.3+ and `sqlite3`:
@@ -320,6 +319,6 @@ npm run build
 npm test
 ```
 
-Package `dist/**/*.d.ts` files define the SDK interfaces. See the [protocol map](./docs/SPECIFICATION.md) or the [runnable core example](./packages/core/examples/bridge.mjs).
+Package `dist/**/*.d.ts` files define the SDK interfaces. See the [runnable core example](./packages/core/examples/bridge.mjs).
 
 [MIT](./LICENSE) © Nia Teams

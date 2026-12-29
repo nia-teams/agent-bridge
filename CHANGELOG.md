@@ -2,6 +2,15 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.5.0] - 2026-12-29
+
+Focused the public repository exclusively on external local Agent integration.
+
+### Breaking Changes
+- Removed hosted-sandbox-only CLI flags (`--session`, `--token-file`) and local chat/doc store (`--chat-store-dir`, `NIA_CHAT_STORE_DIR`, `ChatStore`, `LocalDocStore`) from all public packages.
+- Removed hosted-sandbox-only native Skills and internal model mappings from `@nia-teams/agy-bridge` (kept full external paired AGY integration).
+- Removed internal wire-level protocol specifications (`docs/SPECIFICATION.md`) in favor of user-facing setup guides and TypeScript `.d.ts` definitions.
+
 ## [0.4.3] - 2026-12-28
 
 ### Fixed

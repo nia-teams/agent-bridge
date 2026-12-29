@@ -108,7 +108,6 @@ Override defaults under `id: nia-teams` in `~/.dsh/profiles/<profile>/cordis.pat
 - id: nia-teams
   config:
     cwd: /path/to/your/workspace
-    chatStoreDir: /path/to/local/chat-store
     agentPreset: your-preset
     agentOptions:
       provider: your-provider
@@ -119,7 +118,6 @@ Override defaults under `id: nia-teams` in `~/.dsh/profiles/<profile>/cordis.pat
 ```
 
 - `cwd`: Working directory for new DSH sessions and live-origin workspace reads (defaults to `process.cwd()`).
-- `chatStoreDir`: Optional local directory for external GroupChat and DocStore storage.
 - `agentPreset`: Optional host preset ID resolved via `agentPresets`.
 - `agentOptions`: `{ provider, model, reasoningEffort? }`. Falls back to `agentDefaultModel` and contract `effort` when omitted.
 - `serverUrl`: Optional origin verification against `credentials.serverUrl` (falls back to `NIA_TEAMS_URL`).
@@ -160,7 +158,6 @@ npm pack --dry-run
 
 - Consumer AI skill: [`skills/nia-teams-dsh/SKILL.md`](./skills/nia-teams-dsh/SKILL.md)
 - Maintainer context: [`AGENTS.md`](./AGENTS.md)
-- Protocol & binding specification: [`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md)
 
 ## License
 

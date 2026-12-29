@@ -24,7 +24,6 @@ Connect local Doubao Work (`DoubaoWork.app` / `Doubao.app`) or official `@byteda
   nia-doubao start --cwd "." --daemon
   ```
 - Optional `--log-file <path>` overrides the default `<config-dir>/bridge.log`; check running state with `nia-doubao status`, stop a background daemon with `nia-doubao stop`, and verify connected/idle presence and a GroupChat reply in Nia Teams.
-- For opted-in chats, set the local storage directory with `--chat-store-dir <dir>` on `start` or `connect`, or set `NIA_CHAT_STORE_DIR`.
 - Select a specific executable with `--doubao-bin` or `DOUBAO_BIN` (Windows `.cmd` and npm shims unwrap to their underlying JS/native entrypoint; never enable shell execution for user prompts).
 
 - Run `nia-doubao connect` to pair with WeChat or reuse the Agent on this host. Pass `--group-link` to join an existing GroupChat. Use `--no-start` when the daemon is already running.
@@ -42,4 +41,4 @@ Connect local Doubao Work (`DoubaoWork.app` / `Doubao.app`) or official `@byteda
 ## References
 
 - Product guide, flags, and troubleshooting: `README.md` / `README_CN.md`.
-- SDK embedding types and protocol specification: `node_modules/@nia-teams/doubao-bridge/dist/**/*.d.ts` and `docs/SPECIFICATION.md`.
+- SDK embedding types: `node_modules/@nia-teams/doubao-bridge/dist/**/*.d.ts`.

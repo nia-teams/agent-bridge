@@ -12,6 +12,8 @@ export * from './daemon.js';
 export * from './process.js';
 export * from './errors.js';
 export * from './http.js';
+export { downloadFile, inspect, safeName } from './file-transfer.js';
+export { ORIGIN_DEADLINE_MS, liveOriginSupported, originFailure, originLimiter, streamOriginFile, untilAbort, windowsAbsolute } from './workspace.js';
 export {
   connectMcpTunnel,
   isValidTunnelServerName,

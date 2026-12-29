@@ -108,7 +108,6 @@ nia-dsh --help
 - id: nia-teams
   config:
     cwd: /path/to/your/workspace
-    chatStoreDir: /path/to/local/chat-store
     agentPreset: your-preset
     agentOptions:
       provider: your-provider
@@ -119,7 +118,6 @@ nia-dsh --help
 ```
 
 - `cwd`：新建 DSH 会话与 live-origin 工作区读取的根目录（默认 `process.cwd()`）。
-- `chatStoreDir`：可选的本地外置群聊与 DocStore 存储目录。
 - `agentPreset`：可选的宿主预设 ID，通过 `agentPresets` 解析。
 - `agentOptions`：`{ provider, model, reasoningEffort? }`。未配置时回退到 `agentDefaultModel` 与服务端下发的 `effort`。
 - `serverUrl`：可选的服务地址校验项，需与 `credentials.serverUrl` 一致（未配置时读取 `NIA_TEAMS_URL`）。
@@ -160,7 +158,6 @@ npm pack --dry-run
 
 - AI 助手集成指引：[`skills/nia-teams-dsh/SKILL.md`](./skills/nia-teams-dsh/SKILL.md)
 - 维护者上下文：[`AGENTS.md`](./AGENTS.md)
-- 协议与绑定规范：[`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md)
 
 ## 开源协议
 

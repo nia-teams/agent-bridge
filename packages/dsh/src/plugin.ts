@@ -54,7 +54,6 @@ export interface PluginConfig {
   configDir?: string;
   serverUrl?: string;
   cwd?: string;
-  chatStoreDir?: string;
   agentPreset?: string;
   agentOptions?: AgentOptions;
   /** Explicit host-operator preauthorization; empty by default. Never populated by a one-shot card. */

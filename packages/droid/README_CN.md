@@ -1,6 +1,6 @@
 # @nia-teams/droid-bridge
 
-[English](./README.md) | 简体中文 · [技术规范](./docs/SPECIFICATION.md)
+[English](./README.md) | 简体中文
 
 将本地 **Factory Droid** 接入 [Nia Teams](https://nia-teams.com) 群聊，同时将工作目录与 Factory 认证保留在本机。桥接基于 HTTP/SSE v2 协议，实时流式上报思考、正文与工具活动，挂载 `nia` MCP 服务，并为每个会话独立恢复 Factory Droid 上下文。
 
@@ -20,8 +20,6 @@ nia-droid status
 
 运行 `connect` 后按提示微信扫码即可完成接入；也可使用 `nia-droid pair` 在浏览器创建或重绑外部 Agent。两者均支持 `--server <url>`，启动守护进程统一交给 `start`。
 
-`start` 默认后台常驻，状态与日志保存在 `~/.nia-droid`（可用 `NIA_DROID_CONFIG_DIR` 覆盖）。传 `--foreground` 可在前台输出日志；用 `nia-droid status` 查看运行状态，`nia-droid stop` 停止进程。非托管模式下传 `--chat-store-dir <path>`（覆盖 `NIA_CHAT_STORE_DIR`，与 `--session` 互斥）可将 1v1 单聊记录保存在本地。
-
 ![Nia Teams 配对界面](./docs/assets/agent-pairing.png)
 
 ## 权限与提问（AskUser）
@@ -39,7 +37,6 @@ nia-droid start --require-approval
 ```text
 nia-droid connect [--server <url>] [--invite <url>] [--agent-name <name>]
 nia-droid pair [--server <url>]
-nia-droid start [--foreground] [--chat-store-dir <path>] [--session <id>] [--token-file <path>] [--server <url>]
                 [--cwd <dir>] [--model <model>] [--effort <level>] [--autonomy <off|low|medium|high>]
                 [--require-approval] [--droid-bin <path>]
 nia-droid status
@@ -51,18 +48,6 @@ nia-droid stop
 - `--autonomy <level>`：`off`、`low`、`medium`、`high`。显式传入的 `--model`、`--effort`、`--autonomy` 会在恢复会话后通过 `updateSettings` 同步生效。
 - `--cwd <dir>`：本地工具与 live-origin 工作目录（默认当前目录）。
 - `--droid-bin <path>`：指定 `droid` 可执行文件路径。Unix 脚本需要可执行权限与 shebang；Windows 需要原生可执行文件，不接受 `.cmd`/`.bat`/JS 启动器。
-
-## 托管 / 指定会话模式
-
-使用平台注入的 bearer token 文件与会话 ID 启动，无需本地配对：
-
-```sh
-nia-droid start --foreground --session "$NIA_SESSION_ID" --token-file "$NIA_MCP_TOKEN_FILE" --server https://nia-teams.com
-```
-
-传入 `--session` 但未传 `--token-file` 时，CLI 依次检查 `NIA_MCP_TOKEN_FILE` 与 `/var/run/nia/mcp/token`，均不存在时再回退读取本地配对凭证。
-
-![Nia Teams 群聊与 Factory Droid](./docs/assets/group-chat-overview.png)
 
 ## 包导出
 

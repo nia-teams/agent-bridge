@@ -3,22 +3,22 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { connectMcpTunnel } from '@nia-teams/mcp-sdk/tunnel';
 import type { LocalMcpConfig, McpTunnelHandle } from '@nia-teams/mcp-sdk/tunnel';
-import { ChatStore, isChatRequestType } from './chat-store.js';
-import { isDocRequestType, LocalDocStore } from './doc-store.js';
 import { BridgeHttpError } from './http.js';
 import { BridgeHttp, isEventSeq, readBridgeStream } from './http-uplink.js';
 import { formatError } from './errors.js';
 import { isBridgeSessionId, SessionWorker } from './session-worker.js';
 import type { SessionWorkerOptions } from './session-worker.js';
-import type { ChatRequest, DocRequest, OriginCommand, OriginResult, WorkspaceRequest } from './types.js';
+import type {
+  BridgeDelivery, BridgeOriginPlugin, BridgeOriginPluginFactory, OriginCommand, OriginResult, WorkspaceRequest,
+} from './types.js';
 import { liveOriginSupported, workspaceHandler } from './workspace.js';
 import type { WorkspaceHandler } from './workspace.js';
 
-export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'sessionId' | 'chatStore'> {
+export interface BridgeSupervisorOptions extends Omit<SessionWorkerOptions, 'sessionId' | 'hydrateDelivery'> {
   sessionId?: string;
   idleMs?: number;
   reconnectMs?: number;
-  chatStoreDir?: string;
+  originPlugins?: readonly BridgeOriginPluginFactory[];
   localMcpConfig?: LocalMcpConfig;
   cwd?: string;
   capabilities?: readonly string[];
@@ -30,8 +30,7 @@ export class BridgeSupervisor {
   private readonly workers = new Map<string, SessionWorker>();
   private readonly retiring = new Map<string, Promise<void>>();
   private readonly originTasks = new Set<Promise<void>>();
-  private readonly chatStore?: ChatStore;
-  private readonly docStore?: LocalDocStore;
+  private readonly plugins: BridgeOriginPlugin[] = [];
   private readonly mcpTunnel?: McpTunnelHandle;
   private readonly workspace?: WorkspaceHandler;
   private readonly capabilities?: readonly string[];
@@ -41,17 +40,16 @@ export class BridgeSupervisor {
     this.http = new BridgeHttp(options);
     if (options.sessionId !== undefined && !isBridgeSessionId(options.sessionId)) throw new Error('Invalid Bridge session ID');
     if (options.sessionId !== undefined) {
-      if (options.chatStoreDir !== undefined) throw new Error('--chat-store-dir cannot be used with --session');
+      if (options.originPlugins?.length) throw new Error('Origin plugins cannot be used with scoped session mode');
       if (options.localMcpConfig !== undefined) throw new Error('--mcp-config cannot be used with --session');
     } else {
-      if (options.chatStoreDir !== undefined && !options.chatStoreDir.trim()) throw new Error('--chat-store-dir requires a nonempty path');
-      const chatStoreDir = options.chatStoreDir?.trim() || process.env.NIA_CHAT_STORE_DIR?.trim() || undefined;
-      if (chatStoreDir) {
-        this.chatStore = new ChatStore(chatStoreDir, this.http.baseUrl, this.controller.signal,
-          error => this.options.onError?.(error), options.fetchImpl);
-        this.docStore = new LocalDocStore(chatStoreDir, {
-          onError: error => this.options.onError?.(error),
-        });
+      for (const factory of options.originPlugins ?? []) {
+        this.plugins.push(factory({
+          baseUrl: this.http.baseUrl,
+          signal: this.controller.signal,
+          fetchImpl: options.fetchImpl,
+          onError: options.onError,
+        }));
       }
       if (options.localMcpConfig && Object.keys(options.localMcpConfig).length > 0) {
         this.mcpTunnel = connectMcpTunnel({
@@ -70,22 +68,45 @@ export class BridgeSupervisor {
       }
       if (liveOriginSupported) {
         const cwd = resolve(options.cwd ?? process.cwd());
-        const exclude = this.chatStore ? (target: string) => this.chatStore!.excludesWorkspaceTarget(target) : undefined;
+        const exclude = this.plugins.some(p => p.excludesWorkspaceTarget)
+          ? async (target: string) => {
+            for (const plugin of this.plugins) {
+              if (await plugin.excludesWorkspaceTarget?.(target)) return true;
+            }
+            return false;
+          }
+          : undefined;
         this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
       }
       const capabilities = [...new Set([
         ...(this.workspace ? ['live-origin', 'live-origin-range'] : []),
-        ...(this.chatStore ? ['external-chat-storage', 'external-doc-store'] : []),
+        ...this.plugins.flatMap(p => p.capabilities ?? []),
         ...(options.capabilities ?? []).map(cap => cap.trim()).filter(Boolean),
       ])];
       if (capabilities.length) this.capabilities = capabilities;
     }
   }
   get sessionIds(): readonly string[] { return [...this.workers.keys()]; }
+  private hydrateDelivery(delivery: BridgeDelivery, signal: AbortSignal): Promise<BridgeDelivery> {
+    return (async () => {
+      let current = delivery;
+      for (const plugin of this.plugins) {
+        if (!plugin.hydrateDelivery) continue;
+        signal.throwIfAborted();
+        current = await plugin.hydrateDelivery(current, signal);
+      }
+      return current;
+    })();
+  }
   private getWorker(sessionId: string): SessionWorker {
     let worker = this.workers.get(sessionId);
     if (!worker) {
-      worker = new SessionWorker({ ...this.options, sessionId, chatStore: this.chatStore }, this.retiring.get(sessionId));
+      const hasHydrator = this.plugins.some(p => p.hydrateDelivery);
+      worker = new SessionWorker({
+        ...this.options,
+        sessionId,
+        ...(hasHydrator ? { hydrateDelivery: (d, s) => this.hydrateDelivery(d, s) } : {}),
+      }, this.retiring.get(sessionId));
       this.workers.set(sessionId, worker);
     }
     return worker;
@@ -115,22 +136,21 @@ export class BridgeSupervisor {
         try { result = await this.workspace(command as WorkspaceRequest, streamSignal); }
         catch { result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' }; }
       }
-    } else if (isChatRequestType(raw.type)) {
-      const resultType = `${raw.type}.result` as `${ChatRequest['type']}.result`;
-      if (!this.chatStore) {
-        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
-      } else {
-        result = await this.chatStore.handle(raw, streamSignal);
-      }
-    } else if (isDocRequestType(raw.type)) {
-      const resultType = `${raw.type}.result` as `${DocRequest['type']}.result`;
-      if (!this.docStore) {
-        result = { type: resultType, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
-      } else {
-        result = await this.docStore.handle(raw, streamSignal);
-      }
     } else if (typeof raw.type === 'string' && raw.type.length > 0 && raw.type.length <= 128) {
-      result = { type: `${raw.type}.result`, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      const plugin = this.plugins.find(p => p.handlesOriginCommand?.(raw.type as string) && p.handleOriginCommand);
+      if (plugin?.handleOriginCommand) {
+        try {
+          result = await plugin.handleOriginCommand(raw, streamSignal);
+        } catch (error) {
+          if (!streamSignal.aborted) {
+            try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge plugin command failed')); }
+            catch { /* Diagnostics must not abort error response. */ }
+            result = { type: `${raw.type}.result`, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+          }
+        }
+      } else {
+        result = { type: `${raw.type}.result`, protocolVersion: 3, requestId, ok: false, errorCode: 'unavailable' };
+      }
     } else {
       return;
     }
@@ -154,29 +174,33 @@ export class BridgeSupervisor {
   private async run(): Promise<void> {
     const signal = this.controller.signal;
     const scope = this.options.sessionId;
-    if (this.chatStore) {
-      await this.chatStore.initialize();
-      if (signal.aborted) return;
-    }
-    if (this.docStore) {
-      await this.docStore.initialize();
-      if (signal.aborted) return;
-    }
-    const tunnelRun = this.mcpTunnel ? this.mcpTunnel.start().catch(error => {
-      if (!signal.aborted) {
-        try { this.options.onError?.(error instanceof Error ? error : new Error(formatError(error))); } catch {}
-      }
-    }) : undefined;
-    const idleMs = this.options.idleMs ?? 60_000;
-    const sweep = setInterval(() => {
-      const now = Date.now();
-      for (const [id, worker] of this.workers) if (worker.failed || worker.idleFor(now) >= idleMs) this.retire(id, worker);
-    }, Math.max(10, Math.min(1_000, idleMs / 2)));
-    sweep.unref();
+    const initializedPlugins: BridgeOriginPlugin[] = [];
+    let tunnelRun: Promise<void> | undefined;
+    let sweep: NodeJS.Timeout | undefined;
     const initialDelay = this.options.reconnectMs ?? 1_000;
     let delay = initialDelay;
     let authRetried = false;
     try {
+      for (const plugin of this.plugins) {
+        if (plugin.initialize) {
+          await plugin.initialize();
+          initializedPlugins.push(plugin);
+          if (signal.aborted) return;
+        } else {
+          initializedPlugins.push(plugin);
+        }
+      }
+      tunnelRun = this.mcpTunnel ? this.mcpTunnel.start().catch(error => {
+        if (!signal.aborted) {
+          try { this.options.onError?.(error instanceof Error ? error : new Error(formatError(error))); } catch {}
+        }
+      }) : undefined;
+      const idleMs = this.options.idleMs ?? 60_000;
+      sweep = setInterval(() => {
+        const now = Date.now();
+        for (const [id, worker] of this.workers) if (worker.failed || worker.idleFor(now) >= idleMs) this.retire(id, worker);
+      }, Math.max(10, Math.min(1_000, idleMs / 2)));
+      sweep.unref();
       while (!signal.aborted) {
         const attempt = new AbortController();
         const streamSignal = AbortSignal.any([signal, attempt.signal]);
@@ -257,16 +281,18 @@ export class BridgeSupervisor {
       }
     } finally {
       this.controller.abort();
-      clearInterval(sweep);
+      if (sweep) clearInterval(sweep);
       await this.mcpTunnel?.close().catch(() => {});
       await tunnelRun;
       for (const [id, worker] of this.workers) this.retire(id, worker);
       await Promise.all([...this.retiring.values(), ...this.originTasks]);
-      if (this.docStore) {
-        await this.docStore.flushAll({ closing: true }).catch(error => {
-          try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge doc store flush failed')); }
-          catch { /* Diagnostics must not reject shutdown cleanup. */ }
-        });
+      for (const plugin of initializedPlugins) {
+        if (plugin.close) {
+          await plugin.close().catch(error => {
+            try { this.options.onError?.(error instanceof Error ? error : new Error('Bridge plugin cleanup failed')); }
+            catch { /* Diagnostics must not reject shutdown cleanup. */ }
+          });
+        }
       }
     }
   }

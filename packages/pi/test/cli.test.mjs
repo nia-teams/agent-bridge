@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { saveCredentials } from '@nia-teams/agent-bridge-core';
+import { generateEd25519KeyPair, saveCredentials } from '@nia-teams/agent-bridge-core';
 import { json, readJson, server, session, sse, temp, waitFor } from '../../core/test/helpers.mjs';
 
 const cli = fileURLToPath(new URL('../bin/nia-pi.mjs', import.meta.url));
@@ -25,9 +24,8 @@ async function fixture(t) {
   const home = join(dir, 'home');
   const cwd = join(dir, 'workspace');
   const configDir = join(dir, 'nia-pi-config');
-  const tokenFile = join(dir, 'token');
   const logPath = join(dir, 'mock-pi.jsonl');
-  await Promise.all([mkdir(home), mkdir(cwd), writeFile(tokenFile, 'scoped-token\n', { mode: 0o600 })]);
+  await Promise.all([mkdir(home), mkdir(cwd)]);
   const env = {
     ...process.env,
     HOME: home,
@@ -35,8 +33,6 @@ async function fixture(t) {
     NIA_PI_BIN: mock,
     MOCK_PI_LOG: logPath,
   };
-  delete env.NIA_MCP_TOKEN_FILE;
-  delete env.NIA_CHAT_STORE_DIR;
 
   const run = (...args) => exec(process.execPath, [cli, ...args], { env, cwd, timeout: 12_000 });
   const log = async () =>
@@ -63,13 +59,15 @@ async function fixture(t) {
     return { proc, exited, output: () => out };
   }
 
-  return { dir, home, cwd, configDir, tokenFile, env, run, start, log };
+  return { dir, home, cwd, configDir, env, run, start, log };
 }
 
-test('CLI shows usage and stopped state; rejects invalid flags', timeout, async t => {
+test('CLI shows usage and stopped state; rejects removed and invalid flags', timeout, async t => {
   const f = await fixture(t);
   const help = (await f.run('--help')).stdout;
-  assert.match(help, /--chat-store-dir/);
+  assert.doesNotMatch(help, /--chat-store-dir/);
+  assert.doesNotMatch(help, /--session/);
+  assert.doesNotMatch(help, /--token-file/);
   assert.match(help, /--provider/);
   assert.match(help, /--model/);
   assert.match(help, /--thinking/);
@@ -77,15 +75,15 @@ test('CLI shows usage and stopped state; rejects invalid flags', timeout, async 
   assert.equal((await f.run('status')).stdout.trim(), 'Stopped');
   assert.equal((await f.run('stop')).stdout.trim(), 'Stopped');
 
-  await assert.rejects(f.run('start', '--session', 'bad-id'), /24-character hex/);
-  await assert.rejects(f.run('start', '--token-file', f.tokenFile), /requires a nonempty path and --session/);
-  await assert.rejects(f.run('start', '--session', session, '--chat-store-dir', '/tmp/cs'), /cannot be used with --session/);
+  await assert.rejects(f.run('start', '--session', session), /Unknown option/);
+  await assert.rejects(f.run('start', '--token-file', '/tmp/t'), /Unknown option/);
+  await assert.rejects(f.run('start', '--chat-store-dir', '/tmp/cs'), /Unknown option/);
   await assert.rejects(f.run('start', '--provider', 'anthropic'), /--provider requires --model/);
   await assert.rejects(f.run('start', '--thinking', 'invalid'), /Invalid --thinking/);
   await assert.rejects(f.run('bogus'), /Unknown command/);
 });
 
-test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events and tool calls', timeout, async t => {
+test('paired CLI forwards --provider/--model/--thinking/--cwd, runs v2 events and tool calls', timeout, async t => {
   const f = await fixture(t);
   const events = [];
   const calls = [];
@@ -93,10 +91,15 @@ test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events an
   let cursor = 5;
 
   const baseUrl = await server(t, async (req, res, url) => {
-    assert.equal(req.headers.authorization, 'Bearer scoped-token');
+    if (url.pathname === '/api/agent-bridge/challenge') {
+      return json(res, { teamId: session, keyGeneration: 1, challengeId: 'c1', nonce: 'n1', expiresInSeconds: 60 });
+    }
+    if (url.pathname === '/api/bridge/token') {
+      return json(res, { token: 'paired-token', expiresAt: Date.now() + 300_000 });
+    }
+    assert.equal(req.headers.authorization, 'Bearer paired-token');
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.searchParams.get('sessionId'), session);
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-bridge-event-seq': String(cursor) });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(': connected\n\n');
       streams.push(res);
       return;
@@ -119,11 +122,12 @@ test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events an
     }
     assert.fail(`Unexpected route ${url.pathname}`);
   });
+  await saveCredentials({
+    ...generateEd25519KeyPair(), serverUrl: baseUrl, teamId: session, agentSlug: 'pi', agentName: 'Pi',
+    issuer: baseUrl, keyGeneration: 1, hostLabel: 'host', pairedAt: new Date().toISOString(),
+  }, f.configDir);
 
   const daemon = f.start(
-    '--session', session,
-    '--token-file', f.tokenFile,
-    '--server', baseUrl,
     '--cwd', f.cwd,
     '--pi-bin', mock,
     '--provider', 'anthropic',
@@ -132,7 +136,7 @@ test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events an
     '--config-dir', f.configDir,
   );
   const down = await waitFor(() => streams[0], 5000);
-  assert.match((await f.run('status')).stdout.trim(), new RegExp(`^Running \\(PID ${daemon.proc.pid}\\)$`));
+  assert.match((await f.run('status')).stdout.trim(), new RegExp(`^Running \\(PID ${daemon.proc.pid}\\)`));
 
   down.write(sse('dispatch', {
     sessionId: session,
@@ -148,7 +152,6 @@ test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events an
       ['read_history', 'turn-cli-1', { limit: 3 }],
     ],
   );
-  // Protocol v2 assembler must emit complete type:'message' events alongside deltas
   assert.ok(events.some(e => e.type === 'message' && e.message?.type === 'assistant'));
   assert.ok(events.some(e => e.type === 'message' && e.message?.type === 'tool'));
 
@@ -163,131 +166,3 @@ test('scoped CLI forwards --provider/--model/--thinking/--cwd, runs v2 events an
   assert.equal(stopOut, `Stopped (PID ${daemon.proc.pid})`);
   await daemon.exited;
 });
-
-test('paired mode with --chat-store-dir advertises external-chat-storage & external-doc-store and serves DocStore', timeout, async t => {
-  const f = await fixture(t);
-  const chatStoreDir = join(f.dir, 'chat-store');
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const teamId = '0123456789abcdef01234567';
-  const originResults = [];
-  const streams = [];
-  let advertisedCaps = '';
-
-  const baseUrl = await server(t, async (req, res, url) => {
-    if (url.pathname === '/api/agent-bridge/challenge') {
-      return json(res, {
-        challengeId: 'ch-1',
-        teamId,
-        keyGeneration: 1,
-        nonce: 'nonce-1',
-        expiresInSeconds: 300,
-      });
-    }
-    if (url.pathname === '/api/bridge/token') {
-      return json(res, { token: 'paired-token', expiresAt: Date.now() + 3600_000 });
-    }
-    if (url.pathname === '/api/bridge/stream') {
-      assert.equal(req.headers.authorization, 'Bearer paired-token');
-      advertisedCaps = url.searchParams.get('capabilities') ?? '';
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.write(': connected\n\n');
-      streams.push(res);
-      return;
-    }
-    if (url.pathname === '/api/bridge/origin-result') {
-      originResults.push(await readJson(req));
-      return json(res, { ok: true });
-    }
-    assert.fail(`Unexpected route ${url.pathname}`);
-  });
-
-  await saveCredentials(
-    {
-      serverUrl: baseUrl,
-      teamId,
-      agentSlug: 'example-pi',
-      agentName: 'Example Pi',
-      issuer: baseUrl,
-      keyGeneration: 1,
-      hostLabel: 'pi@test',
-      publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString().trim(),
-      privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
-      pairedAt: new Date().toISOString(),
-    },
-    f.configDir,
-  );
-
-  const daemon = f.start('--chat-store-dir', chatStoreDir, '--config-dir', f.configDir);
-  const down = await waitFor(() => streams[0], 5000);
-
-  assert.ok(advertisedCaps.includes('external-chat-storage'), `expected external-chat-storage in ${advertisedCaps}`);
-  assert.ok(advertisedCaps.includes('external-doc-store'), `expected external-doc-store in ${advertisedCaps}`);
-
-  // Exercise local DocStore origin_request through BridgeSupervisor
-  down.write(sse('origin_request', {
-    protocolVersion: 3,
-    requestId: 'req-doc-1',
-    type: 'doc.insert_one',
-    collection: 'sessions',
-    sessionId: session,
-    doc: { _id: session, status: 'active' },
-  }));
-  await waitFor(() => originResults.some(r => r.requestId === 'req-doc-1'), 5000);
-  assert.equal(originResults.find(r => r.requestId === 'req-doc-1').ok, true);
-
-  down.write(sse('origin_request', {
-    protocolVersion: 3,
-    requestId: 'req-doc-2',
-    type: 'doc.find_one',
-    collection: 'sessions',
-    sessionId: session,
-    filter: { _id: session },
-  }));
-  await waitFor(() => originResults.some(r => r.requestId === 'req-doc-2'), 5000);
-  const found = originResults.find(r => r.requestId === 'req-doc-2');
-  assert.equal(found.ok, true);
-  assert.equal(found.doc._id, session);
-
-  const statusOut = (await f.run('status')).stdout;
-  assert.match(statusOut, /Running \(PID/);
-  assert.match(statusOut, /Agent: Example Pi \(@example-pi\)/);
-
-  await f.run('stop');
-  await daemon.exited;
-});
-
-test('nia-pi start runs in foreground by default without --foreground (launchd compatibility)', timeout, async t => {
-  const f = await fixture(t);
-  const streams = [];
-  const baseUrl = await server(t, async (req, res, url) => {
-    assert.equal(req.headers.authorization, 'Bearer scoped-token');
-    if (url.pathname === '/api/bridge/stream') {
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-bridge-event-seq': '0' });
-      res.write(': connected\n\n');
-      streams.push(res);
-      return;
-    }
-    assert.fail(`Unexpected route ${url.pathname}`);
-  });
-
-  // Spawn `nia-pi start` WITHOUT --foreground or --daemon
-  const proc = spawn(
-    process.execPath,
-    [cli, 'start', '--session', session, '--token-file', f.tokenFile, '--server', baseUrl, '--config-dir', f.configDir],
-    { env: f.env, cwd: f.cwd, stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  const exited = once(proc, 'exit');
-  t.after(async () => {
-    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
-    await exited;
-  });
-
-  await waitFor(() => streams[0], 5000);
-  // Process must remain alive in foreground and own the daemon PID directly
-  assert.equal(proc.exitCode, null);
-  assert.match((await f.run('status')).stdout.trim(), new RegExp(`^Running \\(PID ${proc.pid}\\)$`));
-
-  await f.run('stop');
-  await exited;
-});
-

@@ -1,10 +1,9 @@
-import { access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, chatStoreCliOptions, configDirectory, defaultConfigDir,
-  formatError, isBridgeSessionId, loadCredentials, loadLocalMcpConfig, localMcpCliOptions, maybeRespawnDaemon,
-  normalizeChatStoreArgs, normalizeLocalMcpArgs, normalizeServerUrl, resolveChatStoreDir, resolveLocalMcpConfigPath,
+  BridgeSupervisor, Ed25519TokenRefresher, bridgeDaemonPid, configDirectory, defaultConfigDir,
+  formatError, loadCredentials, loadLocalMcpConfig, localMcpCliOptions, maybeRespawnDaemon,
+  normalizeLocalMcpArgs, normalizeServerUrl, resolveLocalMcpConfigPath,
   runBridgeDaemon, runConnectCli, runPairingCli, stopBridgeDaemon,
 } from '@nia-teams/agent-bridge-core';
 import { createWorkBuddyAdapter } from './adapter.js';
@@ -14,7 +13,7 @@ import { preflightWorkBuddyEnvironment, resolveCodeBuddyBinary, resolveWorkBuddy
 const usage = `Usage:
   nia-workbuddy connect [--server <url>] [--invite <url>] [--agent-name <name>] [--config-dir <dir>] [--no-browser]
   nia-workbuddy pair [--server <url>] [--name <label>] [--config-dir <dir>]
-  nia-workbuddy start [--foreground] [--chat-store-dir <path>] [--mcp-config <config.json>] [--session <id>] [--token-file <path>] [--server <url>]
+  nia-workbuddy start [--foreground] [--mcp-config <config.json>] [--server <url>]
                       [--config-dir <dir>] [--cwd <dir>] [--model <model>] [--codebuddy-bin <path>] [--require-approval]
   nia-workbuddy status [--config-dir <dir>]
   nia-workbuddy stop [--config-dir <dir>]
@@ -125,8 +124,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         args,
         options: {
           server: string,
-          session: string,
-          'token-file': string,
           foreground: boolean,
           'config-dir': string,
           cwd: string,
@@ -134,73 +131,48 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           'codebuddy-bin': string,
           'require-approval': boolean,
           ...localMcpCliOptions,
-          ...chatStoreCliOptions,
         },
       });
-      const scoped = values.session !== undefined;
-      if (scoped && !isBridgeSessionId(values.session)) {
-        throw new Error('--session must be a 24-character hex session ID');
-      }
-      if (values['token-file'] !== undefined && (!values['token-file'] || !scoped)) {
-        throw new Error('--token-file requires a nonempty path and --session');
-      }
       if (values.model === '' || values['codebuddy-bin'] === '') {
         throw new Error('--model and --codebuddy-bin require a nonempty value');
       }
       if (values.cwd !== undefined && !values.cwd.trim()) {
         throw new Error('--cwd must not be empty');
       }
-      const chatStoreDir = resolveChatStoreDir(values['chat-store-dir'], scoped);
-      const localMcpPath = resolveLocalMcpConfigPath(values, scoped);
+      const localMcpPath = resolveLocalMcpConfigPath(values, false);
       const localMcpConfig = localMcpPath ? await loadLocalMcpConfig(localMcpPath) : undefined;
       const configDir = resolveConfigDir(values['config-dir']);
       const cwd = resolve(values.cwd ?? process.cwd());
       const fullAuto = !values['require-approval'];
 
-      // Scoped hosted runs may inherit a concrete model from contract.model; standalone runs require one upfront.
-      const model = (!scoped || values.model !== undefined || process.env.CODEBUDDY_MODEL !== undefined)
-        ? resolveWorkBuddyModel(values.model)
-        : undefined;
+      const model = resolveWorkBuddyModel(values.model);
       const codebuddyBin = await resolveCodeBuddyBinary(values['codebuddy-bin']);
       await preflightWorkBuddyEnvironment(codebuddyBin);
 
-      let scopedTokenFile = values['token-file'] ?? (scoped ? process.env.NIA_MCP_TOKEN_FILE || undefined : undefined);
-      if (scoped && !scopedTokenFile) {
-        const injected = '/var/run/nia/mcp/token';
-        try {
-          await access(injected);
-          scopedTokenFile = injected;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-      }
-
-      const credentials = scopedTokenFile ? undefined : await loadCredentials(configDir);
-      const baseUrl = normalizeServerUrl(values.server ?? credentials?.serverUrl ?? process.env.NIA_TEAMS_URL ?? 'https://nia-teams.com');
-      if (credentials && baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
+      const credentials = await loadCredentials(configDir);
+      const baseUrl = normalizeServerUrl(values.server ?? credentials.serverUrl);
+      if (baseUrl !== normalizeServerUrl(credentials.serverUrl)) {
         throw new Error('--server must match the saved pairing; pair with the new server first');
       }
 
       const dir = await configDirectory(configDir, true);
-      const tokenFile = scopedTokenFile ? resolve(scopedTokenFile) : join(dir, 'token');
+      const tokenFile = join(dir, 'token');
       if (await bridgeDaemonPid(dir)) throw new Error('Nia WorkBuddy bridge is already running');
 
-      const daemonArgs = normalizeLocalMcpArgs(normalizeChatStoreArgs(args, chatStoreDir), localMcpPath);
+      const daemonArgs = normalizeLocalMcpArgs(args, localMcpPath);
       if (!values.foreground && await maybeRespawnDaemon(['start', ...daemonArgs, '--foreground', '--daemon'], join(dir, 'bridge.log'))) {
         return;
       }
 
       await runBridgeDaemon(dir, async signal => {
-        const refresher = credentials && new Ed25519TokenRefresher({ credentials, tokenFile, onError });
+        const refresher = new Ed25519TokenRefresher({ credentials, tokenFile, onError });
         const supervisor = new BridgeSupervisor({
           baseUrl,
           tokenFile,
-          sessionId: values.session?.toLowerCase(),
-          chatStoreDir,
           localMcpConfig,
           cwd,
           onError,
-          refreshToken: refresher ? () => refresher.refresh() : undefined,
+          refreshToken: () => refresher.refresh(),
           createAdapter: options => createWorkBuddyAdapter(options, {
             stateDir: dir,
             cwd,
@@ -213,17 +185,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         });
         const stop = () => {
           void supervisor.close().catch(onError);
-          void refresher?.close().catch(onError);
+          void refresher.close().catch(onError);
         };
         signal.addEventListener('abort', stop, { once: true });
         try {
-          if (!signal.aborted) await refresher?.start();
+          if (!signal.aborted) await refresher.start();
           if (!signal.aborted) await supervisor.start();
         } catch (error) {
           if (!signal.aborted) throw error;
         } finally {
           signal.removeEventListener('abort', stop);
-          await Promise.all([supervisor.close(), refresher?.close()]);
+          await Promise.all([supervisor.close(), refresher.close()]);
         }
       });
       return;

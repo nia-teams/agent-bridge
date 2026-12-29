@@ -81,12 +81,16 @@ test('background start forwards the permission opt-in on the foreground daemon a
     const args = process.argv.slice(2);
     if (args.includes('--foreground')) {
       console.log(JSON.stringify(args));
-      // Stay alive during the daemon launcher survival check, then exit naturally.
       setTimeout(() => console.log('done'), 1000);
     } else await main(args);
   `);
   const configDir = join(dir, 'config');
-  const args = ['start', '--session', 'a'.repeat(24), '--token-file', join(dir, 'token'), '--dangerously-skip-permissions'];
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
+  await saveCredentials({
+    ...generateEd25519KeyPair(), serverUrl: 'http://127.0.0.1:1', teamId: 'a'.repeat(24), agentSlug: 'agy', agentName: 'AGY',
+    issuer: 'http://127.0.0.1:1', keyGeneration: 1, hostLabel: 'test', pairedAt: new Date().toISOString(),
+  }, configDir);
+  const args = ['start', '--dangerously-skip-permissions'];
   const env = { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: configDir };
   const { stdout } = await exec(process.execPath, [entry, ...args], { env, timeout: 5000 });
   assert.match(stdout, /Started daemon/);
@@ -97,51 +101,23 @@ test('background start forwards the permission opt-in on the foreground daemon a
   assert.deepEqual(JSON.parse(log.split('\n')[0]), [...args, '--foreground']);
 });
 
-test('start exposes --chat-store-dir, rejects --session + --chat-store-dir, and resolves relative daemon paths', async t => {
+test('start rejects removed hosted and chat-store flags', async t => {
   const dir = await temp(t);
   const configDir = join(dir, 'config');
   const env = { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: configDir };
   const help = (await exec(process.execPath, [cli, '--help'], { env, timeout: 5000 })).stdout;
-  assert.match(help, /--chat-store-dir/);
-  await assert.rejects(
-    exec(process.execPath, [cli, 'start', '--session', 'a'.repeat(24), '--chat-store-dir', join(dir, 'store')], { env, timeout: 5000 }),
-    { code: 1, stderr: /--chat-store-dir cannot be used with --session/ },
-  );
-  await assert.rejects(
-    exec(process.execPath, [cli, 'start', '--chat-store-dir', ''], { env, timeout: 5000 }),
-    { code: 1, stderr: /--chat-store-dir requires a nonempty path/ },
-  );
-
-  // Background respawn normalizes relative --chat-store-dir and NIA_CHAT_STORE_DIR to absolute paths
-  const entry = join(dir, 'record-chat-store-args.mjs');
-  await writeFile(entry, `
-    import { main } from ${JSON.stringify(new URL('../dist/cli.js', import.meta.url).href)};
-    const args = process.argv.slice(2);
-    if (args.includes('--foreground')) {
-      console.log(JSON.stringify(args));
-      setTimeout(() => console.log('done'), 1000);
-    } else await main(args);
-  `);
-  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
-  const keys = generateEd25519KeyPair();
-  await saveCredentials({
-    ...keys, serverUrl: 'http://127.0.0.1:1', teamId: 'a'.repeat(24), agentSlug: 'agy', agentName: 'AGY',
-    issuer: 'http://127.0.0.1:1', keyGeneration: 1, hostLabel: 'test', pairedAt: new Date().toISOString(),
-  }, configDir);
-  const { stdout } = await exec(process.execPath, [entry, 'start', '--chat-store-dir', './rel-chat-store'], { env, cwd: dir, timeout: 5000 });
-  assert.match(stdout, /Started daemon/);
-  const log = await waitFor(async () => {
-    const text = await readFile(join(configDir, 'bridge.log'), 'utf8');
-    return text.includes('done\n') && text;
-  });
-  assert.deepEqual(JSON.parse(log.split('\n')[0]), ['start', '--chat-store-dir', join(dir, 'rel-chat-store'), '--foreground']);
+  assert.doesNotMatch(help, /--session|--token-file|--chat-store-dir/);
+  for (const extra of [['--session', 'a'.repeat(24)], ['--token-file', join(dir, 'tok')], ['--chat-store-dir', join(dir, 'store')]]) {
+    await assert.rejects(
+      exec(process.execPath, [cli, 'start', ...extra], { env, timeout: 5000 }),
+      { code: 1, stderr: /Unknown option/ },
+    );
+  }
 });
 
-test('start refreshes token on 401 in paired mode and exits cleanly on persistent 401 in scoped --token-file mode', async t => {
+test('start refreshes token on 401 in paired mode', async t => {
   const dir = await temp(t);
   const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
-
-  // Paired mode: 401 on stream triggers refresher.refresh() and recovers with the rotated token
   let tokenCount = 0;
   const pairedAuths = [];
   const pairedUrl = await server(t, (req, res, url) => {
@@ -173,27 +149,6 @@ test('start refreshes token on 401 in paired mode and exits cleanly on persisten
   assert.deepEqual(await pairedExit, [0, null]);
   assert.equal(tokenCount, 2);
   assert.deepEqual(pairedAuths, ['Bearer paired-1', 'Bearer paired-2']);
-
-  // Scoped --token-file mode: persistent 401 retries once and exits cleanly without refreshing
-  const tokenFile = join(dir, 'scoped-token');
-  await writeFile(tokenFile, 'stale-token\n');
-  const scopedAuths = [];
-  const scopedUrl = await server(t, (req, res, url) => {
-    assert.equal(url.pathname, '/api/bridge/stream');
-    scopedAuths.push(req.headers.authorization);
-    res.writeHead(401).end();
-  });
-  const scopedProc = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--server', scopedUrl, '--token-file', tokenFile], {
-    env: { ...process.env, NIA_AGY_BIN: mock, NIA_AGY_CONFIG_DIR: join(dir, 'scoped-config') },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stderr = '';
-  scopedProc.stderr.on('data', chunk => { stderr += chunk; });
-  const scopedClosed = once(scopedProc, 'close');
-  t.after(async () => { if (scopedProc.exitCode === null && scopedProc.signalCode === null) scopedProc.kill('SIGKILL'); await scopedClosed; });
-  assert.deepEqual(await scopedClosed, [0, null]);
-  assert.deepEqual(scopedAuths, ['Bearer stale-token', 'Bearer stale-token']);
-  assert.match(stderr, /HTTP 401/);
 });
 
 test('start supports --model and NIA_AGY_DEFAULT_MODEL fallback, validates empty --model, and ignores blank env', { timeout: 15_000 }, async t => {
@@ -215,7 +170,6 @@ test('start supports --model and NIA_AGY_DEFAULT_MODEL fallback, validates empty
     { code: 1, stderr: /--model requires a nonempty value/ },
   );
 
-  // Verify --model, NIA_AGY_DEFAULT_MODEL fallback, --model override, and blank env ignore end-to-end
   const acpBinary = join(dir, 'model-acp.mjs');
   await writeFile(acpBinary, `
 import { appendFileSync } from 'node:fs';
@@ -239,8 +193,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (frame.id) reply({});
 }
 `);
-  const tokenFile = join(dir, 'token');
-  await writeFile(tokenFile, 'bridge-token\n');
+  const { generateEd25519KeyPair, saveCredentials } = await import('@nia-teams/agent-bridge-core');
 
   const cases = [
     { name: 'flag-only', extraArgs: ['--model', 'cli-model'], envModel: undefined, expected: ['cli-model'] },
@@ -251,12 +204,19 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   for (const tc of cases) {
     const caseDir = join(dir, tc.name);
+    const caseConfig = join(caseDir, 'config');
     const logFile = join(dir, `${tc.name}-models.jsonl`);
     const events = [];
     const baseUrl = await server(t, async (req, res, url) => {
+      if (url.pathname === '/api/agent-bridge/challenge') {
+        return json(res, { teamId: session, keyGeneration: 1, challengeId: `c-${tc.name}`, nonce: `n-${tc.name}`, expiresInSeconds: 60 });
+      }
+      if (url.pathname === '/api/bridge/token') {
+        return json(res, { token: 'bridge-token', expiresAt: Date.now() + 300_000 });
+      }
       if (url.pathname === '/api/bridge/stream') {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Bridge-Event-Seq': '0' });
-        res.write(sse('message', { sessionId: session, turnId: `turn-${tc.name}`, deliveries: [{ id: `d-${tc.name}`, text: 'hi' }] }));
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(sse('message', { sessionId: session, turnId: `turn-${tc.name}`, eventSeq: 0, deliveries: [{ id: `d-${tc.name}`, text: 'hi' }] }));
         return;
       }
       if (url.pathname === '/api/bridge/contract') {
@@ -275,17 +235,21 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       res.writeHead(404).end();
     });
+    await saveCredentials({
+      ...generateEd25519KeyPair(), serverUrl: baseUrl, teamId: session, agentSlug: 'agy', agentName: 'AGY',
+      issuer: baseUrl, keyGeneration: 1, hostLabel: 'test', pairedAt: new Date().toISOString(),
+    }, caseConfig);
     const env = {
       ...process.env,
       HOME: caseDir,
       USERPROFILE: caseDir,
       NIA_AGY_BIN: acpBinary,
-      NIA_AGY_CONFIG_DIR: join(caseDir, 'config'),
+      NIA_AGY_CONFIG_DIR: caseConfig,
       MODEL_LOG_FILE: logFile,
     };
     if (tc.envModel === undefined) delete env.NIA_AGY_DEFAULT_MODEL;
     else env.NIA_AGY_DEFAULT_MODEL = tc.envModel;
-    const child = spawn(process.execPath, [cli, 'start', '--foreground', '--session', session, '--token-file', tokenFile, '--server', baseUrl, ...tc.extraArgs], {
+    const child = spawn(process.execPath, [cli, 'start', '--foreground', ...tc.extraArgs], {
       cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';

@@ -31,22 +31,10 @@ Invite the Agent to a GroupChat and `@` it with a task. The session shows Pi tex
 ![Example Nia Teams GroupChat with an external Agent](./docs/assets/group-chat-overview.png)
 The example shows a Claude Code Agent.
 
-## Hosted session
-
-Run from the mounted workspace. Set `NIA_PI_CONFIG_DIR` to a private directory for this bridge process and mount a session-scoped bearer token:
-
-```sh
-export NIA_PI_CONFIG_DIR=/tmp/nia-pi/session-state
-nia-pi start --session 0123456789abcdef01234567 --server https://nia-teams.com
-```
-
-The token comes from `--token-file`, then `NIA_MCP_TOKEN_FILE`, then `/var/run/nia/mcp/token`. With a mounted token, the bridge connects to one session without pairing or signing challenges. Without a mounted token, a scoped start uses saved pairing credentials.
-
 ## Runtime boundaries
 
 - Default config directory is `~/.config/nia-teams-pi` (override with `NIA_PI_CONFIG_DIR` or `--config-dir`).
 - Each active Nia Teams session has its own `pi --mode rpc` child process. The bridge stores session mappings under `<config-dir>/sessions/` and Pi session files under `<config-dir>/pi-sessions/`, resuming them after restart.
 - The bundled extension (`dist/pi-extension.js`) registers eager Nia Teams tools (`send_message`, `chat_history`, `fetch_file`, and others) along with `nia_search_tools` and `nia_call_tool` inside Pi. Tool execution uses Pi's host permissions; interactive extension dialogs are canceled in RPC mode.
-- In unscoped external host mode, pass `--chat-store-dir <path>` to `nia-pi start` (overrides `NIA_CHAT_STORE_DIR`, mutually exclusive with `--session`) to store 1-on-1 direct chats with this external Agent locally.
 - Session scoping is not OS isolation.
-- The installed package exports `createPiAdapter` for use with core's `BridgeSupervisor`. See `dist/index.d.ts` and [the protocol reference](./docs/SPECIFICATION.md).
+- The installed package exports `createPiAdapter` for use with core's `BridgeSupervisor`. See `dist/index.d.ts`.

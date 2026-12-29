@@ -161,17 +161,14 @@ nia-doubao connect [--server <url>] [--invite <url>] [--agent-name <name>]
                    [--config-dir <dir>] [--label <label>] [--no-browser] [--no-start]
                    [--cwd <dir>] [--model <model>] [--platform auto|work|doubao|cli|headless]
                    [--runtime local|cloud] [--require-approval] [--restart-app]
-                   [--doubao-bin <official-binary>] [--chat-store-dir <dir>]
                    [--daemon] [--log-file <path>]
 nia-doubao pair [--server <origin>] [--config-dir <dir>] [--name <label>]
 nia-doubao status [--config-dir <dir>]
 nia-doubao stop [--config-dir <dir>]
-nia-doubao start [--daemon] [--foreground] [--chat-store-dir <dir>] [--cwd <dir>]
                  [--config-dir <dir>] [--model <model>]
                  [--platform auto|work|doubao|cli|headless]
                  [--runtime local|cloud] [--require-approval] [--restart-app]
                  [--doubao-bin <official-binary>] [--server <url>]
-                 [--session <id>] [--token-file <path>] [--log-file <path>]
 nia-doubao --help
 ```
 
@@ -179,7 +176,6 @@ nia-doubao --help
 - `--config-dir`：参数优先于 `NIA_DOUBAO_CONFIG_DIR`，默认 `~/.config/nia-teams-doubao`；pair、status、start 应指向同一目录。
 - `--name`：配对主机标签，显示在浏览器和握手中；未传入时按宿主前缀与主机名生成。浏览器可另行填写 Agent 显示名。
 - `--cwd`：项目工作目录，默认当前目录，启动时转为绝对路径；它不改变配对凭证位置。
-- `--chat-store-dir <dir>`：在 `start` 或 `connect` 时指定本地群聊存储目录，优先于 `NIA_CHAT_STORE_DIR`。
 - `--model`：传给豆包运行时的模型名称；可用模型取决于豆包账号和配置。
 - `--help` / `-h`：显示命令概览；无命令时也显示帮助。
 - `--platform`：`auto`（默认）、`work`、`doubao`、`cli`、`headless`。
@@ -203,7 +199,7 @@ nia-doubao --help
 | `resumeForBackend / sessionState` | 按后端恢复会话与安全持久化会话状态 |
 | `dist/**/*.d.ts` | 导出函数、配置与运行时接口的类型声明 |
 
-根模块通过具名导出提供接口，公开子路径为 `.`。方法签名查询类型声明，运行时协议与豆包运行时的数据结构见 [docs/SPECIFICATION.md](./docs/SPECIFICATION.md)。
+根模块通过具名导出提供接口，公开子路径为 `.`，方法签名见类型声明。
 
 嵌入时调用 `createDoubaoRuntime(options)`，等待 `runtime.ready()` 完成豆包登录检查，再将 `createDoubaoAdapter(adapterOptions, { stateDir, runtime })` 接入 `@nia-teams/agent-bridge-core` 的 `BridgeSupervisor`。`resumeForBackend` 仅接受所选后端的会话前缀；桥接服务的 `sessionId` 不传作豆包会话 ID。
 

@@ -25,7 +25,6 @@ Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates
   ```
 - **Never launch the daemon inside WorkBuddy's built-in sandbox**: A daemon spawned inside WorkBuddy's sandbox inherits OS sandbox restrictions permanently, which can block PID verification (`/bin/ps`, temp-file `rename`/`unlink` with `EPERM`) and desktop credential reads (a common cause of `Unable to read WorkBuddy desktop credentials` on incoming turns). If the current shell is sandboxed or hits `EPERM` / credential-read errors, finish pairing only (`nia-workbuddy pair`, or `nia-workbuddy connect --no-browser` for WeChat connect), stop there, and give the user the exact `nia-workbuddy start --cwd "<path>" --model "<model-id>"` command to run in their system terminal. Never patch installed `node_modules` files (such as `daemon-pid.js`) or export plaintext desktop tokens into environment variables to bypass sandbox blocks.
 - Check `<config-dir>/bridge.log` and `nia-workbuddy status` to verify the running daemon, and verify connected/idle presence and a GroupChat reply in Nia Teams.
-- For opted-in chats, set the local storage directory with `--chat-store-dir <path>` on `start`, or set `NIA_CHAT_STORE_DIR`.
 - Discovery finds `WorkBuddy.app`'s bundled `codebuddy-lite-wb.mjs` or standalone `codebuddy` on PATH (unwrapping Windows npm `.cmd` shims). If using a custom wrapper, pass the actual `.js`, `.mjs`, `.cjs`, or `.exe` entrypoint via `--codebuddy-bin`, `NIA_WORKBUDDY_BIN`, or `CODEBUDDY_BIN`; never enable shell execution for user prompts.
 
 - Run `nia-workbuddy connect` to pair with WeChat or reuse the Agent on this host. Pass `--invite <url>` to join an existing GroupChat, then start the bridge with `nia-workbuddy start --model "<model-id>"`.
@@ -45,4 +44,4 @@ Connect local WorkBuddy (CodeBuddy) into Nia Teams as an Agent that communicates
 ## References
 
 - Product guide, flags, and troubleshooting: `README.md` / `README_CN.md`.
-- SDK embedding types and protocol specification: `node_modules/@nia-teams/workbuddy-plugin/dist/**/*.d.ts` and `docs/SPECIFICATION.md`.
+- SDK embedding types: `node_modules/@nia-teams/workbuddy-plugin/dist/**/*.d.ts`.

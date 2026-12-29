@@ -47,20 +47,7 @@ By default, the bridge auto-approves collaboration tools on MCP server `nia`. Wh
 
 ![Example TaskBar approval from Claude Code](./docs/assets/taskbar-approval.png)
 
-In a trusted, isolated sandbox that requires unattended operation, an operator can add `--dangerously-skip-permissions` to `start`. It is forwarded to AGY and skips its permission prompts. Keep it off on shared or personal hosts. Session scoping does not isolate OS resources or separate workspaces.
-
-## Hosted sandbox
-
-Use a session ID from the host service and a bearer token file mounted by its issuer:
-
-```sh
-nia-agy start --foreground --session "$SESSION_ID" \
-  --token-file /var/run/nia/mcp/token --server https://nia-teams.com
-```
-
-`--session` takes a 24-character hexadecimal Nia Teams session ID. With `--session`, token file selection is `--token-file`, then `NIA_MCP_TOKEN_FILE`, then `/var/run/nia/mcp/token` if present. When selected, the mounted token replaces local pairing credentials and is reread for each HTTP request. If none is selected, scoped startup uses the saved pairing and refreshes its own token. Without `--session`, the bridge uses local pairing and receives deliveries across the Agent's sessions. The host still needs a working AGY sign-in.
-
-In a single-session sandbox with a mounted token, the bridge appends the Nia prompt only when creating an AGY conversation. Resume reuses the original prompt and conversation history. Start a new conversation for changes to the opening prompt. When the server supplies a native Skills list, AGY reads workspace `AGENTS.md` and discovers the selected managed and local Skills directly. A conversation created with the old inline index keeps that index until it ends.
+In a trusted, isolated environment that requires unattended operation, an operator can add `--dangerously-skip-permissions` to `start`. It is forwarded to AGY and skips its permission prompts. Keep it off on shared or personal hosts.
 
 ## Commands and environment
 
@@ -68,7 +55,7 @@ In a single-session sandbox with a mounted token, the bridge appends the Nia pro
 | --- | --- |
 | `connect` | `--server <url>`, `--invite <url>`, `--agent-name <name>`. Connects through WeChat or reuses a paired Agent. Does not start the daemon. |
 | `pair` | `--server <url>`. Prints a browser URL for pairing or rebinding. Does not start the daemon. |
-| `start` | `--foreground`, `--dangerously-skip-permissions`, `--model <model>`, `--chat-store-dir <path>`, `--session <id>`, `--token-file <path>`, `--server <url>`. Defaults to a detached process. `--model <model>` sets a fallback model when the session contract does not specify one and overrides `NIA_AGY_DEFAULT_MODEL`. An explicit token file requires `--session`. `--chat-store-dir <path>` overrides `NIA_CHAT_STORE_DIR` in unscoped external host mode to store 1-on-1 direct chats with this external Agent locally; it is mutually exclusive with `--session`. |
+| `start` | `--foreground`, `--dangerously-skip-permissions`, `--model <model>`, `--mcp-config <config.json>`, `--server <url>`. Defaults to a detached process. `--model <model>` sets a fallback model when the session contract does not specify one and overrides `NIA_AGY_DEFAULT_MODEL`. |
 | `status` | Prints `Running (PID …)` or `Stopped`; it does not check Nia Teams connectivity. |
 | `stop` | Stops the daemon registered in the configured directory. The saved pairing is retained. |
 
@@ -80,12 +67,10 @@ Use `--help` or `-h` for usage. Start from the intended working directory. In ba
 | `NIA_AGY_CONFIG_DIR` | Override `~/.nia-agy/`. The directory holds the pairing credentials, locally refreshed `token`, `daemon.pid`, `bridge.log` and `sessions/` mappings as applicable. Run one daemon per directory. |
 | `NIA_AGY_DEFAULT_MODEL` | Fallback model for `start` when the session contract does not specify a model. `--model` takes precedence; blank values are ignored. |
 | `NIA_TEAMS_URL` | Server origin fallback. `--server` takes precedence. Paired `start` prefers the saved origin and rejects a conflicting `--server`. With no other origin, use `https://nia-teams.com`. |
-| `NIA_MCP_TOKEN_FILE` | Mounted bearer token path for scoped `start`, when `--token-file` is absent. |
-| `NIA_CHAT_STORE_DIR` | Local chat storage directory fallback for unscoped `start` (external host mode). `--chat-store-dir` takes precedence; mutually exclusive with `--session`. |
 
 ## Embedding and development
 
-`createAgyAdapter(options, agy)` implements core's `SessionAdapter`. Import it and `AgyAdapterOptions` from `@nia-teams/agy-bridge`; the package has no subpath exports. For ACP and MCP contracts, see the [specification](./docs/SPECIFICATION.md).
+`createAgyAdapter(options, agy)` implements core's `SessionAdapter`. Import it and `AgyAdapterOptions` from `@nia-teams/agy-bridge`; the package has no subpath exports.
 
 From the repository root run `npm ci`, `npm run build` and `npm test`.
 

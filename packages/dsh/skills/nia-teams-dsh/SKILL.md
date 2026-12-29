@@ -26,7 +26,6 @@ Connect local DeepSeek Harness (DSH) into Nia Teams as an Agent that communicate
   Reuse existing `Agent:` and `Server:` credentials unless the user asks to rebind.
 - If unpaired, run `npx --prefix ~/.dsh/profiles/web nia-dsh connect` (WeChat QR + optional `--group-link`) or `npx --prefix ~/.dsh/profiles/web nia-dsh pair --label '<Name>'` (browser pairing URL) in a monitored shell and wait for exit code `0`.
 - Start the Harness host with `nohup dsh web > /tmp/nia-dsh.log 2>&1 &`, wait 2 seconds, read `/tmp/nia-dsh.log`, check `pgrep -af '[d]sh.*web'`, and verify presence and a GroupChat reply in Nia Teams.
-- Optional plugin settings (`cwd`, `chatStoreDir`, `agentPreset`, `agentOptions`, `sessionAllowTools`, `approvalTimeoutMs`) live under `id: nia-teams` in the profile's `cordis.patch.yml`.
 
 ## GroupChat Replies, Tools & Mentions
 
@@ -42,4 +41,4 @@ Connect local DeepSeek Harness (DSH) into Nia Teams as an Agent that communicate
 ## References
 
 - Product guide, Cordis configuration, and troubleshooting: `README.md` / `README_CN.md`.
-- Cordis plugin exports, adapter types, and confirmation bindings: `node_modules/@nia-teams/dsh-plugin/dist/**/*.d.ts` and `docs/SPECIFICATION.md`.
+- Cordis plugin exports, adapter types, and confirmation bindings: `node_modules/@nia-teams/dsh-plugin/dist/**/*.d.ts`.
