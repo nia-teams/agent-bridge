@@ -2,6 +2,15 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.5.1] - 2026-12-30
+
+### Added
+- **External Agent `mac_transfer` support (`@nia-teams/agent-bridge-core`)**:
+  - Unified tool file transfer materialization in `callBridgeTool` covering both `fetch_file` (`_niaBridgeDownload`, backward-compatible) and `mac_transfer` (`_niaBridgeFileTransfer`, bidirectional download and streaming upload).
+  - Added single-handle streaming `uploadFile` (`O_NONBLOCK` on POSIX, local SHA-256 computation, atomic verification) and extended `downloadFile` with configurable size/timeout limits, atomic `overwrite: false` protection, and SHA-256 calculation.
+  - Advertise the `file-transfer` capability from `BridgeSupervisor` so servers gate `mac_transfer` to upgraded external hosts.
+- Aligned all 9 adapter packages to `@nia-teams/agent-bridge-core@0.5.1`.
+
 ## [0.5.0] - 2026-12-29
 
 Focused the public repository exclusively on external local Agent integration.

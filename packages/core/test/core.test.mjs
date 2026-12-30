@@ -167,7 +167,7 @@ test('one unscoped SSE dispatches independently, uses contract cursor fallback a
   const baseUrl = await server(t, async (req, res, url) => {
     assert.equal(req.headers.authorization, 'Bearer bearer');
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.search, liveOriginSupported ? '?capabilities=live-origin,live-origin-range' : '');
+      assert.equal(url.search, liveOriginSupported ? '?capabilities=file-transfer,live-origin,live-origin-range' : '?capabilities=file-transfer');
       assert.equal(req.headers.accept, 'text/event-stream');
       opened.push(req);
       response = res;
@@ -289,7 +289,7 @@ test('multiplexed SSE lets cancel overtake a stuck dispatch and fences only that
   const baseUrl = await server(t, async (req, res, url) => {
     assert.equal(req.headers.authorization, 'Bearer bearer');
     if (url.pathname === '/api/bridge/stream') {
-      assert.equal(url.search, liveOriginSupported ? '?capabilities=live-origin,live-origin-range' : '');
+      assert.equal(url.search, liveOriginSupported ? '?capabilities=file-transfer,live-origin,live-origin-range' : '?capabilities=file-transfer');
       assert.equal(stream, undefined, 'cancellation must not reconnect the shared stream');
       stream = res;
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

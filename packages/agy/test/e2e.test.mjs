@@ -56,7 +56,7 @@ for (const skipPermissions of [false, true]) test(`nia-agy CLI: paired multi-ses
     const id = url.searchParams.get('sessionId');
     switch (url.pathname) {
       case '/api/bridge/stream':
-        assert.equal(url.search, liveOriginSupported ? '?capabilities=live-origin,live-origin-range' : '');
+        assert.equal(url.search, liveOriginSupported ? '?capabilities=file-transfer,live-origin,live-origin-range' : '?capabilities=file-transfer');
         opened.push(url.search);
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         for (const sid of expected) res.write(sse('message', { sessionId: sid, turnId: `turn-${sid}`,
@@ -101,7 +101,7 @@ for (const skipPermissions of [false, true]) test(`nia-agy CLI: paired multi-ses
   const exit = once(child, 'exit');
   try {
     await waitFor(() => expected.every(id => events.get(id)?.some(event => event.type === 'idle')), 8_000);
-    assert.deepEqual(opened, [liveOriginSupported ? '?capabilities=live-origin,live-origin-range' : '']);
+    assert.deepEqual(opened, [liveOriginSupported ? '?capabilities=file-transfer,live-origin,live-origin-range' : '?capabilities=file-transfer']);
     assert.equal(toolCalls.length, expected.length);
     for (const id of expected) {
       const list = events.get(id);

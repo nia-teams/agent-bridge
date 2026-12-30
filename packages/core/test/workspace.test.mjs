@@ -387,7 +387,7 @@ test('liveOriginSupported matches platform', () => {
 
 test('workspace.read advertises live-origin-range and supports ranged reads including files larger than maxBytes', { skip: !supported }, async t => {
   const { baseUrl, cwd, streams, send, request, result, expectError, setHandleHttp } = await setup(t);
-  assert.deepEqual(streams, ['live-origin,live-origin-range']);
+  assert.deepEqual(streams, ['file-transfer,live-origin,live-origin-range']);
 
   const file = join(cwd, 'large.bin');
   // 200 KiB + 17 bytes with distinct byte pattern per position (spans multiple 64 KiB chunks)

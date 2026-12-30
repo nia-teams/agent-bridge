@@ -2,7 +2,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { downloadFile, safeName } from './file-transfer.js';
+import { downloadFile, MAX_ATTACHMENT_BYTES, safeName, TRANSFER_TIMEOUT_MS, uploadFile } from './file-transfer.js';
 import { assertAllowedTransferUrl, normalizeServerUrl, BridgeHttpError } from './http.js';
 import { BridgeMessageAssembler } from './message-assembler.js';
 import type { BridgeCardCancelRequest, BridgeCardUpsertRequest, BridgeContract, BridgeEvent, BridgeFrame, BridgeTool, OriginCommand, OriginResult, ToolCall, ToolResult } from './types.js';
@@ -89,8 +89,8 @@ export async function callBridgeTool(http: BridgeHttp, sessionId: string, call: 
   const deadline = signalWithTimeout(120_000, signal);
   const body = { ...call, sessionId };
   const result = await postWithAuthRetry<ToolResult>(http, 'tool-call', deadline, body);
-  if (call.name !== 'fetch_file') return result;
-  return materializeFetchFileResult(http, call.arguments, result, signal);
+  if (call.name !== 'fetch_file' && call.name !== 'mac_transfer') return result;
+  return materializeBridgeFileTransfer(http, call.name, call.arguments, result, signal);
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -99,8 +99,42 @@ const isByteCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const isIdentifier = (value: string): boolean => /^[a-z\d_-]{1,128}$/iu.test(value);
 
-async function materializeFetchFileResult(
+function resolveLocalTransferPath(
+  explicit: string,
+  base: string,
+  options: { mode: 'download' | 'upload'; defaultFilename?: string },
+): string {
+  const errorMessage = options.mode === 'upload' ? 'Invalid file source' : 'Invalid file destination';
+  const allowTrailingSlash = options.mode === 'download' && options.defaultFilename !== undefined;
+  const trimmed = explicit.trim();
+  if (!trimmed || trimmed === '~' || /\x00/u.test(trimmed) || /(?:^|[/\\])\.\.(?:$|[/\\])/u.test(trimmed)) {
+    throw new Error(errorMessage);
+  }
+  const hasTrailingSlash = /[/\\]$/u.test(trimmed);
+  if (hasTrailingSlash && !allowTrailingSlash) {
+    throw new Error(errorMessage);
+  }
+  let target: string;
+  if (isAbsolute(trimmed) || /^~[/\\]/u.test(trimmed)) {
+    target = /^~[/\\]/u.test(trimmed) ? resolve(homedir(), trimmed.slice(2)) : resolve(base, trimmed);
+    if (target === homedir() && !hasTrailingSlash) throw new Error(errorMessage);
+  } else {
+    const rawParts = trimmed.split(/[/\\]/u).filter(part => part !== '.' && part !== '');
+    if (!rawParts.length) {
+      if (hasTrailingSlash && options.defaultFilename) return join(base, options.defaultFilename);
+      throw new Error(errorMessage);
+    }
+    const parts = options.mode === 'download' ? rawParts.map(safeName) : rawParts;
+    target = join(base, ...parts);
+  }
+  return hasTrailingSlash && options.defaultFilename ? join(target, options.defaultFilename) : target;
+}
+
+const SAFE_TRANSFER_ERROR_RE = /^(?:HTTP file (?:download|upload) failed(?: \(\d{3}\))?|HTTP file upload verification failed|Download exceeds size limit|Upload exceeds size limit|Downloaded file size does not match the ticket|Destination file already exists|Local source (?:file not found|must be a regular file|file changed size during upload)|Invalid file (?:download |transfer )?ticket|Invalid file (?:destination|source))$/u;
+
+async function materializeBridgeFileTransfer(
   http: BridgeHttp,
+  toolName: string,
   args: Record<string, unknown>,
   result: ToolResult,
   signal?: AbortSignal,
@@ -109,7 +143,79 @@ async function materializeFetchFileResult(
   if (typeof payload === 'string') {
     try { payload = JSON.parse(payload); } catch { return result; }
   }
-  if (!isRecord(payload) || payload._niaBridgeDownload !== true) return result;
+  if (!isRecord(payload)) return result;
+  if (toolName === 'fetch_file' && payload._niaBridgeDownload === true) {
+    return materializeLegacyFetchFile(http, args, result, payload, signal);
+  }
+  if (payload._niaBridgeFileTransfer !== true) return result;
+  try {
+    if (
+      result.isError ||
+      (payload.direction !== 'download' && payload.direction !== 'upload') ||
+      typeof payload.url !== 'string' ||
+      typeof payload.deviceLabel !== 'string' || !payload.deviceLabel ||
+      typeof payload.remotePath !== 'string' || !payload.remotePath
+    ) {
+      throw new Error('Invalid file transfer ticket');
+    }
+    const url = assertAllowedTransferUrl(payload.url, http.baseUrl, { sameOrigin: true });
+    const base = process.cwd();
+    const callerOverwrite = args.overwrite === true;
+    if (payload.overwrite !== undefined && payload.overwrite !== callerOverwrite) {
+      throw new Error('Invalid file transfer ticket');
+    }
+    if (payload.direction === 'download') {
+      if (typeof payload.filename !== 'string' || !isByteCount(payload.size)) {
+        throw new Error('Invalid file transfer ticket');
+      }
+      const file = safeName(payload.filename);
+      const callerDest = typeof args.destination === 'string' ? args.destination.trim() : '';
+      if (payload.localPath !== undefined && payload.localPath !== callerDest) {
+        throw new Error('Invalid file transfer ticket');
+      }
+      const destPath = callerDest
+        ? resolveLocalTransferPath(callerDest, base, { mode: 'download', defaultFilename: file })
+        : join(base, '.fetched', 'mac', file);
+      await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+      let sha256 = '';
+      const size = await downloadFile(url, destPath, signal, payload.size, http.fetchImpl, {
+        maxBytes: MAX_ATTACHMENT_BYTES,
+        timeoutMs: TRANSFER_TIMEOUT_MS,
+        overwrite: callerOverwrite,
+        onSha256: digest => { sha256 = digest; },
+      });
+      return { content: `Transferred ${size} bytes from ${payload.deviceLabel}:${payload.remotePath} → ${destPath}\nSHA-256: ${sha256}` };
+    }
+    const callerSource = typeof args.source === 'string' ? args.source.trim() : '';
+    if (!callerSource || (payload.localPath !== undefined && payload.localPath !== callerSource)) {
+      throw new Error('Invalid file transfer ticket');
+    }
+    const sourcePath = resolveLocalTransferPath(callerSource, base, { mode: 'upload' });
+    const maxBytes = isByteCount(payload.maxBytes) ? Math.min(payload.maxBytes, MAX_ATTACHMENT_BYTES) : MAX_ATTACHMENT_BYTES;
+    const uploaded = await uploadFile(url, sourcePath, signal, {
+      maxBytes,
+      timeoutMs: TRANSFER_TIMEOUT_MS,
+      fetchImpl: http.fetchImpl,
+    });
+    const remotePath = uploaded.path || payload.remotePath;
+    return { content: `Transferred ${uploaded.bytes} bytes from ${sourcePath} → ${payload.deviceLabel}:${remotePath}\nSHA-256: ${uploaded.sha256}` };
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Never return the raw envelope or any underlying HTTP error containing the signed transfer URL.
+    const message = error instanceof Error && SAFE_TRANSFER_ERROR_RE.test(error.message)
+      ? ` ${error.message}.`
+      : '';
+    return { isError: true, content: `Could not complete the file transfer locally.${message}` };
+  }
+}
+
+async function materializeLegacyFetchFile(
+  http: BridgeHttp,
+  args: Record<string, unknown>,
+  result: ToolResult,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
   try {
     if (
       result.isError ||
@@ -131,29 +237,14 @@ async function materializeFetchFileResult(
     }
     const url = assertAllowedTransferUrl(payload.downloadUrl, http.baseUrl, { sameOrigin: true });
     const base = process.cwd();
-    let destPath: string;
-    if (explicit) {
-      if (explicit === '~' || /[/\\]$/u.test(explicit) || /\x00/u.test(explicit) || /(?:^|[/\\])\.\.(?:$|[/\\])/u.test(explicit)) {
-        throw new Error('Invalid file destination');
-      }
-      if (isAbsolute(explicit) || /^~[/\\]/u.test(explicit)) {
-        destPath = /^~[/\\]/u.test(explicit) ? resolve(homedir(), explicit.slice(2)) : resolve(base, explicit);
-        if (destPath === homedir()) throw new Error('Invalid file destination');
-      } else {
-        const parts = explicit.split(/[/\\]/u).filter(part => part !== '.' && part !== '').map(safeName);
-        if (!parts.length) throw new Error('Invalid file destination');
-        destPath = join(base, ...parts);
-      }
-    } else {
-      destPath = join(base, '.fetched', team, file);
-    }
+    const destPath = explicit ? resolveLocalTransferPath(explicit, base, { mode: 'download' }) : join(base, '.fetched', team, file);
     await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
     const size = await downloadFile(url, destPath, signal, payload.size, http.fetchImpl);
     return { content: `Fetched ${payload.sourcePath} from agent ${team} to ${destPath} (${size} bytes). Use your local read tool on this path.` };
   } catch (error) {
     signal?.throwIfAborted();
     // Never return the raw envelope or any underlying HTTP error containing the signed download URL.
-    const message = error instanceof Error && /^(?:HTTP file download failed|Download exceeds size limit|Downloaded file size does not match the ticket|Invalid file download ticket|Invalid file destination)/u.test(error.message)
+    const message = error instanceof Error && SAFE_TRANSFER_ERROR_RE.test(error.message)
       ? ` ${error.message}.`
       : '';
     return { isError: true, content: `Could not fetch the file locally.${message}` };

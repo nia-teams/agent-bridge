@@ -1,6 +1,6 @@
 {
   "name": "@nia-teams/ollama-bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Bring local Ollama models to Nia Teams group chats and direct conversations.",
   "license": "MIT",
   "author": "Nia Teams",
@@ -46,7 +46,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@nia-teams/agent-bridge-core": "0.5.0"
+    "@nia-teams/agent-bridge-core": "0.5.1"
   },
   "publishConfig": {
     "access": "public",

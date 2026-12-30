@@ -79,6 +79,7 @@ export class BridgeSupervisor {
         this.workspace = workspaceHandler(cwd, this.http.baseUrl, exclude, options.fetchImpl);
       }
       const capabilities = [...new Set([
+        'file-transfer',
         ...(this.workspace ? ['live-origin', 'live-origin-range'] : []),
         ...this.plugins.flatMap(p => p.capabilities ?? []),
         ...(options.capabilities ?? []).map(cap => cap.trim()).filter(Boolean),
