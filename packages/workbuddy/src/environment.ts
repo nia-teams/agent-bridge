@@ -128,6 +128,17 @@ try {
 `;
 
 const desktopTokenCache = new Map<string, { mtimeMs: number; token: Promise<string> }>();
+const backupAuthFilePattern = /\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}/;
+
+export function clearDesktopTokenCache(): void {
+  desktopTokenCache.clear();
+}
+
+function isExpiredAuthTimestamp(value: unknown, nowMs: number = Date.now()): boolean {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return false;
+  const expiresAtMs = value > 1e11 ? value : value * 1000;
+  return expiresAtMs <= nowMs;
+}
 
 function desktopAuthDirectory(): string | undefined {
   switch (platform()) {
@@ -186,7 +197,7 @@ export async function workBuddyEnvironment(binary: string, signal: AbortSignal):
     throw new Error(`Unable to read WorkBuddy desktop auth directory. ${systemTerminalHint}`);
   });
   const names = files
-    .filter(file => file.isFile() && file.name.endsWith('.info'))
+    .filter(file => file.isFile() && file.name.endsWith('.info') && !backupAuthFilePattern.test(file.name))
     .map(file => file.name)
     .sort((a, b) => Number(b === 'workbuddy-desktop.info') - Number(a === 'workbuddy-desktop.info') || a.localeCompare(b));
   for (const name of names) {
@@ -202,8 +213,9 @@ export async function workBuddyEnvironment(binary: string, signal: AbortSignal):
       throw new Error(`Unable to read WorkBuddy desktop credentials. ${systemTerminalHint}`);
     }
     signal.throwIfAborted();
-    let doc: { auth?: { accessToken?: unknown }; account?: { uid?: unknown } };
+    let doc: { auth?: { accessToken?: unknown; expiresAt?: unknown }; account?: { uid?: unknown } };
     try { doc = JSON.parse(text); } catch { continue; }
+    if (isExpiredAuthTimestamp(doc?.auth?.expiresAt)) continue;
     const accessToken = doc?.auth?.accessToken as string | { $wbEncrypted?: number; envelope?: string } | undefined;
     let token: string;
     if (typeof accessToken === 'string' && accessToken.trim()) {

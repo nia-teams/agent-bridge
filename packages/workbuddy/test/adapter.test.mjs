@@ -356,3 +356,79 @@ test('rejects symbolic-link session state file', { skip: process.platform === 'w
   await symlink(outside, join(dir, 'sessions', `${session}.json`));
   await assert.rejects(setup(t, {}, dir), /regular file/);
 });
+
+test('passes process.execPath and prepends current node directory to PATH when missing', async t => {
+  const pathKey = process.platform === 'win32'
+    ? (Object.keys(process.env).find(key => key.toLowerCase() === 'path') ?? 'Path')
+    : 'PATH';
+  const prevPath = process.env[pathKey];
+  t.after(() => {
+    if (prevPath === undefined) delete process.env[pathKey];
+    else process.env[pathKey] = prevPath;
+  });
+  process.env[pathKey] = '/nonexistent-workbuddy-test-bin';
+  const h = await setup(t);
+  const a = await h.begin('path-check');
+  assert.equal(a.options.executable, process.execPath);
+  const { delimiter, dirname } = await import('node:path');
+  assert.equal(a.options.env[pathKey].split(delimiter)[0], dirname(process.execPath));
+  a.push(init(), result(a.prompts[0]._meta[idKey]));
+  await h.idle('path-check');
+});
+
+test('retries once with refreshed environment on 401 Authentication required (including on resident transport) and surfaces re-login error if retry fails', async t => {
+  let envCalls = 0;
+  const h = await setup(t, {
+    resolveEnvFn: async () => {
+      envCalls++;
+      return { CODEBUDDY_AUTH_TOKEN: `tok-${envCalls}` };
+    },
+  });
+
+  // Seed resident session on turn 1.
+  const a = await h.begin('auth-turn-1');
+  assert.equal(a.options.env.CODEBUDDY_AUTH_TOKEN, 'tok-1');
+  a.push(init(), result(a.prompts[0]._meta[idKey]));
+  await h.idle('auth-turn-1');
+
+  // Turn 2 reuses resident transport and hits 401 Authentication required -> rebuilds transport with fresh env and resumes savedId.
+  await h.adapter.dispatch(dispatch('auth-turn-2', 'after-expiry'), new AbortController().signal);
+  await waitFor(() => a.prompts.length >= 2);
+  a.push(
+    { ...assistant('err-401', [block('text', '401 Unauthorized')]), error: 'authentication_failed' },
+    result(a.prompts[1]._meta[idKey], {
+      subtype: 'error_during_execution',
+      is_error: true,
+      errors: ['401 Authentication required. Please use /login command to sign in to your account (auth-type:custom-token)'],
+    }),
+  );
+  const rebuilt = await waitFor(() => h.attempts[1]?.prompts.length && h.attempts[1]);
+  assert.equal(rebuilt.resume, nativeId);
+  assert.equal(rebuilt.options.env.CODEBUDDY_AUTH_TOKEN, 'tok-2');
+  rebuilt.push(init(), assistant('ok-after-refresh', [block('text', 'recovered auth')]), result(rebuilt.prompts[0]._meta[idKey]));
+  await h.idle('auth-turn-2');
+  assert.equal(h.events.some(ev => ev.turnId === 'auth-turn-2' && ev.type === 'error'), false);
+  assert.equal(h.events.find(ev => ev.turnId === 'auth-turn-2' && ev.type === 'text_delta')?.delta, 'recovered auth');
+
+  // Turn 3 fails with 401 twice -> stops after 1 retry and surfaces clear re-login error.
+  await h.adapter.dispatch(dispatch('auth-turn-3', 'still-expired'), new AbortController().signal);
+  await waitFor(() => rebuilt.prompts.length >= 2);
+  rebuilt.push(result(rebuilt.prompts[1]._meta[idKey], {
+    subtype: 'error_during_execution',
+    is_error: true,
+    errors: ['401 Authentication required. Please use /login command to sign in to your account'],
+  }));
+  const retryFail = await waitFor(() => h.attempts[2]?.prompts.length && h.attempts[2]);
+  retryFail.push(
+    { ...assistant('err-401-retry', [block('text', '401 Unauthorized')]), error: 'authentication_failed' },
+    result(retryFail.prompts[0]._meta[idKey], {
+      subtype: 'error_during_execution',
+      is_error: true,
+      errors: ['401 Authentication required. Please use /login command to sign in to your account'],
+    }),
+  );
+  await h.idle('auth-turn-3');
+  assert.equal(h.attempts.length, 3);
+  const errEvent = h.events.find(ev => ev.turnId === 'auth-turn-3' && ev.type === 'error');
+  assert.match(errEvent.message, /401 Authentication required.*Open WorkBuddy desktop/i);
+});

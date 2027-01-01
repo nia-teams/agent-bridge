@@ -193,19 +193,59 @@ for (const [fail, message] of [
   });
 }
 
-test('workBuddyEnvironment caches decrypted desktop token by mtime and extracts ACC_USER_ID', async t => {
+test('workBuddyEnvironment caches decrypted desktop token by mtime, supports cache clear, and extracts ACC_USER_ID', async t => {
   const f = await setupPreflight(t);
   await f.saveCredential({ $wbEncrypted: 1, envelope: 'test-envelope' }, 'u-12345');
   await f.run(['--input-type=module', '--eval', `
     import assert from 'node:assert/strict';
-    import { workBuddyEnvironment } from ${JSON.stringify(envModuleUrl.href)};
+    import { clearDesktopTokenCache, workBuddyEnvironment } from ${JSON.stringify(envModuleUrl.href)};
     const binary = ${JSON.stringify(f.binary)};
     const first = await workBuddyEnvironment(binary, new AbortController().signal);
     const second = await workBuddyEnvironment(binary, new AbortController().signal);
     assert.equal(first.CODEBUDDY_AUTH_TOKEN, 'decrypted-tok-1');
     assert.equal(second.CODEBUDDY_AUTH_TOKEN, 'decrypted-tok-1');
     assert.equal(first.ACC_USER_ID, 'u-12345');
+    clearDesktopTokenCache();
+    const third = await workBuddyEnvironment(binary, new AbortController().signal);
+    assert.equal(third.CODEBUDDY_AUTH_TOKEN, 'decrypted-tok-2');
   `], { fail: 'decrypt-ok' });
+});
+
+test('workBuddyEnvironment skips timestamped backup .info files and expired desktop tokens', async t => {
+  const f = await setupPreflight(t);
+  const authDir = join(
+    dirname(f.binary),
+    process.platform === 'darwin' ? 'Library/Application Support'
+      : process.platform === 'win32' ? 'AppData/Local' : '.local/share',
+    'CodeBuddyExtension/Data/Public/auth',
+  );
+  await mkdir(authDir, { recursive: true });
+  await writeFile(
+    join(authDir, 'workbuddy-desktop.2026-10-30T16-52-44-857Z.1354.c6a4482a.info'),
+    JSON.stringify({ auth: { accessToken: 'stale-backup-token', expiresAt: Date.now() + 86_400_000 } }),
+  );
+  await writeFile(
+    join(authDir, 'workbuddy-desktop.info'),
+    JSON.stringify({ auth: { accessToken: 'expired-desktop-token', expiresAt: Date.now() - 1000 } }),
+  );
+  await f.run(['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { workBuddyEnvironment } from ${JSON.stringify(envModuleUrl.href)};
+    const env = await workBuddyEnvironment(${JSON.stringify(f.binary)}, new AbortController().signal);
+    assert.equal(env?.CODEBUDDY_AUTH_TOKEN, undefined);
+  `]);
+
+  await writeFile(
+    join(authDir, 'workbuddy-desktop.info'),
+    JSON.stringify({ auth: { accessToken: 'fresh-desktop-token', expiresAt: Date.now() + 60_000 }, account: { uid: 'u-fresh' } }),
+  );
+  await f.run(['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { workBuddyEnvironment } from ${JSON.stringify(envModuleUrl.href)};
+    const env = await workBuddyEnvironment(${JSON.stringify(f.binary)}, new AbortController().signal);
+    assert.equal(env?.CODEBUDDY_AUTH_TOKEN, 'fresh-desktop-token');
+    assert.equal(env?.ACC_USER_ID, 'u-fresh');
+  `]);
 });
 
 test('preflight bounds a stalled desktop auth directory read and honors caller abort', async t => {

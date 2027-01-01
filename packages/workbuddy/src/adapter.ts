@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { delimiter, dirname } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import {
   ExecutionError, unstable_v2_createSession, unstable_v2_resumeSession,
@@ -8,7 +9,7 @@ import {
 import { createMcpSession, isBridgeSessionId, mcpEntry } from '@nia-teams/agent-bridge-core';
 import type { BridgeDelivery, Credentials, SessionAdapter, SessionAdapterOptions } from '@nia-teams/agent-bridge-core';
 import { allow, createWorkBuddyApprovals, deny } from './approval.js';
-import { resolveCodeBuddyBinary, resolveWorkBuddyModel, workBuddyEnvironment } from './environment.js';
+import { clearDesktopTokenCache, resolveCodeBuddyBinary, resolveWorkBuddyModel, workBuddyEnvironment } from './environment.js';
 import { nativeSessionId, sessionState } from './session-state.js';
 import { WorkBuddyTranscript, niaToolPrefix } from './transcript.js';
 
@@ -64,6 +65,7 @@ interface ActiveTransport {
 interface Turn {
   id: string;
   group?: string;
+  prompt: string;
   abort: AbortController;
   firstSeq: number;
   phase: 'starting' | 'active' | 'draining' | 'complete';
@@ -71,6 +73,7 @@ interface Turn {
   admitted: number;
   usedTool: boolean;
   asked: boolean;
+  authRetried: boolean;
   modelError?: string;
   steerFailure?: Error;
   steers: Array<Promise<string | undefined>>;
@@ -80,6 +83,23 @@ interface Turn {
   transcript: WorkBuddyTranscript;
   finish(): void;
   done: Promise<void>;
+}
+
+function pathWithCurrentNode(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+): Record<string, string> {
+  const nodeDir = dirname(execPath);
+  const pathKey = process.platform === 'win32'
+    ? (Object.keys(baseEnv).find(key => key.toLowerCase() === 'path') ?? 'Path')
+    : 'PATH';
+  const current = baseEnv[pathKey] ?? '';
+  const entries = current ? current.split(delimiter).filter(Boolean) : [];
+  const hasNodeDir = process.platform === 'win32'
+    ? entries.some(entry => entry.toLowerCase() === nodeDir.toLowerCase())
+    : entries.includes(nodeDir);
+  if (hasNodeDir) return {};
+  return { [pathKey]: current ? `${nodeDir}${delimiter}${current}` : nodeDir };
 }
 
 const requestIdKey = 'codebuddy.ai/conversationRequestId';
@@ -141,6 +161,7 @@ const totalInput = (usage: ResultMessage['usage'] | undefined) => usage && (
 interface ClassifiedFailure {
   message: string;
   retryableResume: boolean;
+  retryableAuth: boolean;
 }
 
 export function classifyWorkBuddyFailure(params: {
@@ -159,18 +180,28 @@ export function classifyWorkBuddyFailure(params: {
   const text = cause instanceof Error ? cause.message : String(cause);
   const redact = (value: string) => stripVTControlCharacters(token ? value.replaceAll(token, '[redacted]') : value);
   const stderr = redact(rawStderr);
-  const retryableResume = Boolean(resume && !usedTool && !asked && !observed && !admitted);
+  const retryableTurn = !usedTool && !asked && !observed && !admitted;
+  const retryableResume = Boolean(resume && retryableTurn);
 
   if (/Invalid OIDC token/i.test(`${stderr}\n${text}`)) {
     return {
       message: 'WorkBuddy desktop authentication expired or invalid (Invalid OIDC token). Open WorkBuddy desktop, sign in again, and retry.',
       retryableResume: false,
+      retryableAuth: false,
+    };
+  }
+
+  if (/\b401\s+Authentication\s+required\b/i.test(`${stderr}\n${text}`)) {
+    return {
+      message: 'WorkBuddy authentication expired or missing (401 Authentication required). Open WorkBuddy desktop and sign in again, or run `codebuddy /login`, then retry.',
+      retryableResume: false,
+      retryableAuth: retryableTurn,
     };
   }
 
   const missing = retryableResume && !runtimeSessionId && `No conversation found with session ID: ${resume}`;
   if (missing && (stderr.includes(missing) || text.includes(missing))) {
-    return { message: missing, retryableResume: true };
+    return { message: missing, retryableResume: true, retryableAuth: false };
   }
 
   const excerpt = stderr
@@ -194,12 +225,13 @@ export function classifyWorkBuddyFailure(params: {
     /^400 the request parameters were rejected by the model provider(?: \([\da-f-]+\/[\da-f-]+\))?$/i.test(modelError)
     || /^(?:400 )?prompt is too long: \d+ tokens > \d+ maximum$/i.test(modelError)
   )) {
-    return { message, retryableResume: true };
+    return { message, retryableResume: true, retryableAuth: false };
   }
 
   return {
     message: message === 'Runtime stream ended without a result' ? `${message}: WorkBuddy stream closed` : message,
     retryableResume: false,
+    retryableAuth: false,
   };
 }
 
@@ -263,7 +295,7 @@ export async function createWorkBuddyAdapter(
     active = undefined;
     const cancelled = turn.abort.signal.aborted || closed;
     const { root } = turn.transcript;
-    const failure = turn.error ?? root.failure ?? error;
+    const failure = turn.error ?? error ?? root.failure;
     try {
       turn.transcript.finishChildren(cancelled ? 'cancelled' : failure ? 'error' : 'end_turn');
       if (!closed) {
@@ -358,6 +390,7 @@ export async function createWorkBuddyAdapter(
           throw new Error('WorkBuddy transport is closed');
         }
         const input = userInput(prompt);
+        turn.prompt = prompt;
         turn.requestId = input._meta[requestIdKey];
         turn.phase = 'starting';
         rawTransport.sendUserMessage(input);
@@ -410,10 +443,12 @@ export async function createWorkBuddyAdapter(
 
         const sessionOptions: SessionOptions = {
           pathToCodebuddyCode: binary,
+          executable: process.execPath,
           cwd: workbuddy.cwd,
           model,
           // Preserve Query's default: background tasks cannot publish without an active turn.
           env: {
+            ...pathWithCurrentNode(),
             CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS: process.env.CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS ?? '1',
             ...env,
           },
@@ -584,7 +619,15 @@ export async function createWorkBuddyAdapter(
               stderr,
               token,
             });
-            if (classified.retryableResume && turn === startup && !wasAborted && !savingState) {
+            if (classified.retryableAuth && !turn.authRetried && !wasAborted && !savingState) {
+              turn.authRetried = true;
+              clearDesktopTokenCache();
+              if (closed || active !== turn || turn.abort.signal.aborted || transport) return;
+              turn.phase = 'starting';
+              turn.modelError = undefined;
+              turn.transcript.root.failure = undefined;
+              startTransport(turn, turn.prompt, savedId);
+            } else if (classified.retryableResume && turn === startup && !wasAborted && !savingState) {
               savedId = undefined;
               await state.clear().catch(() => {});
               if (closed || active !== startup || startup.abort.signal.aborted || transport) return;
@@ -643,12 +686,14 @@ export async function createWorkBuddyAdapter(
       const turn: Turn = {
         id: command.turnId,
         group: command.groupChatId,
+        prompt: '',
         abort: new AbortController(),
         firstSeq: 0,
         phase: 'starting',
         admitted: 0,
         usedTool: false,
         asked: false,
+        authRetried: false,
         steers: [],
         queuedPrompts: [],
         transcript: new WorkBuddyTranscript((type, data) => publish(command.turnId, type, data), model, sessionId, billed),
@@ -658,6 +703,7 @@ export async function createWorkBuddyAdapter(
       active = turn;
       signal.addEventListener('abort', cancel, { once: true });
       const prompt = publishAccepted(turn, seen, deliveries, false);
+      turn.prompt = prompt;
 
       if (transport && !transport.closed) {
         try {

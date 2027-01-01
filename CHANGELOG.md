@@ -2,6 +2,14 @@
 
 All notable changes to `nia-teams/agent-bridge` are documented in this file.
 
+## [0.5.2] - 2027-01-01
+
+### Fixed
+- **WorkBuddy CLI spawn & desktop auth recovery (`@nia-teams/workbuddy-plugin`)**:
+  - Pass `executable: process.execPath` to `@tencent-ai/agent-sdk` and prepend `dirname(process.execPath)` to `PATH` (preserving Windows `Path` casing) when missing, fixing `spawn node ENOENT` in daemon and non-interactive shells.
+  - Skip timestamped backup `.info` files and expired `auth.expiresAt` tokens when reading WorkBuddy desktop credentials so stale/logged-out tokens are not injected into `CODEBUDDY_AUTH_TOKEN`.
+  - Detect `401 Authentication required` on turns without side effects, clear the desktop token cache, and retry once on a rebuilt CLI process preserving `savedId`; if the retry still fails, surface a clear re-login error without being overwritten by pre-result error frames.
+
 ## [0.5.1] - 2026-12-30
 
 ### Added
